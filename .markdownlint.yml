@@ -4,6 +4,8 @@
 default: true
 
 MD013: false   # line-length — prose and long command lines are both fine
+MD032: false   # blanks-around-lists — "Include, where possible:" directly
+               # followed by a list (SECURITY.md) is the established style
 MD033: false   # inline HTML — the centered badge <div> in the README header
 MD040: false   # fenced-code-language — several blocks are plain output/trees
                # where no language applies

@@ -60,7 +60,12 @@ CI and repo hygiene
   this repo has no LICENSE file yet, unlike the parent's real Apache-2.0
   one — not claiming a license that isn't there until that's decided.
 - Added .markdownlint.yml mirroring the parent repo's disabled-rule set
-  (needed once the badge <div> landed).
+  (needed once the badge <div> and SECURITY.md's list style landed).
+- Added SECURITY.md, scoped to what this repo actually is (source only, no
+  deployment, no credential store): reporting via GitHub Security
+  Advisories, in-scope = parsing/decoding bugs on adversarial sensor/C2
+  input, notes on defusedxml (XXE-safe CoT parsing), enforced HTTPS for
+  SitaWare, and the vendored-schema re-vendor-don't-edit rule.
 - .gitignore: added .idea/ and .vscode/ — IDE project state (including a
   local Claude Code tab-session file) was staged before this and doesn't
   belong in a shared partner repo.
