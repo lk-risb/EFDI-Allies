@@ -8,6 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![ATAK](https://img.shields.io/badge/ATAK-CoT-4c9a4c)](https://tak.gov/)
 [![SitaWare](https://img.shields.io/badge/SitaWare-NVG%202.0.2-6c5ce7)](https://systematic.com/)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](https://www.apache.org/licenses/LICENSE-2.0)
 
 [![compile-check](https://github.com/lk-risb/EFDI-Allies/actions/workflows/compile-check.yml/badge.svg)](https://github.com/lk-risb/EFDI-Allies/actions/workflows/compile-check.yml)
 
@@ -125,3 +126,16 @@ writes the fabric out to a C2 system. Both TAK ingress and SitaWare REST
 ingress need real deployment credentials (`TAK_HOST`/`TAK_CA`/…,
 `SITAWARE_URL`/`SITAWARE_API_PATH`/…) supplied via environment variables at
 runtime — nothing deployment-specific is hardcoded in either file.
+
+## References
+
+Wondering where a protocol translator's wire-format knowledge came from and
+how trustworthy it is? See **[references/](references/README.md)** — per-
+protocol source URLs, verification method, and (for ASTERIX) a copy of the
+actual spec text used.
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE). This repository vendors two
+third-party components under their own licenses (Apache-2.0 and
+BSD-3-Clause respectively) — see [`NOTICE`](NOTICE) for attribution.

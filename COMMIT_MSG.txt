@@ -56,9 +56,13 @@ CI and repo hygiene
   resolving under two logical import paths at once is a real "already
   defined" failure, not hypothetical — hit and fixed during verification).
 - README rewritten with a shields.io badge header (Zenoh/Python/ATAK/
-  SitaWare/CI status), matching the parent repo's style. No License badge:
-  this repo has no LICENSE file yet, unlike the parent's real Apache-2.0
-  one — not claiming a license that isn't there until that's decided.
+  SitaWare/License/CI status), matching the parent repo's style.
+- Added LICENSE (Apache-2.0, verbatim, unmodified per the license's own
+  terms) and NOTICE (real copyright line plus attribution for the two
+  vendored third-party components: the Apache-2.0 Dstl SAPIENT protobuf
+  schema and the BSD-3-Clause zoranbosnjak/asterix-specs .ast files) —
+  standard Apache-2.0 project layout: license text unmodified, actual
+  copyright and third-party attribution live in NOTICE instead.
 - Added .markdownlint.yml mirroring the parent repo's disabled-rule set
   (needed once the badge <div> and SECURITY.md's list style landed).
 - Added SECURITY.md, scoped to what this repo actually is (source only, no
@@ -70,6 +74,24 @@ CI and repo hygiene
   local Claude Code tab-session file) was staged before this and doesn't
   belong in a shared partner repo.
 
+Reference documentation
+- Added references/ (this repo had no docs/ at all): one directory per
+  protocol family (asterix-specs/, sapient/, stanag/, tak/, sitaware/),
+  each with its own source-and-trust-assessment .md, mirroring the parent
+  repo's docs/references/ layout and one-file-per-protocol convention
+  (TAK and SitaWare are separate files, not combined, matching how
+  ASTERIX/SAPIENT/STANAG are each their own file).
+- references/asterix-specs/ also carries the actual .ast DSL spec files
+  (all 27 categories) plus their upstream LICENSE, copied in verbatim so
+  a reviewer can check the code against the real spec text without
+  leaving this repo.
+- references/README.md is the index: trust-level definitions (verified
+  against real traffic / verified against machine-readable spec / best-
+  effort from mixed sources) and the full list of external sources
+  actually used, adapted from the parent repo with paths corrected for
+  this repo's flatter layout (no compose/ prefix) and its vendors/proto/
+  nesting.
+
 Validation:
 - python3 -m compileall on bridges/, layers/, protocols/ — clean.
 - Full protobuf contract compile (main schemas + vendored SAPIENT schema,
@@ -78,5 +100,6 @@ Validation:
 - CI workflow itself re-run end-to-end in a clean python:3.12-slim
   container (not just on the host) to match the actual runner environment
   before trusting it.
+- markdownlint clean on every new/adapted references/ file.
 
 No git add, commit, or push was performed.
