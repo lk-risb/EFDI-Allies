@@ -1,0 +1,54 @@
+name: compile-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  compile-check:
+    name: Compile-check translators & protobuf contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile bridge, layer, and protocol modules
+        run: |
+          python3 -m compileall -q bridges layers protocols
+      - name: Compile all Protobuf contracts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          VENDOR_ROOT="protocols/vendors/sapient"
+          while IFS= read -r translator; do
+            schema="protocols/vendors/proto/$(basename "${translator%.py}").proto"
+            test -f "$schema" || { echo "Missing matching schema: $schema"; exit 1; }
+          done < <(
+            find protocols/vendors -maxdepth 2 -type f -name '*.py' \
+              -not -path '*/__pycache__/*' -print | sort
+          )
+          mapfile -t schemas < <(
+            find protocols -type f -name '*.proto' \
+              -not -path "$VENDOR_ROOT/sapient_msg/*" -print | sort
+          )
+          test "${#schemas[@]}" -gt 0
+          protoc -I . \
+            --descriptor_set_out=/tmp/efdi-allies-protocols.pb \
+            --include_imports \
+            "${schemas[@]}"
+          # The vendored BSI Flex 335 schema is its own include root (its files
+          # import each other as "sapient_msg/bsi_flex_335_v2_0/<f>", which only
+          # resolves relative to VENDOR_ROOT) — compiled in a separate
+          # invocation to avoid the same physical file resolving under two
+          # different logical import paths at once ("already defined").
+          mapfile -t vendor_schemas < <(
+            find "$VENDOR_ROOT/sapient_msg" -type f -name '*.proto' -print | sort |
+              sed "s|^$VENDOR_ROOT/||"
+          )
+          protoc -I "$VENDOR_ROOT" \
+            --descriptor_set_out=/tmp/efdi-allies-vendor-protocols.pb \
+            --include_imports \
+            "${vendor_schemas[@]}"

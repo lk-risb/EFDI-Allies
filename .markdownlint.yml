@@ -1,0 +1,10 @@
+# markdownlint config, mirroring EFDI's own (../EFDI/.markdownlint.yml) since
+# this repo uses the same README conventions (badge header in a centered
+# <div>, mixed fenced-code languages, long prose lines).
+default: true
+
+MD013: false   # line-length — prose and long command lines are both fine
+MD033: false   # inline HTML — the centered badge <div> in the README header
+MD040: false   # fenced-code-language — several blocks are plain output/trees
+               # where no language applies
+MD041: false   # first-line-must-be-h1 — the README opens with a <div>, not a heading

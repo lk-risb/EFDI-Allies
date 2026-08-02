@@ -1,0 +1,77 @@
+feat: populate EFDI-Allies — ASTERIX/SAPIENT/STANAG translators, fusion, TAK/SitaWare bridges+layers, CI
+
+First substantive commit (the existing "Initial commit" was a 2-line README
+stub). This is the full partner-shareable subset of EFDI's data fabric: every
+piece here is self-contained, has no dependency on EFDI's own deployment
+(namespace prefixes, credential files, process supervision, telemetry), and
+compiles/runs standalone.
+
+Protocol translators
+- protocols/vendors/asterix/cat.py — full public ASTERIX catalogue (27
+  categories: 001/002/004/007/008/009/010/011/015/016/017/018/019/020/021/
+  023/025/032/034/048/062/063/065/150/205/240/247), including BDS 1,0/1,7
+  (Data Link Capability / Common Usage GICB Capability) decoding for the 7
+  categories that reuse the BDS 3,0/4,0/5,0/6,0 GICB-extraction helpers.
+- protocols/vendors/sapient/flex335.py — SAPIENT / BSI Flex 335 v2, full
+  decode and encode for all 9 message types, one file for both directions.
+- protocols/vendors/stanag/stanag.py — STANAG 4586/4607/4609/5516 merged
+  into one file/schema (--proto N selects the variant).
+- protocols/fusion.py — multi-source (radar + ADS-B) track correlation:
+  ICAO exact match, squawk+altitude match, spatial-proximity fallback, and
+  cross-radar handoff for PSR-only targets.
+
+C2 bridges and layers
+- layers/tak_layer.py / sitaware_layer.py — Zenoh → C2 egress (CoT/NVG).
+- bridges/tak_bridge.py / sitaware_bridge.py — C2 → Zenoh ingress.
+- Every file duplicates its own minimal Zenoh session/publish helpers
+  (open_session/publish_dual/publish_collection) rather than importing a
+  shared module — the repo's own stated convention: zero dependency on a
+  second file, so any one script can be lifted out and run alone.
+
+Protobuf schemas
+- EFDI-authored schemas live under protocols/vendors/proto/ (cat.proto,
+  flex335.proto, stanag.proto, normalized_track.proto, raw_envelope.proto).
+- Vendored third-party schema (BSI Flex 335 v2.0 SAPIENT, Apache-2.0) stays
+  under protocols/vendors/sapient/sapient_msg/, unmodified, with its own
+  LICENCE.txt — kept separate from EFDI's own contracts on purpose.
+
+Hardcoding removed
+- layers/tak_layer.py had two vendor-name-gated branches left over from the
+  parent repo (`src == "dronuradaras.lt"`, `src == "meteo-lt"`) that were
+  dead code here — neither bridge exists in this repo, so the branches
+  could never fire. Generalized both to check field shape instead of
+  vendor identity (`sensor_type == "acoustic"`, presence of weather
+  fields), so they work for any bridge a partner writes, not one specific
+  commercial vendor.
+- protocols/vendors/sapient/flex335.py had a stale "goat boundary" comment
+  (an internal-only historical codename from the parent repo, already
+  retired there) — reworded to describe the actual constraint (a registry
+  requiring exact key registration).
+
+CI and repo hygiene
+- Added .github/workflows/compile-check.yml: compiles every bridge/layer/
+  protocol module, verifies each translator has a matching .proto schema,
+  and compiles all protobuf contracts with protoc — including the vendored
+  SAPIENT schema, compiled as a separate invocation (same physical file
+  resolving under two logical import paths at once is a real "already
+  defined" failure, not hypothetical — hit and fixed during verification).
+- README rewritten with a shields.io badge header (Zenoh/Python/ATAK/
+  SitaWare/CI status), matching the parent repo's style. No License badge:
+  this repo has no LICENSE file yet, unlike the parent's real Apache-2.0
+  one — not claiming a license that isn't there until that's decided.
+- Added .markdownlint.yml mirroring the parent repo's disabled-rule set
+  (needed once the badge <div> landed).
+- .gitignore: added .idea/ and .vscode/ — IDE project state (including a
+  local Claude Code tab-session file) was staged before this and doesn't
+  belong in a shared partner repo.
+
+Validation:
+- python3 -m compileall on bridges/, layers/, protocols/ — clean.
+- Full protobuf contract compile (main schemas + vendored SAPIENT schema,
+  two separate protoc invocations) — clean, verified with real protoc.
+- gitleaks detect --source . --no-git — no leaks found.
+- CI workflow itself re-run end-to-end in a clean python:3.12-slim
+  container (not just on the host) to match the actual runner environment
+  before trusting it.
+
+No git add, commit, or push was performed.
