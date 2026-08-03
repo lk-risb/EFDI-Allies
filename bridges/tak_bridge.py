@@ -572,6 +572,7 @@ def run(args) -> None:
         env_hosts = [
             os.environ.get("TAK_HOST", "").strip(),
             os.environ.get("TAK_HOST_FALLBACK", "").strip(),
+            os.environ.get("TAK_HOST_TAILSCALE", "").strip(),
         ]
         hosts = [h for h in env_hosts if h]
     if not hosts:
