@@ -1,105 +1,34 @@
-feat: populate EFDI-Allies — ASTERIX/SAPIENT/STANAG translators, fusion, TAK/SitaWare bridges+layers, CI
+fix: make zenoh an optional dependency in the translation layer
 
-First substantive commit (the existing "Initial commit" was a 2-line README
-stub). This is the full partner-shareable subset of EFDI's data fabric: every
-piece here is self-contained, has no dependency on EFDI's own deployment
-(namespace prefixes, credential files, process supervision, telemetry), and
-compiles/runs standalone.
+protocols/vendors/asterix/cat.py, protocols/vendors/sapient/flex335.py,
+and protocols/fusion.py each did a hard top-level `import zenoh`, so none
+of them could be imported at all in a project without the zenoh package
+installed — even though the actual decode/encode/correlation logic never
+touches zenoh; only the session-lifecycle helpers (make_config,
+open_session, the --zenoh-raw CLI path) do.
 
-Protocol translators
-- protocols/vendors/asterix/cat.py — full public ASTERIX catalogue (27
-  categories: 001/002/004/007/008/009/010/011/015/016/017/018/019/020/021/
-  023/025/032/034/048/062/063/065/150/205/240/247), including BDS 1,0/1,7
-  (Data Link Capability / Common Usage GICB Capability) decoding for the 7
-  categories that reuse the BDS 3,0/4,0/5,0/6,0 GICB-extraction helpers.
-- protocols/vendors/sapient/flex335.py — SAPIENT / BSI Flex 335 v2, full
-  decode and encode for all 9 message types, one file for both directions.
-- protocols/vendors/stanag/stanag.py — STANAG 4586/4607/4609/5516 merged
-  into one file/schema (--proto N selects the variant).
-- protocols/fusion.py — multi-source (radar + ADS-B) track correlation:
-  ICAO exact match, squawk+altitude match, spatial-proximity fallback, and
-  cross-radar handoff for PSR-only targets.
+Changed all `import zenoh` (8 occurrences in cat.py — one per per-category
+section header — plus one each in flex335.py and fusion.py) to a guarded
+`try/except ImportError: zenoh = None`, and made the `ZError` alias fall
+back to `Exception` when zenoh isn't present. Updated the two stale header
+comments in cat.py/flex335.py that claimed "no dependency beyond zenoh."
 
-C2 bridges and layers
-- layers/tak_layer.py / sitaware_layer.py — Zenoh → C2 egress (CoT/NVG).
-- bridges/tak_bridge.py / sitaware_bridge.py — C2 → Zenoh ingress.
-- Every file duplicates its own minimal Zenoh session/publish helpers
-  (open_session/publish_dual/publish_collection) rather than importing a
-  shared module — the repo's own stated convention: zero dependency on a
-  second file, so any one script can be lifted out and run alone.
+C2 bridges/layers (bridges/tak_bridge.py, bridges/sitaware_bridge.py,
+layers/tak_layer.py, layers/sitaware_layer.py) were left untouched on
+request — those are the actual C2 connection points and already worked
+correctly with zenoh, no reason to risk them.
 
-Protobuf schemas
-- EFDI-authored schemas live under protocols/vendors/proto/ (cat.proto,
-  flex335.proto, stanag.proto, normalized_track.proto, raw_envelope.proto).
-- Vendored third-party schema (BSI Flex 335 v2.0 SAPIENT, Apache-2.0) stays
-  under protocols/vendors/sapient/sapient_msg/, unmodified, with its own
-  LICENCE.txt — kept separate from EFDI's own contracts on purpose.
-
-Hardcoding removed
-- layers/tak_layer.py had two vendor-name-gated branches left over from the
-  parent repo (`src == "dronuradaras.lt"`, `src == "meteo-lt"`) that were
-  dead code here — neither bridge exists in this repo, so the branches
-  could never fire. Generalized both to check field shape instead of
-  vendor identity (`sensor_type == "acoustic"`, presence of weather
-  fields), so they work for any bridge a partner writes, not one specific
-  commercial vendor.
-- protocols/vendors/sapient/flex335.py had a stale "goat boundary" comment
-  (an internal-only historical codename from the parent repo, already
-  retired there) — reworded to describe the actual constraint (a registry
-  requiring exact key registration).
-
-CI and repo hygiene
-- Added .github/workflows/compile-check.yml: compiles every bridge/layer/
-  protocol module, verifies each translator has a matching .proto schema,
-  and compiles all protobuf contracts with protoc — including the vendored
-  SAPIENT schema, compiled as a separate invocation (same physical file
-  resolving under two logical import paths at once is a real "already
-  defined" failure, not hypothetical — hit and fixed during verification).
-- README rewritten with a shields.io badge header (Zenoh/Python/ATAK/
-  SitaWare/License/CI status), matching the parent repo's style.
-- Added LICENSE (Apache-2.0, verbatim, unmodified per the license's own
-  terms) and NOTICE (real copyright line plus attribution for the two
-  vendored third-party components: the Apache-2.0 Dstl SAPIENT protobuf
-  schema and the BSD-3-Clause zoranbosnjak/asterix-specs .ast files) —
-  standard Apache-2.0 project layout: license text unmodified, actual
-  copyright and third-party attribution live in NOTICE instead.
-- Added .markdownlint.yml mirroring the parent repo's disabled-rule set
-  (needed once the badge <div> and SECURITY.md's list style landed).
-- Added SECURITY.md, scoped to what this repo actually is (source only, no
-  deployment, no credential store): reporting via GitHub Security
-  Advisories, in-scope = parsing/decoding bugs on adversarial sensor/C2
-  input, notes on defusedxml (XXE-safe CoT parsing), enforced HTTPS for
-  SitaWare, and the vendored-schema re-vendor-don't-edit rule.
-- .gitignore: added .idea/ and .vscode/ — IDE project state (including a
-  local Claude Code tab-session file) was staged before this and doesn't
-  belong in a shared partner repo.
-
-Reference documentation
-- Added references/ (this repo had no docs/ at all): one directory per
-  protocol family (asterix-specs/, sapient/, stanag/, tak/, sitaware/),
-  each with its own source-and-trust-assessment .md, mirroring the parent
-  repo's docs/references/ layout and one-file-per-protocol convention
-  (TAK and SitaWare are separate files, not combined, matching how
-  ASTERIX/SAPIENT/STANAG are each their own file).
-- references/asterix-specs/ also carries the actual .ast DSL spec files
-  (all 27 categories) plus their upstream LICENSE, copied in verbatim so
-  a reviewer can check the code against the real spec text without
-  leaving this repo.
-- references/README.md is the index: trust-level definitions (verified
-  against real traffic / verified against machine-readable spec / best-
-  effort from mixed sources) and the full list of external sources
-  actually used, adapted from the parent repo with paths corrected for
-  this repo's flatter layout (no compose/ prefix) and its vendors/proto/
-  nesting.
+protocols/vendors/stanag/stanag.py needed no change — it already took its
+zenoh session as an opaque parameter from the caller with zero import of
+its own, same pattern as EFDI's own protocols/vendors/*.py, which never
+hard-imported zenoh in the first place.
 
 Validation:
-- python3 -m compileall on bridges/, layers/, protocols/ — clean.
-- Full protobuf contract compile (main schemas + vendored SAPIENT schema,
-  two separate protoc invocations) — clean, verified with real protoc.
-- gitleaks detect --source . --no-git — no leaks found.
-- CI workflow itself re-run end-to-end in a clean python:3.12-slim
-  container (not just on the host) to match the actual runner environment
-  before trusting it.
-- markdownlint clean on every new/adapted references/ file.
+- python3 -c "import ast; ast.parse(...)" clean on all three edited files.
+- Real import test with the system python3 (no zenoh package installed):
+  fusion.py imports clean; cat.py imports clean end-to-end with stubbed
+  protobuf bindings (zenoh=None observed at runtime); flex335.py passes
+  the same guard and fails only later on an unrelated pre-existing
+  vendored dependency (sapient_msg), not on this change.
 
 No git add, commit, or push was performed.

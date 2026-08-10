@@ -74,7 +74,10 @@ import os
 import threading
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 _ORG      = os.environ.get("PARTNER_NAMESPACE", "")
 _HERE     = os.path.dirname(os.path.abspath(__file__))

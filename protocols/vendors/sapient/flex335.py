@@ -33,15 +33,21 @@ import time
 from typing import Iterator
 import uuid
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 from protocols.vendors.proto.flex335_pb2 import SapientFlex335Track
 
 # ==========================================================================
 # Inlined runtime helpers (normally EFDI's protocols/protobuf_codec.py,
 # zenoh_auth.py, namespace_prefix.py) — kept in this one file so flex335.py
-# has no dependency beyond zenoh, the vendored sapient_msg schema, and the
-# generated flex335_pb2 bindings. Simplified for a reference deployment: no
+# has no dependency beyond the vendored sapient_msg schema and the
+# generated flex335_pb2 bindings. zenoh itself is optional (guarded import
+# above) — decode/encode never touch it; only the session lifecycle and
+# the one Zenoh subscribe/publish path do, and those run only if you
+# actually select --zenoh-raw. Simplified for a reference deployment: no
 # deployment-specific credential/namespace state-file cascade, no byte
 # telemetry.
 # ==========================================================================
@@ -1738,7 +1744,7 @@ def make_config() -> "zenoh.Config":
     return conf
 
 
-ZError = zenoh.ZError
+ZError = zenoh.ZError if zenoh else Exception
 
 
 def open_session():

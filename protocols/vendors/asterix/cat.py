@@ -50,13 +50,14 @@ from protocols.vendors.proto.cat_pb2 import (
 # ==========================================================================
 # Inlined runtime helpers (normally EFDI's protocols/protobuf_codec.py,
 # zenoh_auth.py, namespace_prefix.py, protocols/gateway.py) — kept in this
-# one file so cat.py has no dependency beyond zenoh and the generated
-# cat_pb2 bindings. Simplified for a reference deployment: no
-# deployment-specific credential/namespace state-file cascade, no byte
-# telemetry. zenoh itself, the session lifecycle, and the one Zenoh
-# subscribe call are all here too — every category below calls these
-# instead of touching zenoh directly, same separation as EFDI's own
-# protocols/gateway.py, just inlined rather than a second file.
+# one file so cat.py has no dependency beyond the generated cat_pb2
+# bindings. Simplified for a reference deployment: no deployment-specific
+# credential/namespace state-file cascade, no byte telemetry. zenoh itself
+# is optional (guarded import below) — the decode/encode functions never
+# touch it; only the session lifecycle and the one Zenoh subscribe call do,
+# and those run only if you actually select --zenoh-raw. Every category
+# below calls these instead of touching zenoh directly, same separation as
+# EFDI's own protocols/gateway.py, just inlined rather than a second file.
 # ==========================================================================
 
 import json
@@ -65,9 +66,12 @@ import struct
 import threading
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
-ZError = zenoh.ZError
+ZError = zenoh.ZError if zenoh else Exception
 
 _ORG      = os.environ.get("PARTNER_NAMESPACE", "")
 _HERE     = os.path.dirname(os.path.abspath(__file__))
@@ -495,7 +499,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 _cat1_TOPIC_ROOT = topic_root()
@@ -3227,7 +3234,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
@@ -6879,7 +6889,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
@@ -7464,7 +7477,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
@@ -9164,7 +9180,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
@@ -9766,7 +9785,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
@@ -10559,7 +10581,10 @@ import threading
 
 import time
 
-import zenoh
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
 
 
 
