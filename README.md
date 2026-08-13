@@ -130,7 +130,7 @@ runtime — nothing deployment-specific is hardcoded in either file.
 ## References
 
 Wondering where a protocol translator's wire-format knowledge came from and
-how trustworthy it is? See **[references/](references/README.md)** — per-
+how trustworthy it is? See **[docs/references/](docs/references/README.md)** — per-
 protocol source URLs, verification method, and (for ASTERIX) a copy of the
 actual spec text used.
 
