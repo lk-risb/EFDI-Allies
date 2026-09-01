@@ -28,6 +28,7 @@ protocols/
   fusion.py                Multi-source (radar + ADS-B) track correlation
   vendors/
     asterix/cat.py         EUROCONTROL ASTERIX CAT-001/002/004/007/008/009/010/011/015/016/017/018/019/020/021/023/025/032/034/048/062/063/065/150/205/240/247
+    aartos/aartos_json.py  Aaronia AARTOS drone-tracking JSON decoder
     sapient/flex335.py     SAPIENT / BSI Flex 335 v2 decoder + encoder
     sapient/sapient_msg/   Vendored, unmodified UK Crown/Dstl BSI Flex 335
                            v2.0 schema (Apache-2.0, see LICENCE.txt) — the
@@ -35,6 +36,7 @@ protocols/
     stanag/stanag.py       STANAG 4586/4607/4609/5516, one file (--proto N)
     proto/
       cat.proto               ASTERIX protobuf schema
+      aartos_json.proto       AARTOS protobuf schema
       flex335.proto           EFDI's own SAPIENT wrapper schema
       stanag.proto            STANAG protobuf schema
       normalized_track.proto  Shared cross-protocol track message
@@ -44,6 +46,7 @@ layers/
   sitaware_layer.py        Zenoh tracks → SitaWare NVG 2.0.2 feed (egress)
 bridges/
   asterix_bridge.py        Relays a remote ASTERIX Zenoh feed onto a local one
+  aartos_bridge.py         Relays a remote AARTOS raw-sample Zenoh feed onto a local one
   tak_bridge.py            TAK Server CoT ingress → Zenoh
   sitaware_bridge.py       SitaWare HQ REST ingress → Zenoh
 ```
@@ -65,6 +68,7 @@ an include root, so compile them separately from the rest:
 protoc -I . \
   --python_out=<out> \
   protocols/vendors/proto/cat.proto \
+  protocols/vendors/proto/aartos_json.proto \
   protocols/vendors/proto/stanag.proto \
   protocols/vendors/proto/normalized_track.proto \
   protocols/vendors/proto/raw_envelope.proto
@@ -79,8 +83,10 @@ protoc -I protocols/vendors/sapient \
   protocols/vendors/sapient/sapient_msg/proto_options.proto
 ```
 
-`cat.py`, `stanag.py`, and `fusion.py` import the generated bindings as
-`protocols.vendors.proto.cat_pb2` / `protocols.vendors.proto.stanag_pb2` /
+`cat.py`, `aartos_json.py`, `stanag.py`, and `fusion.py` import the generated
+bindings as `protocols.vendors.proto.cat_pb2` /
+`protocols.vendors.proto.aartos_json_pb2` /
+`protocols.vendors.proto.stanag_pb2` /
 `protocols.vendors.proto.normalized_track_pb2`, and `flex335.py` also imports
 `sapient_msg.bsi_flex_335_v2_0.*_pb2` as a top-level package — put your
 output directory's root *and* `protocols/vendors/sapient` on `PYTHONPATH`
@@ -104,6 +110,8 @@ or module. `fusion.py` follows the same rule: it duplicates its own
 
 ```
 python3 protocols/vendors/asterix/cat.py --category 48 --port 50048
+python3 protocols/vendors/aartos/aartos_json.py
+python3 bridges/aartos_bridge.py
 python3 protocols/vendors/sapient/flex335.py --host <sensor-ip> --port 7001
 python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
 python3 protocols/fusion.py --verbose
@@ -115,6 +123,33 @@ python3 bridges/sitaware_bridge.py --discover
 
 `cat.py --category N` runs one ASTERIX category translator; see the module
 docstring for the full category list and each category's own `--help`.
+
+`aartos_bridge.py` + `aartos_json.py` split the same way `asterix_bridge.py`
+splits from `cat.py`: the bridge relays raw Aaronia AARTOS samples from an
+upstream Zenoh router onto this pod's own router (an ally pod has no
+network path to the vendor laptop itself — only to whichever router
+already receives its feed), and the translator decodes whatever lands on
+that local raw topic. Nothing about either file assumes a specific
+partner's network layout:
+
+```
+AARTOS_ZENOH_UPSTREAM_ENDPOINT=tcp/<upstream-router-host>:7448
+AARTOS_ZENOH_UPSTREAM_ROOT=<upstream pod's own topic root>   # optional, see below
+ZENOH_LOCAL_ENDPOINT=tcp/127.0.0.1:7448                      # this pod's own router
+python3 bridges/aartos_bridge.py
+
+python3 protocols/vendors/aartos/aartos_json.py
+```
+
+If your own deployment's upstream router uses a different topic root than
+this pod (`PARTNER_NAMESPACE_PREFIX`, default `EFDI`), set
+`AARTOS_ZENOH_UPSTREAM_ROOT` explicitly rather than relying on the
+default — it otherwise assumes the upstream pod shares this one's own
+root. `aartos_json.py` needs no host/port config of its own at all: it
+only ever talks to `ZENOH_LOCAL_ENDPOINT`, so once the bridge has landed
+samples locally, the translator works identically regardless of how the
+vendor system itself is reached upstream (direct HTTP poll, a different
+relay chain, TLS vs plaintext — none of that is visible to this file).
 `fusion.py` correlates ASTERIX CAT-48/radar tracks with ADS-B/CAT-021 tracks
 by ICAO24, squawk+altitude, or spatial proximity, and republishes an enriched
 track that `tak_layer.py` picks up with full identity; see the module

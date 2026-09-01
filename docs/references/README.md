@@ -19,6 +19,9 @@ re-deriving it.
   work was decoded from, pulled directly from the upstream repository (not
   paraphrased), one per implemented category, plus that repository's
   `LICENSE`.
+- [`aartos/AARTOS.md`](aartos/AARTOS.md) — source and trust assessment for
+  `vendors/aartos/aartos_json.py`, including what has been verified against
+  a real Aaronia RTSA-Suite PRO deployment and what hasn't.
 - [`sapient/SAPIENT.md`](sapient/SAPIENT.md) — source and trust assessment for
   `vendors/sapient/flex335.py` and the vendored
   `protocols/vendors/sapient/sapient_msg` protobuf schema.
@@ -144,6 +147,18 @@ honest about what the code actually rests on.
   and deliberately not ported — it's an extended-squitter message (TC=28),
   not a ground-initiated Comm-B register, so it doesn't fit any of these
   categories' GICB dispatch sites.
+
+### Aaronia AARTOS (`vendors/aartos/aartos_json.py`)
+
+No single fetched URL underlies this one — Aaronia's "RTSA-Suite PRO JSON
+Protocol Documentation" and "HTTP Stream Server Endpoints" material is
+vendor-distributed documentation, not published at a stable public URL, so
+this is the one entry in this list built primarily from real-traffic
+observation against a live system rather than a cited document. See
+`aartos/AARTOS.md` for exactly what was confirmed against that real
+deployment (antenna positions, `/sample` vs `/stream` behavior, multiple
+HTTP Server blocks on one system) versus what remains provisional (the
+`trackings[]` field mapping, the operator/WiFi categorization).
 
 ### SAPIENT / BSI Flex 335 (`vendors/sapient/flex335.py`)
 

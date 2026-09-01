@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Aaronia AARTOS drone-tracking JSON on Zenoh -> normalized track records.
+
+bridges/aartos_bridge.py (this repo's relay variant) lands raw samples
+republished from the upstream EFDI router, verbatim, under
+``.../raw/aartos/<host>``. This translator decodes the vendor's documented
+schema (Aaronia's "Drone Tracking JSON Format": Sample -> TrackState ->
+trackings[]) into one canonical EFDI track record per currently-tracked
+drone, and each antenna's own surveyed position into a radar/sensor-site
+marker — same split as protocols/vendors/asterix/cat.py's CAT-34 handling.
+
+Reference mirror of EFDI's own aartos_json.py translator: fully
+self-contained, no dependency on EFDI's own operational plumbing
+(deployment-specific namespace/auth state). Same "inlined runtime helpers"
+convention as protocols/vendors/sapient/flex335.py in this repo — see that
+file's own comment for why. Compile aartos_json.proto with your own
+protoc/grpc_tools setup to produce aartos_json_pb2.
+
+============================================================================
+CONFIGURATION — nothing here is hardcoded to EFDI's own deployment
+============================================================================
+Every address, port, and topic below is read from an environment variable
+with a documented default; nothing about a specific partner's network
+topology is assumed. Set what your deployment needs and leave the rest:
+
+  ZENOH_LOCAL_ENDPOINT   Where THIS pod's own Zenoh router listens.
+                         Default: tcp/127.0.0.1:7448
+  AARTOS_INPUT_TOPIC     Override the raw-sample subscribe topic entirely
+                         if your deployment's bridge publishes somewhere
+                         other than the default below. Rarely needed —
+                         only set this if bridges/aartos_bridge.py's own
+                         AARTOS_ZENOH_UPSTREAM_ROOT/local topic_root()
+                         don't already line up with this translator's
+                         default (<topic_root>/raw/aartos/**).
+  PARTNER_NAMESPACE_PREFIX
+                         This pod's own topic root segment (see
+                         topic_root() below). Default: "EFDI".
+  EFDI_CERT_DIR, PARTNER_NAMESPACE
+                         Only read if ZENOH_LOCAL_ENDPOINT starts with
+                         "tls" (mTLS to your own local router) — see
+                         make_config() below. Plaintext (the default)
+                         ignores both.
+
+Nothing here needs to know the AARTOS laptop's own IP/port at all — that
+address only exists in bridges/aartos_bridge.py's AARTOS_HOST/AARTOS_PORT
+config (or, for a relay setup like this repo's, in whichever upstream
+EFDI router's AARTOS_HOST/PORT config actually reaches that laptop). This
+translator only ever talks to your own local Zenoh router.
+
+Run:
+  python3 aartos_json.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+
+try:
+    import zenoh
+except ImportError:
+    zenoh = None
+
+
+# ==========================================================================
+# Inlined runtime helpers (normally EFDI's protocols/gateway.py,
+# protocols/track_views.py, control/namespace_prefix.py, control/zenoh_auth.py)
+# — kept in this one file so aartos_json.py has no dependency beyond the
+# generated aartos_json_pb2 bindings. zenoh itself is optional (guarded
+# import above); only open_session()/subscribe()/session.put() touch it.
+# ==========================================================================
+
+def apply_zenoh_auth(config) -> None:
+    """Stub — configure your own Zenoh transport credentials here."""
+    return
+
+
+def topic_root() -> str:
+    return os.environ.get("PARTNER_NAMESPACE_PREFIX", "EFDI")
+
+
+_FORMATS = ("json", "proto", "raw")
+_VERSION_TAIL = "tracks/v1"
+
+
+def strip_version(topic: str) -> str:
+    parts = topic.split("/")
+    if (len(parts) >= 2 and parts[-2] == "tracks"
+            and parts[-1][:1] == "v" and parts[-1][1:].isdigit()):
+        return "/".join(parts[:-2])
+    return topic
+
+
+def view_key(topic: str, fmt: str) -> str:
+    parts = strip_version(topic).split("/")
+    if parts and parts[-1] in _FORMATS:
+        parts = parts[:-1]
+    base = "/".join(parts)
+    stem = base if fmt == "json" else base + "/" + fmt
+    return stem + "/" + _VERSION_TAIL
+
+
+def dual_topic(topic: str) -> str:
+    return view_key(topic, "proto")
+
+
+def proto_encoding(message, zenoh):
+    return zenoh.Encoding.APPLICATION_PROTOBUF.with_schema(message.DESCRIPTOR.full_name)
+
+
+def _assign(message, descriptor, key: str, value) -> None:
+    repeated = getattr(descriptor, "is_repeated", None)
+    if repeated is None:
+        repeated = getattr(descriptor, "label", None) == 3  # LABEL_REPEATED
+    try:
+        if repeated:
+            if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
+                return
+            getattr(message, key).extend(value)
+        else:
+            setattr(message, key, value)
+    except (TypeError, ValueError, AttributeError):
+        return
+
+
+def source_track_to_message(message_class, track: dict):
+    message = message_class()
+    fields = message.DESCRIPTOR.fields_by_name
+    for key, value in track.items():
+        name = "timestamp" if key == "_ts" else "source" if key == "_src" else key
+        if name not in fields or value is None:
+            continue
+        _assign(message, fields[name], name, value)
+    return message
+
+
+def publish_dual(session, topic: str, track: dict, message_class) -> None:
+    session.put(
+        view_key(topic, "json"),
+        json.dumps(track, separators=(",", ":")).encode(),
+        encoding=zenoh.Encoding.APPLICATION_JSON,
+    )
+    try:
+        message = source_track_to_message(message_class, track)
+        payload = message.SerializeToString()
+    except Exception as exc:  # noqa: BLE001
+        print("protobuf encode failed for {}: {}".format(topic, exc), flush=True)
+        return
+    session.put(dual_topic(topic), payload, encoding=proto_encoding(message, zenoh))
+
+
+TOPIC_ROOT = topic_root()
+ORG = os.environ.get("PARTNER_NAMESPACE", "")
+HERE = os.path.dirname(os.path.abspath(__file__))
+_CERT_DIR = os.environ.get("EFDI_CERT_DIR", HERE)
+_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
+
+
+def make_config() -> "zenoh.Config":
+    conf = zenoh.Config()
+    conf.insert_json5("mode", '"client"')
+    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
+    apply_zenoh_auth(conf)
+    if _ENDPOINT.startswith("tls"):
+        conf.insert_json5(
+            "transport/link/tls",
+            json.dumps({
+                "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
+                "connect_certificate": os.path.join(_CERT_DIR, ORG + "-cert.pem"),
+                "connect_private_key": os.path.join(_CERT_DIR, ORG + "-key.pem"),
+                "enable_mtls": True,
+                "verify_name_on_connect": True,
+            }),
+        )
+    return conf
+
+
+def open_session():
+    return zenoh.open(make_config())
+
+
+def subscribe(session, topic: str, callback):
+    return session.declare_subscriber(topic, callback)
+
+
+def payload_bytes(sample) -> bytes:
+    payload = getattr(sample, "payload", sample)
+    if hasattr(payload, "to_bytes"):
+        return payload.to_bytes()
+    return bytes(payload)
+
+
+from protocols.vendors.proto.aartos_json_pb2 import AartosTrack
+
+INPUT_TOPIC = os.environ.get("AARTOS_INPUT_TOPIC") or TOPIC_ROOT + "/raw/aartos/**"
+RAW_PREFIX = TOPIC_ROOT + "/raw/aartos/"
+
+# alertLevel (vendor's own threat classification) -> the affiliation segment
+# tak_layer's _TOPIC_COT wildcards key off of on the EFDI side. A different
+# partner's own C2 translation layer only needs to honor the same
+# air/aartos/<affiliation>/uav topic shape — the affiliation values
+# themselves (friendly/hostile/unknown) are the vendor's own vocabulary,
+# not an EFDI-specific one, so no partner-side change should be needed here.
+_AFFILIATION = {
+    "friendly": "friendly",
+    "warning": "hostile",
+    "defend": "hostile",
+    "panic": "hostile",
+    "unknown": "unknown",
+    "info": "unknown",
+    "ignore": "unknown",
+}
+
+# categoryName values that identify the drone OPERATOR/controller position
+# (RF/WiFi direction-finding of the control link) rather than the airframe
+# itself — seen in AARTOS's own /dronesdb category list, alongside airframe
+# types like Drone/Fixedwing/Glider. These render as a ground unit, not a
+# UAV, using the same alertLevel-derived affiliation as the drone. Not yet
+# wired into a distinct topic here — same state as EFDI's own translator.
+_OPERATOR_CATEGORIES = {"wlan", "remote", "poa"}
+
+# trackID -> last-seen epoch, kept separately per source host so two
+# independent RTSA-Suite instances never tombstone each other's tracks.
+_seen: dict[str, dict[str, float]] = {}
+
+
+def _velocity(tracking: dict) -> tuple[float | None, float | None]:
+    """(speed_ms, heading_deg) from AARTOS's ENU (xyz)velocity, or (None, None)."""
+    if not tracking.get("velocityValid"):
+        return None, None
+    east = tracking.get("xvelocity")
+    north = tracking.get("yvelocity")
+    if east is None or north is None:
+        return None, None
+    speed = math.hypot(east, north)
+    heading = math.degrees(math.atan2(east, north)) % 360.0
+    return round(speed, 3), round(heading, 2)
+
+
+def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
+    """Map one AARTOS Tracking entry onto the fabric's canonical track dict.
+
+    Position comes straight from the vendor's own lat/lon (already
+    triangulated or projected by RTSA-Suite PRO) — no re-projection needed.
+    """
+    if not tracking.get("positionValid"):
+        return None
+    lat, lon = tracking.get("latitude"), tracking.get("longitude")
+    if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+        return None
+
+    track_id = tracking.get("trackID")
+    alert = str(tracking.get("alertLevel") or "unknown").lower()
+    track = {
+        "_ts": ref_ts,
+        "_src": "AARTOS",
+        "uid": "aartos-{}".format(track_id),
+        "lat_deg": round(lat, 7),
+        "lon_deg": round(lon, 7),
+        "callsign": tracking.get("droneName") or tracking.get("categoryName") or "AARTOS-{}".format(track_id),
+        "object_class": "uav",
+        "aartos_category": tracking.get("categoryName"),
+        "aartos_alert_level": alert,
+        "aartos_probability": tracking.get("probability"),
+        "aartos_zone_ids": tracking.get("zoneIDs") or None,
+    }
+    elevation = tracking.get("elevation")
+    if elevation is not None:
+        track["geo_alt_m"] = round(elevation, 2)
+    speed, heading = _velocity(tracking)
+    if speed is not None:
+        track["speed_ms"] = speed
+        track["heading_deg"] = heading
+    pred_lat, pred_lon = tracking.get("predxpos"), tracking.get("predypos")
+    if pred_lat is not None and pred_lon is not None:
+        track["aartos_predicted_lat_deg"] = pred_lat
+        track["aartos_predicted_lon_deg"] = pred_lon
+    return track
+
+
+def topic_for_track(track: dict) -> str:
+    affiliation = _AFFILIATION.get(track.get("aartos_alert_level", "unknown"), "unknown")
+    return "{}/air/aartos/{}/uav".format(TOPIC_ROOT, affiliation)
+
+
+def _key_segment(value: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in value) or "_"
+
+
+def _site_key(antenna_id) -> str:
+    return "aartos-{}".format(_key_segment(str(antenna_id)))
+
+
+# Each antenna in a Sample carries its own surveyed position — publish it as
+# a radar/sensor-site marker on the exact topic shape a C2 translation layer
+# expects for a passive RF direction-finder ("land/<sensor_id>/radar/
+# neutral/radar" — see protocols/vendors/asterix/cat.py's own CAT-34 site
+# publisher for the same field names). Bare JSON, no protobuf view — there
+# is no per-vendor schema for this and a translation layer reading it
+# should never require one.
+def antenna_to_site(antenna: dict, ref_ts: float) -> dict | None:
+    lat, lon = antenna.get("latitude"), antenna.get("longitude")
+    if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+        return None
+    antenna_id = antenna.get("antennaID")
+    if antenna_id is None:
+        return None
+    site = {
+        "_ts": ref_ts,
+        "_src": "AARTOS",
+        "sensor_id": _site_key(antenna_id),
+        "sensor_name": antenna.get("antennaName") or "AARTOS",
+        "lat_deg": round(lat, 7),
+        "lon_deg": round(lon, 7),
+        # IsoLOG antennas are RF direction-finders — they listen, they never
+        # transmit. A translation layer distinguishing passive vs emitting
+        # radar icons should key off this flag, not the sensor's identity.
+        "passive": True,
+    }
+    elevation = antenna.get("elevation")
+    if elevation is not None:
+        site["geo_alt_m"] = round(elevation, 2)
+    return site
+
+
+def site_topic(site: dict) -> str:
+    return "{}/land/{}/radar/neutral/radar".format(TOPIC_ROOT, site["sensor_id"])
+
+
+def run() -> None:
+    session = open_session()
+
+    def on_sample(sample) -> None:
+        try:
+            payload = json.loads(payload_bytes(sample).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return
+        key = str(sample.key_expr)
+        host = key[len(RAW_PREFIX):] if key.startswith(RAW_PREFIX) else "unknown"
+        seen = _seen.setdefault(host, {})
+
+        ref_ts = payload.get("startTime") or time.time()
+        data = payload.get("data") or {}
+        trackings = data.get("trackings") or []
+        now_ids: set[str] = set()
+
+        for antenna in data.get("antennas") or []:
+            site = antenna_to_site(antenna, ref_ts)
+            if site is None:
+                continue
+            session.put(site_topic(site), json.dumps(site).encode(), encoding="application/json")
+
+        for tracking in trackings:
+            track_id = tracking.get("trackID")
+            if track_id is None:
+                continue
+            now_ids.add(str(track_id))
+            if not tracking.get("trackValid", True):
+                continue
+            track = tracking_to_track(tracking, ref_ts)
+            if track is None:
+                continue
+            track["uid"] = "aartos-{}-{}".format(host, track_id)
+            publish_dual(session, topic_for_track(track), track, AartosTrack)
+
+        # Tombstone any previously-seen track (for this host) that dropped
+        # out of this sample, so it does not linger as a ghost marker.
+        for gone_id in set(seen) - now_ids:
+            tombstone = {
+                "uid": "aartos-{}-{}".format(host, gone_id),
+                "_ts": time.time(),
+                "_delete": True,
+            }
+            session.put("{}/air/aartos/unknown/uav".format(TOPIC_ROOT),
+                        json.dumps(tombstone).encode(), encoding="application/json")
+
+        seen.clear()
+        seen.update({tid: time.time() for tid in now_ids})
+
+    subscriber = subscribe(session, INPUT_TOPIC, on_sample)
+    print("AARTOS translator: {} -> {}/air/aartos/*/uav".format(INPUT_TOPIC, TOPIC_ROOT), flush=True)
+    try:
+        while True:
+            time.sleep(60)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        subscriber.undeclare()
+        session.close()
+
+
+if __name__ == "__main__":
+    run()

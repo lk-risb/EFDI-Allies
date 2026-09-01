@@ -1,34 +1,56 @@
-fix: make zenoh an optional dependency in the translation layer
+feat: add Aaronia AARTOS drone-tracking translator
 
-protocols/vendors/asterix/cat.py, protocols/vendors/sapient/flex335.py,
-and protocols/fusion.py each did a hard top-level `import zenoh`, so none
-of them could be imported at all in a project without the zenoh package
-installed — even though the actual decode/encode/correlation logic never
-touches zenoh; only the session-lifecycle helpers (make_config,
-open_session, the --zenoh-raw CLI path) do.
+New vendor: Aaronia AARTOS (RTSA-Suite PRO's HTTP Server flow-graph
+block), following this repo's existing bridge/translator split
+(asterix_bridge.py + cat.py is the reference pattern) and its
+self-contained, deployment-agnostic convention — nothing here assumes
+EFDI's own network layout or a specific partner's connection method.
 
-Changed all `import zenoh` (8 occurrences in cat.py — one per per-category
-section header — plus one each in flex335.py and fusion.py) to a guarded
-`try/except ImportError: zenoh = None`, and made the `ZError` alias fall
-back to `Exception` when zenoh isn't present. Updated the two stale header
-comments in cat.py/flex335.py that claimed "no dependency beyond zenoh."
+- bridges/aartos_bridge.py: relays raw AARTOS samples from an upstream
+  Zenoh router onto this pod's own local one (an ally pod has no direct
+  network path to the vendor laptop, only to whichever router already
+  receives its feed) — same shape as this repo's own asterix_bridge.py.
+  Config is entirely environment-driven: AARTOS_ZENOH_UPSTREAM_ENDPOINT/
+  AARTOS_ZENOH_UPSTREAM_ROOT/ZENOH_LOCAL_ENDPOINT. No host/port/IP for
+  the vendor system itself appears anywhere in this file.
 
-C2 bridges/layers (bridges/tak_bridge.py, bridges/sitaware_bridge.py,
-layers/tak_layer.py, layers/sitaware_layer.py) were left untouched on
-request — those are the actual C2 connection points and already worked
-correctly with zenoh, no reason to risk them.
+- protocols/vendors/aartos/aartos_json.py: decodes the landed samples
+  (Sample -> TrackState -> trackings[]/antennas[]) into canonical track
+  records and radar/sensor-site markers, self-contained per this repo's
+  convention (all gateway/track-view helpers inlined, zenoh optional).
+  Ported from EFDI's own decoder, including the antenna-site publisher
+  (each antenna's own surveyed position -> a passive-RF-direction-finder
+  site marker, same topic shape as ASTERIX CAT-34's radar sites) and the
+  operator/WiFi categorization scaffold (_OPERATOR_CATEGORIES) — see
+  docs/references/aartos/AARTOS.md for what's verified vs. provisional.
 
-protocols/vendors/stanag/stanag.py needed no change — it already took its
-zenoh session as an opaque parameter from the caller with zero import of
-its own, same pattern as EFDI's own protocols/vendors/*.py, which never
-hard-imported zenoh in the first place.
+- protocols/vendors/proto/aartos_json.proto: new schema, package
+  efdi.protocols.v2 matching this repo's other vendor schemas. Verified
+  compiles clean with protoc and satisfies compile-check.yml's
+  matching-schema-per-translator rule.
+
+- README.md: Layout/Building/Running sections updated for the new
+  files, including a dedicated paragraph on the bridge+translator split
+  and exactly which env vars to set for a different upstream topology
+  than this repo's own default assumption (mismatched topic roots,
+  etc.) — the actual "how to use the unhardcoded config" instructions
+  requested alongside this port.
+
+- docs/references/aartos/AARTOS.md (new) + docs/references/README.md:
+  source and trust write-up. This is the one vendor in this repo's
+  reference set built primarily from real-traffic observation against
+  a live Aaronia deployment rather than a stable published spec —
+  documented what was actually confirmed (antenna positions, /sample
+  vs /stream behavior, multiple HTTP Server blocks on one real system)
+  versus what remains unverified (trackings[] field mapping, the
+  operator/WiFi categorization — no such block has been observed yet).
 
 Validation:
-- python3 -c "import ast; ast.parse(...)" clean on all three edited files.
-- Real import test with the system python3 (no zenoh package installed):
-  fusion.py imports clean; cat.py imports clean end-to-end with stubbed
-  protobuf bindings (zenoh=None observed at runtime); flex335.py passes
-  the same guard and fails only later on an unrelated pre-existing
-  vendored dependency (sapient_msg), not on this change.
+- python3 -m compileall -q bridges layers protocols — clean.
+- protoc -I . --descriptor_set_out=... --include_imports
+  protocols/vendors/proto/aartos_json.proto — compiles clean.
+- Manually re-ran compile-check.yml's schema-matching loop (every
+  protocols/vendors/**/*.py has a matching protocols/vendors/proto/*.proto)
+  — passes, including the new aartos_json.py/aartos_json.proto pair.
 
 No git add, commit, or push was performed.
