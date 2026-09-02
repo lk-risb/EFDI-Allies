@@ -1,56 +1,58 @@
-feat: add Aaronia AARTOS drone-tracking translator
+fix: mirror EFDI's AARTOS delete-routing and categorization fixes
 
-New vendor: Aaronia AARTOS (RTSA-Suite PRO's HTTP Server flow-graph
-block), following this repo's existing bridge/translator split
-(asterix_bridge.py + cat.py is the reference pattern) and its
-self-contained, deployment-agnostic convention — nothing here assumes
-EFDI's own network layout or a specific partner's connection method.
+Found live during a real drone test against EFDI's own zenoh-gateway
+deployment (this repo's aartos_json.py/tak_layer.py are ported copies
+of that same code — see EFDI's own commit "fix: stale AARTOS track
+deletes never reached TAK, causing ghost drones" for the original
+diagnosis) and mirrored here to keep both repos in sync per this
+project's existing convention.
 
-- bridges/aartos_bridge.py: relays raw AARTOS samples from an upstream
-  Zenoh router onto this pod's own local one (an ally pod has no direct
-  network path to the vendor laptop, only to whichever router already
-  receives its feed) — same shape as this repo's own asterix_bridge.py.
-  Config is entirely environment-driven: AARTOS_ZENOH_UPSTREAM_ENDPOINT/
-  AARTOS_ZENOH_UPSTREAM_ROOT/ZENOH_LOCAL_ENDPOINT. No host/port/IP for
-  the vendor system itself appears anywhere in this file.
+- layers/tak_layer.py: its only `_delete` handling was gated to
+  `track.get("sensor_type") == "acoustic"` — a narrower, differently-
+  shaped tombstone (real lat/lon, recolors a sensor marker) than
+  AARTOS's bare `{"uid", "_ts", "_delete": true}` one, which never
+  matched it and fell through unhandled. A stale track's marker then
+  sat on the map for its full stale timer instead of disappearing —
+  and with RTSA-Suite PRO reassigning a fresh trackID to the same
+  physical drone almost every poll cycle, this piled up into multiple
+  simultaneous "drones" on screen for one real aircraft. Added a
+  generic fallback: any track carrying `_delete` now gets a new
+  `_delete_point_cot()` — a standard CoT "delete point" event
+  (`t-x-d-d`) built from just the uid, needing no lat/lon (unlike
+  `track_to_cot()`, which returns `None` without one).
+- protocols/vendors/aartos/aartos_json.py: independently, every
+  tombstone was published to one fixed topic (`air/aartos/unknown/uav`)
+  regardless of what topic the track's live publishes actually used.
+  A translation layer holding one subscription per affiliation (as
+  tak_layer.py does) would never route a hostile/friendly track's
+  delete to its own subscriber. Added `_last_topic` (parallel to the
+  existing `_seen` map) to remember each trackID's last live-publish
+  topic and send its tombstone there instead.
+- protocols/vendors/aartos/aartos_json.py: wired the previously-dead
+  `_OPERATOR_CATEGORIES` set (`wlan`/`remote`/`poa`) into
+  `tracking_to_track()`/`topic_for_track()` — a tracking entry whose
+  categoryName matches now gets `object_class: "unit"` and routes to
+  `land/aartos/<affiliation>/unit` instead of
+  `air/aartos/<affiliation>/uav`, so a drone operator's position
+  renders as a ground unit instead of an airborne UAV marker.
+- protocols/vendors/aartos/aartos_json.py: removed
+  `aartos_predicted_lat_deg`/`aartos_predicted_lon_deg`, populated
+  straight from AARTOS's `predxpos`/`predypos` — those are local ENU
+  offsets in meters (same family as `xpos`/`ypos`/`zpos`), not degrees.
+  Mislabeled; harmless in practice since nothing read those two
+  fields, but wrong data left in place is still wrong data.
 
-- protocols/vendors/aartos/aartos_json.py: decodes the landed samples
-  (Sample -> TrackState -> trackings[]/antennas[]) into canonical track
-  records and radar/sensor-site markers, self-contained per this repo's
-  convention (all gateway/track-view helpers inlined, zenoh optional).
-  Ported from EFDI's own decoder, including the antenna-site publisher
-  (each antenna's own surveyed position -> a passive-RF-direction-finder
-  site marker, same topic shape as ASTERIX CAT-34's radar sites) and the
-  operator/WiFi categorization scaffold (_OPERATOR_CATEGORIES) — see
-  docs/references/aartos/AARTOS.md for what's verified vs. provisional.
+Also updated docs/references/aartos/AARTOS.md and docs/references/
+README.md: located and fetched the actual "RTSA HTTP Stream Server
+Endpoints" vendor PDF (publicly hosted on Aaronia's own SPECTRAN V6
+support forum, not vendor-private as originally assumed) — confirms
+every HTTP Server block exposes the identical fixed endpoint set
+regardless of what's wired to it, and that an unwired block's
+/healthstatus comes back as an empty-but-well-formed tree by design.
+Also recorded a second real-deployment block (WiFi/operator-position
+detection, port 54664) reproducing the exact "unwired block" signature
+documented from the first one.
 
-- protocols/vendors/proto/aartos_json.proto: new schema, package
-  efdi.protocols.v2 matching this repo's other vendor schemas. Verified
-  compiles clean with protoc and satisfies compile-check.yml's
-  matching-schema-per-translator rule.
-
-- README.md: Layout/Building/Running sections updated for the new
-  files, including a dedicated paragraph on the bridge+translator split
-  and exactly which env vars to set for a different upstream topology
-  than this repo's own default assumption (mismatched topic roots,
-  etc.) — the actual "how to use the unhardcoded config" instructions
-  requested alongside this port.
-
-- docs/references/aartos/AARTOS.md (new) + docs/references/README.md:
-  source and trust write-up. This is the one vendor in this repo's
-  reference set built primarily from real-traffic observation against
-  a live Aaronia deployment rather than a stable published spec —
-  documented what was actually confirmed (antenna positions, /sample
-  vs /stream behavior, multiple HTTP Server blocks on one real system)
-  versus what remains unverified (trackings[] field mapping, the
-  operator/WiFi categorization — no such block has been observed yet).
-
-Validation:
-- python3 -m compileall -q bridges layers protocols — clean.
-- protoc -I . --descriptor_set_out=... --include_imports
-  protocols/vendors/proto/aartos_json.proto — compiles clean.
-- Manually re-ran compile-check.yml's schema-matching loop (every
-  protocols/vendors/**/*.py has a matching protocols/vendors/proto/*.proto)
-  — passes, including the new aartos_json.py/aartos_json.proto pair.
+Verified: `python3 -m py_compile` clean on both changed files.
 
 No git add, commit, or push was performed.

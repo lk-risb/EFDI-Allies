@@ -217,13 +217,29 @@ _AFFILIATION = {
 # (RF/WiFi direction-finding of the control link) rather than the airframe
 # itself — seen in AARTOS's own /dronesdb category list, alongside airframe
 # types like Drone/Fixedwing/Glider. These render as a ground unit, not a
-# UAV, using the same alertLevel-derived affiliation as the drone. Not yet
-# wired into a distinct topic here — same state as EFDI's own translator.
+# UAV, using the same alertLevel-derived affiliation as the drone. Matched
+# case-insensitively — /dronesdb lists them capitalized ("WLAN", "Remote",
+# "POA") but this set stays lowercase.
 _OPERATOR_CATEGORIES = {"wlan", "remote", "poa"}
+
+
+def _is_operator_track(tracking: dict) -> bool:
+    return str(tracking.get("categoryName") or "").strip().lower() in _OPERATOR_CATEGORIES
+
 
 # trackID -> last-seen epoch, kept separately per source host so two
 # independent RTSA-Suite instances never tombstone each other's tracks.
 _seen: dict[str, dict[str, float]] = {}
+
+# trackID -> the exact topic its last live publish went to, kept alongside
+# _seen. A tombstone must reach the same subscription the live track did on
+# the receiving translation layer (each affiliation/domain combination is
+# typically its own separate subscription there, as it is in EFDI's own
+# tak_layer.py) — publishing every tombstone to one fixed topic meant a
+# hostile or friendly track's delete never reached its own subscriber and
+# only ever cleared an unrelated "unknown" one, leaving expired
+# hostile/friendly markers stuck until their stale timer ran out.
+_last_topic: dict[str, dict[str, str]] = {}
 
 
 def _velocity(tracking: dict) -> tuple[float | None, float | None]:
@@ -260,7 +276,7 @@ def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
         "lat_deg": round(lat, 7),
         "lon_deg": round(lon, 7),
         "callsign": tracking.get("droneName") or tracking.get("categoryName") or "AARTOS-{}".format(track_id),
-        "object_class": "uav",
+        "object_class": "unit" if _is_operator_track(tracking) else "uav",
         "aartos_category": tracking.get("categoryName"),
         "aartos_alert_level": alert,
         "aartos_probability": tracking.get("probability"),
@@ -273,15 +289,24 @@ def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
     if speed is not None:
         track["speed_ms"] = speed
         track["heading_deg"] = heading
-    pred_lat, pred_lon = tracking.get("predxpos"), tracking.get("predypos")
-    if pred_lat is not None and pred_lon is not None:
-        track["aartos_predicted_lat_deg"] = pred_lat
-        track["aartos_predicted_lon_deg"] = pred_lon
+    # predxpos/predypos are local ENU offsets in meters (same family as
+    # xpos/ypos/zpos, all 0 for a stationary reference), NOT degrees — a
+    # prior version of this decoder mislabeled them as
+    # aartos_predicted_lat_deg/lon_deg and published them as if they were
+    # real coordinates. Left out entirely rather than mistranslated:
+    # projecting them into real lat/lon would need the antenna's own
+    # azimuth/heading, which this decoder does not currently derive.
     return track
 
 
 def topic_for_track(track: dict) -> str:
     affiliation = _AFFILIATION.get(track.get("aartos_alert_level", "unknown"), "unknown")
+    # An operator/controller position is a person standing on the ground, not
+    # an airframe — route it onto the land/**/{aff}/unit/** wildcard instead
+    # of the air/**/{aff}/uav/** one every other AARTOS track uses (matches
+    # EFDI's own tak_layer.py's _TOPIC_COT entries).
+    if track.get("object_class") == "unit":
+        return "{}/land/aartos/{}/unit".format(TOPIC_ROOT, affiliation)
     return "{}/air/aartos/{}/uav".format(TOPIC_ROOT, affiliation)
 
 
@@ -352,6 +377,8 @@ def run() -> None:
                 continue
             session.put(site_topic(site), json.dumps(site).encode(), encoding="application/json")
 
+        last_topic = _last_topic.setdefault(host, {})
+
         for tracking in trackings:
             track_id = tracking.get("trackID")
             if track_id is None:
@@ -363,18 +390,26 @@ def run() -> None:
             if track is None:
                 continue
             track["uid"] = "aartos-{}-{}".format(host, track_id)
-            publish_dual(session, topic_for_track(track), track, AartosTrack)
+            topic = topic_for_track(track)
+            publish_dual(session, topic, track, AartosTrack)
+            last_topic[str(track_id)] = topic
 
         # Tombstone any previously-seen track (for this host) that dropped
-        # out of this sample, so it does not linger as a ghost marker.
+        # out of this sample, so it does not linger as a ghost marker. Must
+        # go to the SAME topic the track's live publishes used — a
+        # translation layer typically holds one separate subscription per
+        # affiliation/domain (EFDI's own tak_layer.py does), so a tombstone
+        # sent anywhere else (e.g. a fixed "unknown/uav" regardless of the
+        # track's real affiliation) never reaches the subscriber that
+        # actually rendered the marker, and it never gets cleared.
         for gone_id in set(seen) - now_ids:
             tombstone = {
                 "uid": "aartos-{}-{}".format(host, gone_id),
                 "_ts": time.time(),
                 "_delete": True,
             }
-            session.put("{}/air/aartos/unknown/uav".format(TOPIC_ROOT),
-                        json.dumps(tombstone).encode(), encoding="application/json")
+            topic = last_topic.pop(gone_id, "{}/air/aartos/unknown/uav".format(TOPIC_ROOT))
+            session.put(topic, json.dumps(tombstone).encode(), encoding="application/json")
 
         seen.clear()
         seen.update({tid: time.time() for tid in now_ids})

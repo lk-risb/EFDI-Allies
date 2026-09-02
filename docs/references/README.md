@@ -150,15 +150,36 @@ honest about what the code actually rests on.
 
 ### Aaronia AARTOS (`vendors/aartos/aartos_json.py`)
 
-No single fetched URL underlies this one — Aaronia's "RTSA-Suite PRO JSON
-Protocol Documentation" and "HTTP Stream Server Endpoints" material is
-vendor-distributed documentation, not published at a stable public URL, so
-this is the one entry in this list built primarily from real-traffic
-observation against a live system rather than a cited document. See
-`aartos/AARTOS.md` for exactly what was confirmed against that real
+Built primarily from real-traffic observation against a live system, plus
+one vendor document actually fetched and read:
+
+- [`RTSA-http-Stream-Server-Endpoints-9.pdf`](https://v6-forum.aaronia.de/wp-content/uploads/asgarosforum/358/RTSA-http-Stream-Server-Endpoints-9.pdf)
+  — Aaronia's own "HTTP Stream Server Endpoints" protocol document,
+  attached to a thread on Aaronia's SPECTRAN V6 support forum
+  ([`v6-forum.aaronia.de/forum/topic/rtsa-suite-pro-http-streaming/`](https://v6-forum.aaronia.de/forum/topic/rtsa-suite-pro-http-streaming/)).
+  Fetched 2026-09-02 to answer a specific question (is there a distinct
+  "WiFi detection" HTTP endpoint?) — confirmed there isn't: every HTTP
+  Server block exposes the identical endpoint set
+  (`/sample`/`/samples`/`/stream`/`/inputs`/`/control`/`/remoteconfig`/
+  `/info`/`/healthstatus`/`/user`) regardless of what's wired to it, and
+  `/healthstatus`'s own documented shape (one child item per *health-aware
+  block*) is what makes an unwired block's health tree come back empty.
+  Not vendored into this repo — support-forum material of unclear
+  copyright status, unlike `asterix-specs` (BSD-3-Clause) or SAPIENT's
+  Dstl schema (Apache-2.0).
+- Aaronia's companion "RTSA-Suite PRO JSON Protocol Documentation" (the
+  actual `trackings[]`/`antennas[]` data-shape reference, as opposed to
+  the endpoint-list PDF above) remains unlocated at a stable public URL —
+  that part of this decoder is still built from real-traffic observation,
+  not a cited document.
+
+See `aartos/AARTOS.md` for exactly what was confirmed against the real
 deployment (antenna positions, `/sample` vs `/stream` behavior, multiple
-HTTP Server blocks on one system) versus what remains provisional (the
-`trackings[]` field mapping, the operator/WiFi categorization).
+HTTP Server blocks on one system — including a second block added
+2026-09-02 for WiFi/operator-position finding, confirmed still unwired via
+its empty `/healthstatus` tree, cross-checked against the endpoint doc
+above) versus what remains provisional (the `trackings[]` field mapping,
+the operator/WiFi categorization).
 
 ### SAPIENT / BSI Flex 335 (`vendors/sapient/flex335.py`)
 
