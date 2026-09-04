@@ -1,58 +1,42 @@
-fix: mirror EFDI's AARTOS delete-routing and categorization fixes
+fix: mirror EFDI's stable per-class AARTOS identity and jitter fixes
 
 Found live during a real drone test against EFDI's own zenoh-gateway
-deployment (this repo's aartos_json.py/tak_layer.py are ported copies
-of that same code — see EFDI's own commit "fix: stale AARTOS track
-deletes never reached TAK, causing ghost drones" for the original
-diagnosis) and mirrored here to keep both repos in sync per this
-project's existing convention.
+deployment (this repo's aartos_json.py is a ported copy of that same
+code) and mirrored here to keep both repos in sync per this project's
+existing convention.
 
-- layers/tak_layer.py: its only `_delete` handling was gated to
-  `track.get("sensor_type") == "acoustic"` — a narrower, differently-
-  shaped tombstone (real lat/lon, recolors a sensor marker) than
-  AARTOS's bare `{"uid", "_ts", "_delete": true}` one, which never
-  matched it and fell through unhandled. A stale track's marker then
-  sat on the map for its full stale timer instead of disappearing —
-  and with RTSA-Suite PRO reassigning a fresh trackID to the same
-  physical drone almost every poll cycle, this piled up into multiple
-  simultaneous "drones" on screen for one real aircraft. Added a
-  generic fallback: any track carrying `_delete` now gets a new
-  `_delete_point_cot()` — a standard CoT "delete point" event
-  (`t-x-d-d`) built from just the uid, needing no lat/lon (unlike
-  `track_to_cot()`, which returns `None` without one).
-- protocols/vendors/aartos/aartos_json.py: independently, every
-  tombstone was published to one fixed topic (`air/aartos/unknown/uav`)
-  regardless of what topic the track's live publishes actually used.
-  A translation layer holding one subscription per affiliation (as
-  tak_layer.py does) would never route a hostile/friendly track's
-  delete to its own subscriber. Added `_last_topic` (parallel to the
-  existing `_seen` map) to remember each trackID's last live-publish
-  topic and send its tombstone there instead.
-- protocols/vendors/aartos/aartos_json.py: wired the previously-dead
-  `_OPERATOR_CATEGORIES` set (`wlan`/`remote`/`poa`) into
-  `tracking_to_track()`/`topic_for_track()` — a tracking entry whose
-  categoryName matches now gets `object_class: "unit"` and routes to
-  `land/aartos/<affiliation>/unit` instead of
-  `air/aartos/<affiliation>/uav`, so a drone operator's position
-  renders as a ground unit instead of an airborne UAV marker.
-- protocols/vendors/aartos/aartos_json.py: removed
-  `aartos_predicted_lat_deg`/`aartos_predicted_lon_deg`, populated
-  straight from AARTOS's `predxpos`/`predypos` — those are local ENU
-  offsets in meters (same family as `xpos`/`ypos`/`zpos`), not degrees.
-  Mislabeled; harmless in practice since nothing read those two
-  fields, but wrong data left in place is still wrong data.
+- Replaced the plain per-trackID `_seen`/tombstone bookkeeping with a
+  stable per-(host, object_class) identity (`_class_identity`).
+  RTSA-Suite PRO reassigns a fresh trackID to the same physical drone
+  almost every poll cycle; diffing raw trackIDs meant every
+  reassignment forced a delete-then-recreate cycle on the receiving
+  translation layer, which could leave two or three markers visible
+  for one real aircraft. Keying identity by object_class ("uav" vs
+  "unit") instead means the same marker just keeps updating in place
+  across a trackID churn.
+- Added `_CLASS_GONE_GRACE_S` (5s, measured against AARTOS's own
+  sample timestamp, not wall-clock): a class is only tombstoned after
+  being absent a full grace window, not on the first sample that
+  misses it. AARTOS's own detection is noisy enough to skip a class
+  for one poll and pick it back up a second later even though the
+  physical object never left — tombstoning on that first miss
+  reproduced the same churn the identity scheme exists to prevent,
+  just triggered by a detection gap instead of a trackID change.
+- Added `_ANTENNA_FALLBACK_RADIUS_M` (40m) + a haversine distance
+  check: a single-antenna bearing-only fix appears to default to
+  reporting that antenna's own surveyed coordinates rather than a
+  real triangulated point — confirmed live, a stationary drone's
+  reported position repeatedly landed within a few meters of
+  whichever IsoLOG site last reported a usable bearing. A position
+  this close to any antenna site in the same sample is now skipped
+  instead of published, so the marker holds its last real position
+  instead of visibly snapping onto a radar site.
+- Tombstone routing now falls back on domain (unit -> land, uav ->
+  air) instead of always assuming air/uav, fixing a case where an
+  identity that only ever matched the antenna-fallback filter (never
+  had a real publish, so no last_topic entry) would tombstone to the
+  wrong domain.
 
-Also updated docs/references/aartos/AARTOS.md and docs/references/
-README.md: located and fetched the actual "RTSA HTTP Stream Server
-Endpoints" vendor PDF (publicly hosted on Aaronia's own SPECTRAN V6
-support forum, not vendor-private as originally assumed) — confirms
-every HTTP Server block exposes the identical fixed endpoint set
-regardless of what's wired to it, and that an unwired block's
-/healthstatus comes back as an empty-but-well-formed tree by design.
-Also recorded a second real-deployment block (WiFi/operator-position
-detection, port 54664) reproducing the exact "unwired block" signature
-documented from the first one.
-
-Verified: `python3 -m py_compile` clean on both changed files.
+Verified: python3 -m py_compile / ast.parse clean.
 
 No git add, commit, or push was performed.
