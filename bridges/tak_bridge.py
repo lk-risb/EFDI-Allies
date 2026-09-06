@@ -580,7 +580,13 @@ def run(args) -> None:
     if args.tls and not args.ca:
         raise SystemExit("--ca / TAK_CA is required when --tls is specified")
 
-    session = open_session()
+    while True:
+        try:
+            session = open_session()
+            break
+        except Exception as exc:
+            print("TAK bridge Zenoh connect failed: {} — retry in {}s".format(exc, _RECONNECT_S), flush=True)
+            time.sleep(_RECONNECT_S)
     raw_pub = session.declare_publisher(_RAW_TOPIC)
 
     print("TAK CoT ingress bridge started", flush=True)

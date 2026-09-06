@@ -1,29 +1,35 @@
-fix: carry classification markings through to CoT/NVG egress
+fix: close remaining Zenoh session-open retry-loop gaps
 
-Mirrors the equivalent fix in EFDI's main repo (compose/layers/tak_layer.py,
-compose/layers/sitaware_layer.py) to keep both repos in sync per this
-project's existing convention.
+Mirrors the equivalent fix in EFDI's main repo, plus two gaps found here
+specifically that were never carried over from that repo's own earlier
+fixes.
 
-- tak_layer.py's track_to_cot(): set CoT event attributes "access" and
-  "caveat" from a track's generic "classification"/"classification_caveat"
-  keys, when present. These are real, standard CoT event attributes (used
-  by ATAK/WinTAK/TAK Server), confirmed against snstac/pytak's own
-  cot_event() builder — not an invention here.
-- sitaware_layer.py's track_to_nvg_item(): set the NVG root element's own
-  "classification" attribute from the same generic "classification" key.
-  Confirmed against a real vendored NVG 1.5 XSD (nvg.data.xsd's nvgType):
-  "recommended... at least one of the words unclassified, restricted,
-  confidential or secret."
-- This repo has no NFFI decoder (EFDI's nffi.py, which now decodes NFFI's
-  secClassification/secCategory attributes into these same two generic
-  keys, has no equivalent here) — this change only adds the egress side,
-  so it takes effect the moment any decoder in this repo sets those keys.
+- protocols/vendors/asterix/cat.py: 25 of 26 ASTERIX category _main()
+  functions had no retry loop at all (only CAT-62 did) — every other
+  category could crash-loop permanently on any Zenoh hiccup
+- protocols/vendors/stanag/stanag.py: 2 of 6 call sites were unguarded
+  (_5516_run_zenoh_raw and the main STANAG 5516 run() entry point)
+- bridges/asterix_bridge.py: both the local and upstream Zenoh sessions
+  (zenoh.open(make_config(...)) directly, this repo's own style) were
+  unguarded
+- protocols/vendors/aartos/aartos_json.py's run() and bridges/
+  tak_bridge.py's main ingest session: both already fixed in the parent
+  EFDI repo, never mirrored here until now
 
-- Added docs/references/mip/MIP.md (pointer to the parent project's
-  sourcing); updated docs/references/tak/TAK.md, sitaware/SITAWARE.md,
-  and README.md with the above.
+Caught and fixed a self-inflicted bug mid-task: the cat.py bulk edit's
+literal string replacement also matched inside the one already-correct
+retry loop (CAT-62), since its 12-space indentation contains the 4-space
+search string as a trailing substring — this double-nested the loop and
+broke the syntax. Caught immediately via py_compile, repaired.
 
-Verified: python3 -m py_compile clean on both files. This repo has no test
-suite to run against.
+Verified: python3 -m py_compile clean on every touched file. This repo
+has no test suite to run against.
 
-No git add, commit, or push was performed.
+Note: an earlier commit (f4bfe17, "fix: mirror EFDI's AARTOS
+delete-routing and categorization fixes") also included the
+classification-marking changes to layers/tak_layer.py and
+layers/sitaware_layer.py (CoT access/caveat, NVG root classification) —
+that commit's message doesn't mention them, flagging here in case that's
+confusing later.
+
+No git add, commit, or push was performed for the above.
