@@ -41,6 +41,22 @@ polling contract works end to end; it is weaker evidence for whether every
 NVG element this file emits renders exactly as SitaWare's symbology engine
 intends for every SIDC/domain combination.
 
+### Classification marking: root `classification` attribute (2026-09-06)
+
+`track_to_nvg_item()` sets the NVG document's root `classification`
+attribute from a track's generic `classification` key, when present —
+confirmed against a real vendored NVG 1.5 XSD (`nvgType`'s own
+documentation: *"recommended... at least one of the words unclassified,
+restricted, confidential or secret"*) in the parent EFDI project — see its
+`docs/references/sitaware/SITAWARE.md` for that source. NVG has no
+equivalent to CoT's `caveat`, so a track's `classification_caveat` key has
+nothing to map onto here. Mirrored from the parent project's
+`sitaware_layer.py`, where `classification` is set from NFFI's
+`secClassification` — see the parent project's `docs/references/nffi/NFFI.md`
+and `docs/references/mip/MIP.md`. This repo has no NFFI decoder, so nothing
+currently produces this key here; the egress side is wired so it takes
+effect the moment something does.
+
 ## Why this file looks different from `../asterix-specs/ASTERIX.md`
 
 ASTERIX and SAPIENT both have an authoritative structured source that was

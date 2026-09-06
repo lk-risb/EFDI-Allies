@@ -30,10 +30,16 @@ re-deriving it.
   confidence is lower and why.
 - [`tak/TAK.md`](tak/TAK.md) — source and trust assessment for
   `layers/tak_layer.py` (CoT, MIL-STD-2525C/APP-6), including what has and
-  hasn't been checked against a real TAK client.
+  hasn't been checked against a real TAK client, and the CoT
+  `access`/`caveat` classification-marking attributes.
 - [`sitaware/SITAWARE.md`](sitaware/SITAWARE.md) — source and trust
   assessment for `layers/sitaware_layer.py` (NVG 2.0.2), including what has
-  and hasn't been checked against a real SitaWare instance.
+  and hasn't been checked against a real SitaWare instance, and the NVG
+  root `classification` attribute.
+- [`mip/MIP.md`](mip/MIP.md) — not a decoder source; points at the parent
+  EFDI project's `docs/references/mip/MIP.md` for where the classification
+  vocabulary `tak_layer.py`/`sitaware_layer.py` consume actually comes
+  from (this repo has no producer for it yet).
 
 ## How to read the trust levels
 

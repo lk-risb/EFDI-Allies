@@ -58,6 +58,21 @@ established, widely-cited symbol-code conventions every TAK/ATAK CoT
 producer uses, not from a fresh fetch of either standard's own text during
 the parent project.
 
+### Classification markings: `access`/`caveat` event attributes (2026-09-06)
+
+`track_to_cot()` sets the CoT `<event>`'s `access` and `caveat` attributes
+from a track's generic `classification`/`classification_caveat` keys, when
+present — real, standard CoT event attributes (confirmed against
+`snstac/pytak`'s `cot_event()`, which accepts them as named parameters
+mapped straight onto the identically-named XML attributes), not invented
+here. Mirrored from the parent EFDI project's `tak_layer.py`, where these
+keys are set from NFFI's `secClassification`/`secCategory` attributes —
+see the parent project's `docs/references/nffi/NFFI.md` and
+`docs/references/mip/MIP.md` for where that value actually comes from.
+This repo has no NFFI decoder, so nothing currently produces these keys
+here; the egress side is wired so it takes effect the moment something
+does.
+
 ## Why this file looks different from `../asterix-specs/ASTERIX.md`
 
 ASTERIX and SAPIENT both have an authoritative structured source that was

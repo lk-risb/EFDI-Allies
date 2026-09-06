@@ -638,6 +638,13 @@ def track_to_nvg_item(
 
     ET.register_namespace("", NVG_NS)
     root = ET.Element("{%s}nvg" % NVG_NS, {"version": NVG_VERSION})
+    # NVG's own root-level "classification" attribute (nvg.data.xsd nvgType;
+    # verified against the vendored 1.5 schema) — "recommended... at least
+    # one of the words unclassified, restricted, confidential or secret".
+    # Any source protocol that decodes classification data sets this
+    # generic key; this is the one place it reaches the wire for NVG.
+    if track.get("classification"):
+        root.set("classification", str(track["classification"]))
 
     point_attrs = {
         "uri":    "urn:efdi:" + urllib.parse.quote(uid, safe="-._~"),
