@@ -67,11 +67,24 @@ present — real, standard CoT event attributes (confirmed against
 mapped straight onto the identically-named XML attributes), not invented
 here. Mirrored from the parent EFDI project's `tak_layer.py`, where these
 keys are set from NFFI's `secClassification`/`secCategory` attributes —
-see the parent project's `docs/references/nffi/NFFI.md` and
-`docs/references/mip/MIP.md` for where that value actually comes from.
-This repo has no NFFI decoder, so nothing currently produces these keys
-here; the egress side is wired so it takes effect the moment something
-does.
+see `../nffi/NFFI.md` and `../mip/MIP.md` for where that value actually
+comes from. This repo's own NFFI decoder
+(`protocols/vendors/nffi/nffi.py`, added 2026-09-06 — see `../nffi/NFFI.md`)
+now produces these keys directly.
+
+### `_TOPIC_COT`'s Air/Sea/Space `friendly/unit` entries (2026-09-06)
+
+`land/**/friendly/unit/**` maps to `a-f-G-U-C`, but Air/Sea/Space have no
+equivalent of Ground's "-U-C" (Unit, Combat) function ID — confirmed against
+a real CoT type catalog
+([dB-SPL/cot-types](https://github.com/dB-SPL/cot-types)'s `CoTtypes.xml`):
+no `A-U`/`S-U` "unit" entry exists at all. MIL-STD-2525's Unit/Equipment/
+Installation split is Ground-only. `air/**/friendly/unit/**` and
+`sea/**/friendly/unit/**` use the dimension-only types the catalog does
+define instead (`a-f-A`, `a-f-S`), matching this file's existing `a-u-A`/
+`a-f-P` style. Mirrored from the parent project — see its own `TAK.md` for
+the full rationale, including why this needed fixing at all (`nffi.py`
+routes tracks off decoded domain now, not a hardcoded `land`).
 
 ## Why this file looks different from `../asterix-specs/ASTERIX.md`
 

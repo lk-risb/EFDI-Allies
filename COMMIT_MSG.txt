@@ -1,35 +1,50 @@
-fix: close remaining Zenoh session-open retry-loop gaps
+feat: port NFFI decoder; sync AARTOS topic shape; fix tombstone bug
 
-Mirrors the equivalent fix in EFDI's main repo, plus two gaps found here
-specifically that were never carried over from that repo's own earlier
-fixes.
+Mirrors the parent EFDI project's same-day NFFI domain-routing/echelon
+work and AARTOS taxonomy-alignment commit (e9225c5), plus a real bug
+found while syncing them.
 
-- protocols/vendors/asterix/cat.py: 25 of 26 ASTERIX category _main()
-  functions had no retry loop at all (only CAT-62 did) — every other
-  category could crash-loop permanently on any Zenoh hiccup
-- protocols/vendors/stanag/stanag.py: 2 of 6 call sites were unguarded
-  (_5516_run_zenoh_raw and the main STANAG 5516 run() entry point)
-- bridges/asterix_bridge.py: both the local and upstream Zenoh sessions
-  (zenoh.open(make_config(...)) directly, this repo's own style) were
-  unguarded
-- protocols/vendors/aartos/aartos_json.py's run() and bridges/
-  tak_bridge.py's main ingest session: both already fixed in the parent
-  EFDI repo, never mirrored here until now
-
-Caught and fixed a self-inflicted bug mid-task: the cat.py bulk edit's
-literal string replacement also matched inside the one already-correct
-retry loop (CAT-62), since its 12-space indentation contains the 4-space
-search string as a trailing substring — this double-nested the loop and
-broke the syntax. Caught immediately via py_compile, repaired.
-
-Verified: python3 -m py_compile clean on every touched file. This repo
-has no test suite to run against.
-
-Note: an earlier commit (f4bfe17, "fix: mirror EFDI's AARTOS
-delete-routing and categorization fixes") also included the
-classification-marking changes to layers/tak_layer.py and
-layers/sitaware_layer.py (CoT access/caveat, NVG root classification) —
-that commit's message doesn't mention them, flagging here in case that's
-confusing later.
+- protocols/vendors/nffi/nffi.py (new): self-contained port of the parent
+  project's protocols/random/nffi.py, at the state that file was in after
+  its schema rewrite, classification decode, unitSymbol SIDC domain-routing
+  fix, and echelon decode — same "inlined runtime helpers" convention as
+  this repo's own aartos_json.py. protocols/vendors/proto/nffi.proto (new)
+  is a flat, self-contained NffiTrack schema (no NormalizedTrack wrapper,
+  matching aartos_json.proto's style here) — includes nffi_echelon, which
+  the parent project's own .proto does not yet carry.
+  Verified: compiled nffi.proto with grpc_tools.protoc (system protoc
+  produced newer gencode than the test venv's protobuf runtime and failed
+  to load) and ran parse_nffi()/make_handler() end-to-end against a
+  synthetic NFFI document — domain routing, echelon decode, classification
+  decode, and both JSON/protobuf publish legs all confirmed working.
+  python3 -m py_compile clean. No test suite exists in this repo to add a
+  permanent regression test to.
+- layers/tak_layer.py, layers/sitaware_layer.py: added air/**/friendly/
+  unit/**, sea/**/friendly/unit/**, space/**/friendly/unit/** entries
+  (a-f-A/a-f-S/a-f-P and SFAP------*****/SFSP------*****/SFPP------*****)
+  — without them, an NFFI track now correctly domain-routed off "land"
+  would be invisible to both C2 layers instead of just mislabeled. No
+  Air/Sea/Space equivalent of Ground's "-U-C" (Unit, Combat) exists in
+  MIL-STD-2525/CoT — confirmed against a real CoT type catalog
+  (dB-SPL/cot-types' CoTtypes.xml) before adding anything, rather than
+  inventing a finer-grained code.
+- protocols/vendors/aartos/aartos_json.py: synced topic_for_track() to
+  match the parent project's e9225c5 ("align AARTOS topics with the
+  taxonomy") — inserts the passive_rf modality segment
+  (air/aartos/passive_rf/<affiliation>/uav) this repo's copy never picked
+  up.
+  Found and fixed a real bug while cross-checking the two files line by
+  line: the tombstone-fallback default_topic (used when an identity has
+  no cached last_topic entry) was never updated to include passive_rf
+  when the live-track path was, in both this repo and — until fixed the
+  same day — the parent project too. A tombstone taking that fallback
+  path would land on a topic no subscriber matches, leaving a stale
+  marker to expire on its own timer instead of clearing immediately.
+  Fixed here and in the parent project.
+- docs/references/nffi/NFFI.md (new), docs/references/mip/MIP.md,
+  docs/references/tak/TAK.md, docs/references/sitaware/SITAWARE.md,
+  docs/references/aartos/AARTOS.md, docs/references/README.md: documented
+  all of the above, including fixing two now-stale "this repo has no NFFI
+  decoder" claims in MIP.md/TAK.md/SITAWARE.md.
 
 No git add, commit, or push was performed for the above.

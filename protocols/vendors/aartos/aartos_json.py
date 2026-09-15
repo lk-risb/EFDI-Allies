@@ -200,7 +200,7 @@ RAW_PREFIX = TOPIC_ROOT + "/raw/aartos/"
 # alertLevel (vendor's own threat classification) -> the affiliation segment
 # tak_layer's _TOPIC_COT wildcards key off of on the EFDI side. A different
 # partner's own C2 translation layer only needs to honor the same
-# air/aartos/<affiliation>/uav topic shape — the affiliation values
+# air/aartos/passive_rf/<affiliation>/uav topic shape — the affiliation values
 # themselves (friendly/hostile/unknown) are the vendor's own vocabulary,
 # not an EFDI-specific one, so no partner-side change should be needed here.
 _AFFILIATION = {
@@ -340,14 +340,20 @@ def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
 
 
 def topic_for_track(track: dict) -> str:
+    """Semantic prefix (domain/source/modality/affiliation/entity) — see
+    docs/13-topic-taxonomy.md on the EFDI side this mirrors.
+
+    modality is `passive_rf`: AARTOS/IsoLOG antennas are RF direction-finders,
+    never active radar.
+    """
     affiliation = _AFFILIATION.get(track.get("aartos_alert_level", "unknown"), "unknown")
     # An operator/controller position is a person standing on the ground, not
     # an airframe — route it onto the land/**/{aff}/unit/** wildcard instead
     # of the air/**/{aff}/uav/** one every other AARTOS track uses (matches
     # EFDI's own tak_layer.py's _TOPIC_COT entries).
     if track.get("object_class") == "unit":
-        return "{}/land/aartos/{}/unit".format(TOPIC_ROOT, affiliation)
-    return "{}/air/aartos/{}/uav".format(TOPIC_ROOT, affiliation)
+        return "{}/land/aartos/passive_rf/{}/unit".format(TOPIC_ROOT, affiliation)
+    return "{}/air/aartos/passive_rf/{}/uav".format(TOPIC_ROOT, affiliation)
 
 
 def _key_segment(value: str) -> str:
@@ -503,13 +509,13 @@ def run() -> None:
             # (never published a real position) has no last_topic entry —
             # the fallback below must still route by domain (unit -> land,
             # everything else -> air), not always assume "air/uav".
-            default_topic = "{}/land/aartos/unknown/unit".format(TOPIC_ROOT) if cls == "unit" \
-                else "{}/air/aartos/unknown/uav".format(TOPIC_ROOT)
+            default_topic = "{}/land/aartos/passive_rf/unknown/unit".format(TOPIC_ROOT) if cls == "unit" \
+                else "{}/air/aartos/passive_rf/unknown/uav".format(TOPIC_ROOT)
             topic = last_topic.pop(cls, default_topic)
             session.put(topic, json.dumps(tombstone).encode(), encoding="application/json")
 
     subscriber = subscribe(session, INPUT_TOPIC, on_sample)
-    print("AARTOS translator: {} -> {}/air/aartos/*/uav".format(INPUT_TOPIC, TOPIC_ROOT), flush=True)
+    print("AARTOS translator: {} -> {}/air/aartos/passive_rf/*/uav".format(INPUT_TOPIC, TOPIC_ROOT), flush=True)
     try:
         while True:
             time.sleep(60)

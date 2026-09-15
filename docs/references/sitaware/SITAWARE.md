@@ -52,10 +52,22 @@ restricted, confidential or secret"*) in the parent EFDI project — see its
 equivalent to CoT's `caveat`, so a track's `classification_caveat` key has
 nothing to map onto here. Mirrored from the parent project's
 `sitaware_layer.py`, where `classification` is set from NFFI's
-`secClassification` — see the parent project's `docs/references/nffi/NFFI.md`
-and `docs/references/mip/MIP.md`. This repo has no NFFI decoder, so nothing
-currently produces this key here; the egress side is wired so it takes
-effect the moment something does.
+`secClassification` — see `../nffi/NFFI.md` and `../mip/MIP.md`. This
+repo's own NFFI decoder (`protocols/vendors/nffi/nffi.py`, added
+2026-09-06 — see `../nffi/NFFI.md`) now produces this key directly.
+
+### `_TOPIC_SIDC`'s Air/Sea/Space `friendly/unit` entries (2026-09-06)
+
+`land/**/friendly/unit/**` maps to `SFGPU-----*****` — function ID `U`
+(Unit) + 5 dashes. Air/Sea/Space have no Unit/Equipment/Installation split
+in MIL-STD-2525 the way Ground does (confirmed against a real CoT type
+catalog while fixing the TAK-side equivalent — see `../tak/TAK.md`), so
+there's no `U`-equivalent letter to use for them. Used a fully unspecified
+(all-dash) function ID instead — `SFAP------*****` (air), `SFSP------*****`
+(sea, also covers subsurface), `SFPP------*****` (space) — matching this
+file's own existing `space/**/*/satellite/**` entries' "no function ID"
+pattern. Mirrored from the parent project — see its own `SITAWARE.md` for
+the full rationale.
 
 ## Why this file looks different from `../asterix-specs/ASTERIX.md`
 

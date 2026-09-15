@@ -107,3 +107,29 @@ synthetic self-consistency check:
   is even wired into `tracking_to_track()`/`topic_for_track()` yet (as of
   this entry, it isn't — the field is computed but unused). Treat this
   mapping as provisional until the block goes live and a real one is seen.
+
+## Synced 2026-09-06: topic shape drift, plus a real tombstone bug
+
+The parent EFDI project's own `aartos_json.py` had drifted ahead of this
+repo's mirror (commit `e9225c5`, "align AARTOS topics with the taxonomy"):
+`topic_for_track()` there inserts a `passive_rf` modality segment
+(`air/aartos/passive_rf/<affiliation>/uav`, matching
+`docs/13-topic-taxonomy.md`'s modality vocabulary — AARTOS/IsoLOG antennas
+are RF direction-finders, never active radar) that this repo's copy never
+picked up (`air/aartos/<affiliation>/uav`, no modality segment). Synced
+`topic_for_track()`, its default-fallback strings, and the startup log
+line to match.
+
+While cross-checking the two files line-by-line to sync them, found a real
+bug in the fallback path (present in both this repo and, until fixed the
+same day, the parent project too): the tombstone-fallback `default_topic`
+used when an identity has no cached `last_topic` entry
+(`air/aartos/unknown/uav` / `land/aartos/unknown/unit`) was never updated
+to include the `passive_rf` segment when the live-track path was. Since a
+tombstone must land on the exact topic key a subscriber is listening on
+(see the comment immediately above this code), any tombstone taking this
+fallback branch would go to a dead topic no subscription in a real
+translation layer (`tak_layer.py`'s `_TOPIC_COT`, this repo's own
+`layers/tak_layer.py`) matches — the marker would never clear, only
+expire on its own stale timer. Fixed here alongside the topic-shape sync;
+also fixed in the parent project's `aartos_json.py`.

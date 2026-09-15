@@ -36,10 +36,13 @@ re-deriving it.
   assessment for `layers/sitaware_layer.py` (NVG 2.0.2), including what has
   and hasn't been checked against a real SitaWare instance, and the NVG
   root `classification` attribute.
+- [`nffi/NFFI.md`](nffi/NFFI.md) — source and trust assessment for
+  `vendors/nffi/nffi.py` (added 2026-09-06): a straight port of the parent
+  EFDI project's decoder, points there for the underlying schema sourcing.
 - [`mip/MIP.md`](mip/MIP.md) — not a decoder source; points at the parent
   EFDI project's `docs/references/mip/MIP.md` for where the classification
-  vocabulary `tak_layer.py`/`sitaware_layer.py` consume actually comes
-  from (this repo has no producer for it yet).
+  vocabulary `tak_layer.py`/`sitaware_layer.py`/`nffi.py` consume actually
+  comes from.
 
 ## How to read the trust levels
 
