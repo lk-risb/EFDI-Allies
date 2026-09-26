@@ -220,7 +220,7 @@ def normalized_track_message(message_class, track: dict, affiliation: str):
 
 def wrapped_track_message(message_class, track: dict, affiliation: str = "unknown",
                           wrapper_field: str = "track"):
-    from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+    from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
     message = message_class()
     getattr(message, wrapper_field).CopyFrom(
@@ -540,7 +540,7 @@ class TrackFuser:
             # seamlessly (same ICAO-based UID, same marker in ATAK).
             affiliation = "mil" if track.get("is_military") else "civ"
             pub_topic = TOPIC_FUSED.format(TOPIC_ROOT, affiliation)
-            from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+            from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
             publish_collection(self._session, pub_topic, track, NormalizedTrack)
             if self._verbose:
                 ident = track.get("callsign") or track.get("icao24") or "?"
@@ -565,7 +565,7 @@ class TrackFuser:
         else:
             aff_slot = "mil" if adsb.get("is_military") else "civ"
         topic = TOPIC_FUSED.format(TOPIC_ROOT, aff_slot)
-        from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+        from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
         publish_collection(self._session, topic, fused, NormalizedTrack)
         if self._verbose:
             ident = (fused.get("callsign") or fused.get("icao24") or

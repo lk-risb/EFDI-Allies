@@ -34,28 +34,64 @@ protocols/
                            v2.0 schema (Apache-2.0, see LICENCE.txt) — the
                            official SAPIENT protobuf definitions.
     stanag/stanag.py       STANAG 4586/4607/4609/5516, one file (--proto N)
-    proto/
-      cat.proto               ASTERIX protobuf schema
-      aartos_json.proto       AARTOS protobuf schema
-      flex335.proto           EFDI's own SAPIENT wrapper schema
-      stanag.proto            STANAG protobuf schema
-      normalized_track.proto  Shared cross-protocol track message
-      raw_envelope.proto      Shared "original wire bytes" wrapper message
+    tytan/proto/, palantir/proto/, socbx/proto/, fpv/proto/, usareur/proto/
+                           Partner-provided/reverse-engineered .proto specs
+                           EFDI decodes but did not author — one top-level
+                           vendor directory each, split by type same as
+                           asterix/aartos/sapient/stanag above, just schema-
+                           only (no .py here: the ingress decoders that use
+                           these specs are internal to EFDI's own fabric
+                           wiring, not shared in this repo — see below).
+    random/
+      proto/                EFDI-authored .proto schemas not tied to one
+                             vendor — cat.proto, aartos_json.proto,
+                             flex335.proto, stanag.proto, nffi.proto,
+                             normalized_track.proto, raw_envelope.proto.
+                             Not under asterix/aartos/sapient/stanag's own
+                             directories because these contracts are shared
+                             cross-protocol infrastructure (normalized_track
+                             especially), not owned by one translator.
+      json/                  EFDI's own outbound JSON Schema definitions for
+                             topics that carry plain JSON rather than
+                             protobuf (no .proto exists for these —
+                             mavlink_command, mavlink_ack, sitaware_track,
+                             intcore_track, meteolt_forecast,
+                             radar_sensor_site, aartos_tombstone,
+                             dronuradaras_device_status).
+    "random" is the one directory name here that isn't a real vendor —
+    it holds schemas not tied to one named source, always nested under
+    vendors/ rather than at the top level. Mirrors EFDI's own
+    compose/protocols/vendors/random/ and compose/schemas/vendors/random/.
 layers/
   tak_layer.py             Zenoh tracks → TAK Server / ATAK CoT (egress)
   sitaware_layer.py        Zenoh tracks → SitaWare NVG 2.0.2 feed (egress)
 bridges/
-  asterix_bridge.py        Relays a remote ASTERIX Zenoh feed onto a local one
-  aartos_bridge.py         Relays a remote AARTOS raw-sample Zenoh feed onto a local one
-  tak_bridge.py            TAK Server CoT ingress → Zenoh
-  sitaware_bridge.py       SitaWare HQ REST ingress → Zenoh
+  vendors/
+    asterix/asterix_bridge.py    Relays a remote ASTERIX Zenoh feed onto a local one
+    aaronia/aartos_bridge.py     Relays a remote AARTOS raw-sample Zenoh feed onto a local one
+    tak/tak_bridge.py            TAK Server CoT ingress → Zenoh
+    sitaware/sitaware_bridge.py  SitaWare HQ REST ingress → Zenoh
 ```
 
-All EFDI-authored `.proto` schemas live under `protocols/vendors/proto/` — one
-location, regardless of which translator owns the message. The vendored
-`sapient_msg/` tree is kept separate on purpose: it's an unmodified copy of
-the official third-party schema (own `LICENCE.txt`), not something EFDI
-wrote, so folding it into `protocols/vendors/proto/` would blur that distinction.
+Each bridge gets its own vendor directory under `bridges/vendors/`, same
+convention as `protocols/vendors/` — no `random/` bucket needed here yet,
+every bridge in this repo is tied to a named source.
+
+All EFDI-authored, not-vendor-specific `.proto` schemas live under
+`protocols/vendors/random/proto/` — one location, regardless of which
+translator owns the message. The vendored `sapient_msg/` tree is kept
+separate on purpose: it's an unmodified copy of the official third-party
+schema (own `LICENCE.txt`), not something EFDI wrote, so folding it in
+would blur that distinction.
+
+Every vendor gets its own top-level directory under `protocols/vendors/`,
+split internally by type (`proto/`, and `json/`/`sapient/` where relevant) —
+the same split whether that vendor has real decoder code here (asterix,
+aartos, sapient, stanag) or only a schema (tytan, palantir, socbx, fpv,
+usareur — reverse-engineered from live trial-fabric traffic or a portal
+Schema viewer reference, no decoder shared in this repo). `random/` is the
+one directory that isn't a real vendor name: it holds schemas/scripts not
+tied to one named source, same convention EFDI's own repo uses.
 
 ## Building
 
@@ -67,15 +103,15 @@ an include root, so compile them separately from the rest:
 ```
 protoc -I . \
   --python_out=<out> \
-  protocols/vendors/proto/cat.proto \
-  protocols/vendors/proto/aartos_json.proto \
-  protocols/vendors/proto/stanag.proto \
-  protocols/vendors/proto/normalized_track.proto \
-  protocols/vendors/proto/raw_envelope.proto
+  protocols/vendors/random/proto/cat.proto \
+  protocols/vendors/random/proto/aartos_json.proto \
+  protocols/vendors/random/proto/stanag.proto \
+  protocols/vendors/random/proto/normalized_track.proto \
+  protocols/vendors/random/proto/raw_envelope.proto
 
 protoc -I . -I protocols/vendors/sapient \
   --python_out=<out> \
-  protocols/vendors/proto/flex335.proto
+  protocols/vendors/random/proto/flex335.proto
 
 protoc -I protocols/vendors/sapient \
   --python_out=<out> \
@@ -84,10 +120,10 @@ protoc -I protocols/vendors/sapient \
 ```
 
 `cat.py`, `aartos_json.py`, `stanag.py`, and `fusion.py` import the generated
-bindings as `protocols.vendors.proto.cat_pb2` /
-`protocols.vendors.proto.aartos_json_pb2` /
-`protocols.vendors.proto.stanag_pb2` /
-`protocols.vendors.proto.normalized_track_pb2`, and `flex335.py` also imports
+bindings as `protocols.vendors.random.proto.cat_pb2` /
+`protocols.vendors.random.proto.aartos_json_pb2` /
+`protocols.vendors.random.proto.stanag_pb2` /
+`protocols.vendors.random.proto.normalized_track_pb2`, and `flex335.py` also imports
 `sapient_msg.bsi_flex_335_v2_0.*_pb2` as a top-level package — put your
 output directory's root *and* `protocols/vendors/sapient` on `PYTHONPATH`
 alongside this repo's root.
@@ -111,14 +147,14 @@ or module. `fusion.py` follows the same rule: it duplicates its own
 ```
 python3 protocols/vendors/asterix/cat.py --category 48 --port 50048
 python3 protocols/vendors/aartos/aartos_json.py
-python3 bridges/aartos_bridge.py
+python3 bridges/vendors/aaronia/aartos_bridge.py
 python3 protocols/vendors/sapient/flex335.py --host <sensor-ip> --port 7001
 python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
 python3 protocols/fusion.py --verbose
 python3 layers/tak_layer.py --host <tak-server-ip> --port 8089 --tls --cert cert.pem --key key.pem --ca ca.pem
 python3 layers/sitaware_layer.py --port 8088
-python3 bridges/tak_bridge.py --host <tak-server-ip> --port 8089 --tls --ca ca.pem
-python3 bridges/sitaware_bridge.py --discover
+python3 bridges/vendors/tak/tak_bridge.py --host <tak-server-ip> --port 8089 --tls --ca ca.pem
+python3 bridges/vendors/sitaware/sitaware_bridge.py --discover
 ```
 
 `cat.py --category N` runs one ASTERIX category translator; see the module
@@ -136,7 +172,7 @@ partner's network layout:
 AARTOS_ZENOH_UPSTREAM_ENDPOINT=tcp/<upstream-router-host>:7448
 AARTOS_ZENOH_UPSTREAM_ROOT=<upstream pod's own topic root>   # optional, see below
 ZENOH_LOCAL_ENDPOINT=tcp/127.0.0.1:7448                      # this pod's own router
-python3 bridges/aartos_bridge.py
+python3 bridges/vendors/aaronia/aartos_bridge.py
 
 python3 protocols/vendors/aartos/aartos_json.py
 ```

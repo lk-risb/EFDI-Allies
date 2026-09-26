@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package efdi.protocols.v2;
 
-import "protocols/vendors/proto/normalized_track.proto";
+import "protocols/vendors/random/proto/normalized_track.proto";
 
 // Historical deployment profile only; enabled by STANAG4586_PROFILE after VSM ICD validation.
 message Stanag4586Track {

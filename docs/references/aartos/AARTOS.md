@@ -3,7 +3,7 @@
 `../../protocols/vendors/aartos/aartos_json.py` decodes the Aaronia AARTOS
 drone-tracking JSON format exposed by RTSA-Suite PRO's HTTP Server block
 (Sample -> TrackState -> `trackings[]`/`antennas[]`), landed locally by
-`../../bridges/aartos_bridge.py`.
+`../../bridges/vendors/aaronia/aartos_bridge.py`.
 
 ## Source
 

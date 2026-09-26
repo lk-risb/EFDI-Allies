@@ -26,7 +26,7 @@ import sys
 from namespace_prefix import topic_root
 from protocols.gateway import ZError, open_session, publish_dual, publish_native, subscribe
 from protocols.track_views import native_topic, semantic_topic
-from protocols.vendors.proto.stanag_pb2 import (
+from protocols.vendors.random.proto.stanag_pb2 import (
     Stanag4586Track, Stanag4607Track, Stanag4609Track, Stanag5516Track)
 
 

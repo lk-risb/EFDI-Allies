@@ -26,6 +26,6 @@ In scope: parsing/decoding bugs that could crash a process or misbehave on adver
 ## Notes for Reviewers
 
 - No secrets live in this repo. `apply_zenoh_auth()` is an intentional no-op stub in every file — the one place a deploying partner is expected to wire in their own Zenoh transport credentials; this repo ships no certificates, tokens, or endpoints.
-- CoT XML ingress (`bridges/tak_bridge.py`) parses untrusted input with `defusedxml`, not the stdlib `xml.etree.ElementTree`, specifically to reject entity-expansion attacks (XXE/billion-laughs) from a hostile or misbehaving TAK feed.
-- SitaWare HTTPS is enforced (`bridges/sitaware_bridge.py` refuses a plaintext `SITAWARE_URL`) so Basic Auth credentials a consumer supplies are never sent over an unencrypted channel.
+- CoT XML ingress (`bridges/vendors/tak/tak_bridge.py`) parses untrusted input with `defusedxml`, not the stdlib `xml.etree.ElementTree`, specifically to reject entity-expansion attacks (XXE/billion-laughs) from a hostile or misbehaving TAK feed.
+- SitaWare HTTPS is enforced (`bridges/vendors/sitaware/sitaware_bridge.py` refuses a plaintext `SITAWARE_URL`) so Basic Auth credentials a consumer supplies are never sent over an unencrypted channel.
 - Vendored schemas (`protocols/vendors/sapient/sapient_msg/`) are unmodified copies of the official upstream BSI Flex 335 v2.0 contract — do not hand-edit them; re-vendor from [dstl/SAPIENT-Proto-Files](https://github.com/dstl/SAPIENT-Proto-Files) instead, so this repo's wire format never silently diverges from the standard it claims to speak.

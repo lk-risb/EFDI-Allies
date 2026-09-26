@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package efdi.protocols.v2;
 
-import "protocols/vendors/proto/normalized_track.proto";
+import "protocols/vendors/random/proto/normalized_track.proto";
 
 // Matches EUROCONTROL CAT-001 Ed.1.4 monoradar plot/track reports. One
 // physical wire record can be a plot OR a track (see is_track) — the two

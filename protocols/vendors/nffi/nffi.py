@@ -3,7 +3,7 @@
 
 Subscribes to complete NFFI XML documents already published on this pod's
 own Zenoh router (by a partner's bridge, or a relay like this repo's
-bridges/tak_bridge.py upstream feed). This module owns no source socket,
+bridges/vendors/tak/tak_bridge.py upstream feed). This module owns no source socket,
 endpoint, or vendor-specific connection logic.
 
 NFFI is the Friendly Force Tracking exchange used by ADatP-36 / STANAG 5527.
@@ -193,7 +193,7 @@ def payload_bytes(sample) -> bytes:
     return bytes(payload)
 
 
-from protocols.vendors.proto.nffi_pb2 import NffiTrack
+from protocols.vendors.random.proto.nffi_pb2 import NffiTrack
 
 MAX_NFFI_XML = 10_000_000
 INPUT_TOPIC = os.environ.get("NFFI_INPUT_TOPIC") or TOPIC_ROOT + "/raw/nffi/**"

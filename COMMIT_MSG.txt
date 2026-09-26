@@ -1,64 +1,85 @@
-fix: tak_layer subscriptions had no reconnect catch-up or mid-session recovery
+fix: vendor-then-type directory convention for protocols/ and bridges/, plus a broken import class this move introduced
 
-Found via review of goat's own efdi-moon-pod reference examples
-(resilient_subscriber.py): every subscription here used plain
-session.declare_subscriber() — no history, no recovery. A network blip or
-this process's own restart (it gets SIGTERM'd on every supervisor/
-config-apply cycle; 103 restarts logged in one gateway's uptime this
-session) meant whatever was published while this process was down or
-reconnecting was gone for good — the exact mechanism behind tonight's
-"WinTAK map looks sparse after a restart" symptom.
+Mirrors the directory convention adopted this session in the parent EFDI
+repo: every schema/script directory splits by vendor first, then by type
+under it, with a `random/` bucket (nested under `vendors/`, not top-level)
+for anything not tied to one named source.
 
-layers/tak_layer.py: both subscription sites (the per-CoT-type loop over
-_TOPIC_COT, and the radar-status wildcard subscriber) now use
-zenoh.ext.declare_advanced_subscriber() instead of
-session.declare_subscriber(), with:
-  - history: max_age=300s, detect_late_publishers=True — on (re)connect,
-    catch up the last 5 minutes instead of starting cold. 300s covers every
-    _TOPIC_COT stale_s value except the 3600s weather-station one; a
-    longer window would mostly replay tracks the handlers' own staleness
-    logic immediately discards anyway.
-  - recovery: periodic_queries every 10s — heals a mid-session drop on its
-    own. Not heartbeat-based, since none of this fabric's publishers
-    (backbone_bridge, the ASTERIX/SAPIENT/STANAG bridges) implement the
-    advanced-publisher side of this pattern yet — periodic_queries is the
-    correct choice against plain publishers per goat's own reference notes.
-  - subscriber_detection=True — advertises this subscriber so a
-    late-joining advanced publisher (if one is ever added) can find it.
+bridges/: aartos_bridge.py, asterix_bridge.py, sitaware_bridge.py,
+tak_bridge.py — the 4 flat files here — moved into
+bridges/vendors/{aaronia,asterix,sitaware,tak}/. No `random/` bucket
+needed in this repo: every bridge here is tied to a named source.
 
-.undeclare() cleanup at shutdown is unchanged — AdvancedSubscriber exposes
-the same method, confirmed against the installed eclipse-zenoh==1.9.0
-package (matches this repo's pin).
+protocols/vendors/: the 5 partner-provided/reverse-engineered schemas
+(tytan, palantir, socbx, fpv, usareur) each gained a proto/ subfolder —
+tytan and socbx get two files each (c2.proto+interceptor_status.proto,
+socbx_alerts.proto+socbx_unified.proto), palantir/fpv/usareur one each.
+These are schema-only: no decoder .py exists for them in this repo (the
+ingress wiring that would use them is internal to EFDI's own fabric, not
+shared here), so no Python import needed fixing for this half of the move.
+tytan's c2.proto internal `import "protocols/vendors/tytan/proto/
+interceptor_status.proto"` already resolves correctly against protoc's -I
+include root.
 
-CROSS-REPO DEPENDENCY, hard requirement: this only works if the sibling
-EFDI repo's examples/zenoh-router.json5.tmpl carries its
-"pod-advanced-pubsub-internals" ACL rule (key_exprs: ["**/@adv/**"],
-granted to local-tcp) and that rendered config is actually deployed on the
-gateway this process runs against. zenoh.ext's advanced subscriber puts its
-own protocol traffic (the history/recovery query machinery) under
-"<topic>/@adv/sub/<zid>/..." NESTED under each subscribed topic — confirmed
-live this session that Zenoh's "**" wildcard never matches a chunk starting
-with "@", so even a blanket "**" ACL rule does not cover this. Without that
-rule on the gateway's router, this subscriber declares without error and
-runs exactly like the old plain subscriber it replaced — no crash, no log
-line, just silently no history/recovery benefit. History catch-up itself
-was confirmed live (throwaway zenohd 1.9.0, advanced publisher + advanced
-subscriber, both fixes applied) to work correctly once that ACL rule is
-present. Recovery (periodic_queries healing a mid-session gap) was NOT
-separately live-tested — it registers the same "@adv/sub/..." resource
-family observed during the history test, so it almost certainly has the
-same ACL dependency, but that specific behavior wasn't independently
-exercised this session.
+protocols/vendors/proto/ (7 EFDI-authored, not-vendor-specific contracts:
+aartos_json, cat, flex335, nffi, normalized_track, raw_envelope, stanag)
+moved to protocols/vendors/random/proto/ — same as the parent repo's
+identical move. 3 internal .proto cross-imports (flex335/cat/stanag each
+importing normalized_track.proto) already point at the new
+protocols/vendors/random/proto/ path.
 
-Not done, and deliberately out of scope for this change: upgrading any
-publisher to zenoh.ext.declare_advanced_publisher() (cache + heartbeat +
-publisher_detection) for true sequence-numbered miss recovery — every
-producer on this fabric is still a plain zenoh.Publisher, so recovery here
-is periodic-re-query-based rather than heartbeat-based. Worth doing on the
-handful of streams that must not silently drop (see goat's
-must_deliver_publisher.py reference), as a separate, deliberate change.
+BUG FOUND AND FIXED, not just moved: 7 Python files still imported the OLD
+flat protocols.vendors.proto.*_pb2 path after the .proto source files were
+already renamed out from under them — protocols/vendors/nffi/nffi.py,
+protocols/fusion.py (3 sites), bridges/vendors/tak/tak_bridge.py (2 sites),
+protocols/vendors/stanag/stanag.py, protocols/vendors/sapient/flex335.py
+(3 sites), protocols/vendors/aartos/aartos_json.py,
+protocols/vendors/asterix/cat.py (3 sites) — 13 import statements total,
+several of them top-level (module-load-time failure, not a deferred one).
+This is the exact same bug class the parent EFDI repo hit and fixed on its
+own identical move earlier this session (there: 18 import statements
+across 17 files, one of them only caught via a string-literal
+importlib.import_module() call, not a plain `import` grep) — except here
+it had never been fixed at all until this pass, despite the .proto files
+already showing as renamed in git status. Caught by grepping the dotted
+import STRING (protocols\.vendors\.proto\.), not just scanning for `import`
+lines, per the lesson recorded in the parent repo's own commit history for
+this same mistake. All 13 fixed to protocols.vendors.random.proto..
 
-No behavior change to what's decoded or forwarded — only how subscriptions
-recover from gaps. Verified: ast.parse clean, ruff check --select F,E9
-clean (one pre-existing unrelated F841 at line ~1714, not touched by this
-change).
+protocols/vendors/random/json/ created: this repo's own copy of the
+parent's 8 JSON Schema files (mavlink_command, mavlink_ack, sitaware_track,
+intcore_track, meteolt_forecast, radar_sensor_site, aartos_tombstone,
+dronuradaras_device_status) — schemas for topics that carry plain JSON
+rather than protobuf, documented here for the same reason the parent repo
+keeps them: this repo's own JSON-emitting paths carry the identical shape.
+
+.github/workflows/compile-check.yml: its schema-match loop built the
+expected schema path as protocols/vendors/proto/$(basename ...).proto —
+would have failed every CI run after the proto move (every SAPIENT
+translator's schema check reporting "Missing matching schema"). Fixed to
+protocols/vendors/random/proto/$(basename ...).proto.
+
+Doc/comment path updates (no behavior change, but would otherwise mislead
+a contributor): README.md's Layout section rewritten to describe the
+vendor+type convention and the corrected protoc invocation examples
+(protocols/vendors/random/proto/*.proto, not the old flat path);
+docs/references/aartos/AARTOS.md, docs/references/nffi/NFFI.md,
+protocols/vendors/aartos/aartos_json.py's own module docstring, and
+SECURITY.md's bridge path mentions all updated to the new bridges/vendors/
+locations.
+
+Verified: python3 -m py_compile clean on all 7 fixed Python files plus the
+4 moved bridge files. grep-verified zero remaining
+protocols.vendors.proto./protocols/vendors/proto/ references anywhere in
+the tree (code or docs) after the fix. No pre-generated *_pb2.py bindings
+are committed in this repo (protoc runs at CI/build time against whatever
+.proto layout exists on disk), so there was no stale generated-output
+directory to also clean up — unlike the parent repo, which regenerates via
+scripts/generate-protobuf.sh and had to confirm the auto-discovery still
+found the moved sources.
+
+Not done, deliberately out of scope: EFDI-Allies' own cat.proto remains a
+smaller/older message than EFDI's current one (missing ~90 generated
+CAT-010 fields) — pre-existing content drift between the two repos,
+unrelated to this directory move, noted previously and still not
+addressed here.

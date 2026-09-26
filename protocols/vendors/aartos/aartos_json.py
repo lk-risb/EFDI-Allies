@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aaronia AARTOS drone-tracking JSON on Zenoh -> normalized track records.
 
-bridges/aartos_bridge.py (this repo's relay variant) lands raw samples
+bridges/vendors/aaronia/aartos_bridge.py (this repo's relay variant) lands raw samples
 republished from the upstream EFDI router, verbatim, under
 ``.../raw/aartos/<host>``. This translator decodes the vendor's documented
 schema (Aaronia's "Drone Tracking JSON Format": Sample -> TrackState ->
@@ -28,7 +28,7 @@ topology is assumed. Set what your deployment needs and leave the rest:
   AARTOS_INPUT_TOPIC     Override the raw-sample subscribe topic entirely
                          if your deployment's bridge publishes somewhere
                          other than the default below. Rarely needed —
-                         only set this if bridges/aartos_bridge.py's own
+                         only set this if bridges/vendors/aaronia/aartos_bridge.py's own
                          AARTOS_ZENOH_UPSTREAM_ROOT/local topic_root()
                          don't already line up with this translator's
                          default (<topic_root>/raw/aartos/**).
@@ -42,7 +42,7 @@ topology is assumed. Set what your deployment needs and leave the rest:
                          ignores both.
 
 Nothing here needs to know the AARTOS laptop's own IP/port at all — that
-address only exists in bridges/aartos_bridge.py's AARTOS_HOST/AARTOS_PORT
+address only exists in bridges/vendors/aaronia/aartos_bridge.py's AARTOS_HOST/AARTOS_PORT
 config (or, for a relay setup like this repo's, in whichever upstream
 EFDI router's AARTOS_HOST/PORT config actually reaches that laptop). This
 translator only ever talks to your own local Zenoh router.
@@ -192,7 +192,7 @@ def payload_bytes(sample) -> bytes:
     return bytes(payload)
 
 
-from protocols.vendors.proto.aartos_json_pb2 import AartosTrack
+from protocols.vendors.random.proto.aartos_json_pb2 import AartosTrack
 
 INPUT_TOPIC = os.environ.get("AARTOS_INPUT_TOPIC") or TOPIC_ROOT + "/raw/aartos/**"
 RAW_PREFIX = TOPIC_ROOT + "/raw/aartos/"

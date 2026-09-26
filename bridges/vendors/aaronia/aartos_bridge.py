@@ -8,7 +8,7 @@ bridge instead subscribes to that same raw topic at the upstream router and
 republishes the exact bytes to the equivalent local topic.
 ``protocols/vendors/aartos/aartos_json.py`` does the decoding after the sample
 has entered the local router, same split as the ASTERIX relay
-(bridges/asterix_bridge.py) alongside protocols/vendors/asterix/cat.py.
+(bridges/vendors/asterix/asterix_bridge.py) alongside protocols/vendors/asterix/cat.py.
 """
 
 from __future__ import annotations

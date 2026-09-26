@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package efdi.protocols.v2;
 
-import "protocols/vendors/proto/normalized_track.proto";
+import "protocols/vendors/random/proto/normalized_track.proto";
 
 // Normalized contract for the BSI FLEX 335 v2 subset in flex335.py.
 message SapientFlex335Track {

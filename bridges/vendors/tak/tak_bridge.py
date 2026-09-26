@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 import zenoh
 from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
-from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
 # Inlined runtime helpers (normally EFDI's protocols/track_views.py,
 # zenoh_auth.py, namespace_prefix.py, protocols/gateway.py) — kept in this
@@ -175,7 +175,7 @@ def source_track_to_message(message_class, track: dict):
 
 def wrapped_track_message(message_class, track: dict, affiliation: str = "unknown",
                           wrapper_field: str = "track"):
-    from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+    from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
     message = message_class()
     getattr(message, wrapper_field).CopyFrom(

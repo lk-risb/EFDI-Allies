@@ -10,7 +10,7 @@ fixes — same "inlined runtime helpers" convention as
 `protocols/vendors/aartos/aartos_json.py` in this repo (own copy of
 `protocols/gateway.py`/`protocols/track_views.py`'s relevant pieces, so this
 file has no dependency beyond the generated `nffi_pb2` bindings — compile
-`protocols/vendors/proto/nffi.proto` with your own protoc/grpc_tools setup
+`protocols/vendors/random/proto/nffi.proto` with your own protoc/grpc_tools setup
 to produce them, same as every other vendor file here).
 
 See the parent project's `docs/references/nffi/NFFI.md` for the full
@@ -39,7 +39,7 @@ Only the mechanical adaptation this repo's self-contained style requires:
 - `argparse` CLI (`--input-topic`/`--verbose`) dropped in favor of the
   env-var-only convention every other vendor file here uses
   (`NFFI_INPUT_TOPIC`, matching `AARTOS_INPUT_TOPIC`'s pattern).
-- `NffiTrack` protobuf message (`protocols/vendors/proto/nffi.proto`) is a
+- `NffiTrack` protobuf message (`protocols/vendors/random/proto/nffi.proto`) is a
   flat, self-contained schema — no `NormalizedTrack` wrapper import, unlike
   the parent project's `nffi.proto` — matching `aartos_json.proto`'s own
   flat style in this repo. Field names match the decoded track dict 1:1

@@ -38,7 +38,7 @@ try:
 except ImportError:
     zenoh = None
 
-from protocols.vendors.proto.flex335_pb2 import SapientFlex335Track
+from protocols.vendors.random.proto.flex335_pb2 import SapientFlex335Track
 
 # ==========================================================================
 # Inlined runtime helpers (normally EFDI's protocols/protobuf_codec.py,
@@ -159,7 +159,7 @@ def source_track_to_message(message_class, track: dict):
 
 def wrapped_track_message(message_class, track: dict, affiliation: str = "unknown",
                           wrapper_field: str = "track"):
-    from protocols.vendors.proto.normalized_track_pb2 import NormalizedTrack
+    from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
     message = message_class()
     getattr(message, wrapper_field).CopyFrom(
@@ -251,7 +251,7 @@ def publish_dual(session, topic: str, track: dict, message_class,
 def publish_native(session, topic: str, payload: bytes, protocol: str,
                    profile: str = "", content_type: str = "application/octet-stream",
                    received_timestamp: float = 0.0) -> None:
-    from protocols.vendors.proto.raw_envelope_pb2 import RawEnvelope
+    from protocols.vendors.random.proto.raw_envelope_pb2 import RawEnvelope
 
     try:
         envelope = RawEnvelope(
