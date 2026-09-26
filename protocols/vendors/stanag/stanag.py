@@ -111,13 +111,15 @@ def _4586_build_cucs_heartbeat(instance: int = 1) -> bytes:
 
 
 def _4586_recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("VSM connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _4586_recv_message(sock: socket.socket) -> tuple[int, int, bytes]:

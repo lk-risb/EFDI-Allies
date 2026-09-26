@@ -173,6 +173,9 @@ def wrapped_track_message(message_class, track: dict, affiliation: str = "unknow
     return message
 
 
+_NORMALIZED_TRACK_MESSAGE_DIRECT = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
+
+
 def normalized_track_message(message_class, track: dict, affiliation: str):
     message = message_class(
         timestamp=float(track.get("_ts", 0.0)),
@@ -182,7 +185,7 @@ def normalized_track_message(message_class, track: dict, affiliation: str):
         lon_deg=float(track["lon_deg"]),
         affiliation=affiliation,
     )
-    direct = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
+    direct = _NORMALIZED_TRACK_MESSAGE_DIRECT
     for target, source in direct.items():
         if source in track and track[source] is not None:
             setattr(message, target, track[source])

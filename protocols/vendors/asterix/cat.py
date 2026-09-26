@@ -104,13 +104,15 @@ def subscribe(session, topic: str, callback):
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def iter_frames_tcp(sock: socket.socket, stat_label: str = ""):
@@ -360,6 +362,9 @@ def wrapped_track_message(message_class, track: dict, affiliation: str = "unknow
     return message
 
 
+_NORMALIZED_TRACK_MESSAGE_DIRECT = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
+
+
 def normalized_track_message(message_class, track: dict, affiliation: str):
     message = message_class(
         timestamp=float(track.get("_ts", 0.0)),
@@ -369,7 +374,7 @@ def normalized_track_message(message_class, track: dict, affiliation: str):
         lon_deg=float(track["lon_deg"]),
         affiliation=affiliation,
     )
-    direct = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
+    direct = _NORMALIZED_TRACK_MESSAGE_DIRECT
     for target, source in direct.items():
         if source in track and track[source] is not None:
             setattr(message, target, track[source])
@@ -549,13 +554,15 @@ def _cat1__netbird_ip() -> str:
 
 
 def _cat1__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat1_iter_frames_tcp(sock: socket.socket):
@@ -1023,13 +1030,15 @@ def _cat2__netbird_ip() -> str:
 
 
 def _cat2__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat2_iter_frames_tcp(sock: socket.socket):
@@ -1318,13 +1327,15 @@ def _cat4__netbird_ip() -> str:
 
 
 def _cat4__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat4_iter_frames_tcp(sock: socket.socket):
@@ -1912,13 +1923,15 @@ def _cat7__netbird_ip() -> str:
 
 
 def _cat7__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat7_iter_frames_tcp(sock: socket.socket):
@@ -2084,11 +2097,14 @@ def _cat7__decode_170(data: bytes, pos: int, msg: dict) -> int:
     return pos
 
 
+_CAT7__DECODE_CONF12_NAMES = ("qa4", "qa2", "qa1", "qb4", "qb2", "qb1",
+                              "qc4", "qc2", "qc1", "qd4", "qd2", "qd1")
+
+
 def _cat7__decode_conf12(data: bytes, pos: int) -> tuple[dict, int]:
     """Shared 12-bit A/B/C/D pulse-quality group (I007/060, I007/080)."""
     raw = _cat7__u16(data[pos:pos + 2]) & 0x0FFF
-    names = ("qa4", "qa2", "qa1", "qb4", "qb2", "qb1",
-             "qc4", "qc2", "qc1", "qd4", "qd2", "qd1")
+    names = _CAT7__DECODE_CONF12_NAMES
     quality = {}
     for index, name in enumerate(names):
         shift = len(names) - 1 - index
@@ -2265,6 +2281,15 @@ def _cat7__decode_450(data: bytes, pos: int) -> tuple[dict, int] | None:
     return out, pos
 
 
+_CAT7_DECODE_CAT007_DOWNLINK_ITEMS = ("140", "400", "020", "040", "070", "090", "130", "220",
+                                      "240", "250", "161", "042", "200", "170", "210", "030",
+                                      "080", "100", "110", "120", "230", "260", "055", "050",
+                                      "065", "060", "450", "085")
+_CAT7_DECODE_CAT007_UPLINK_ITEMS = ("140", "400", "040", "220", "161", "042", "200", "415", "420", "440")
+_CAT7_DECODE_CAT007_NAMES = ("qc1", "qa1", "qc2", "qa2", "qc4", "qa4", "qb1", "qd1",
+                             "qb2", "qd2", "qb4", "qd4")
+
+
 def _cat7_decode_cat007(data: bytes) -> dict | None:
     if len(data) < 1:
         return None
@@ -2287,11 +2312,8 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
         pos += 1
 
     is_uplink = msg.get("is_uplink", False)
-    downlink_items = ("140", "400", "020", "040", "070", "090", "130", "220",
-                        "240", "250", "161", "042", "200", "170", "210", "030",
-                        "080", "100", "110", "120", "230", "260", "055", "050",
-                        "065", "060", "450", "085")
-    uplink_items = ("140", "400", "040", "220", "161", "042", "200", "415", "420", "440")
+    downlink_items = _CAT7_DECODE_CAT007_DOWNLINK_ITEMS
+    uplink_items = _CAT7_DECODE_CAT007_UPLINK_ITEMS
     items = uplink_items if is_uplink else downlink_items
 
     for offset, present in enumerate(fspec[3:]):
@@ -2398,8 +2420,7 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
             msg["mode_c_validated"] = not v; msg["mode_c_garbled"] = g
             pos += 2
             raw = _cat7__u16(data[pos:pos + 2]); pos += 2
-            names = ("qc1", "qa1", "qc2", "qa2", "qc4", "qa4", "qb1", "qd1",
-                     "qb2", "qd2", "qb4", "qd4")
+            names = _CAT7_DECODE_CAT007_NAMES
             quality = {}
             for index, name in enumerate(names):
                 shift = len(names) - 1 - index
@@ -2661,13 +2682,15 @@ def _cat8__netbird_ip() -> str:
 
 
 def _cat8__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat8_iter_frames_tcp(sock: socket.socket):
@@ -2996,13 +3019,15 @@ def _cat9__netbird_ip() -> str:
 
 
 def _cat9__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat9_iter_frames_tcp(sock: socket.socket):
@@ -3335,13 +3360,15 @@ def _cat10__netbird_ip() -> str:
     return socket.gethostname()
 
 def _cat10__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat10_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -3960,13 +3987,15 @@ def _cat11__netbird_ip() -> str:
 
 
 def _cat11__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat11_iter_frames_tcp(sock: socket.socket):
@@ -4219,11 +4248,14 @@ def _cat11__decode_270(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT11__DECODE_290_NAMES = ("psr", "ssr", "mda", "mfl", "mds", "ads", "adb", "md1", "md2", "lop", "trk", "mul")
+
+
 def _cat11__decode_290(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/290 System Track Update Ages: compound, up to 2 presence bytes, LSB 0.25s."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 2)
-    names = ("psr", "ssr", "mda", "mfl", "mds", "ads", "adb", "md1", "md2", "lop", "trk", "mul")
+    names = _CAT11__DECODE_290_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         size = 2 if name == "ads" else 1
@@ -4233,11 +4265,14 @@ def _cat11__decode_290(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT11__DECODE_380_NAMES = ("mb", "adr", "comacas", "act", "ecat", "avtech")
+
+
 def _cat11__decode_380(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/380 Mode-S / ADS-B Related Data: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 1)
-    names = ("mb", "adr", "comacas", "act", "ecat", "avtech")
+    names = _CAT11__DECODE_380_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "mb":
@@ -4284,6 +4319,10 @@ def _cat11__decode_380(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT11__DECODE_390_NAMES = ("fppsid", "csn", "ifpsflightid", "flightcat", "toa", "wtc", "adep",
+                            "ades", "rwy", "cfl", "ccp", "tod", "ast", "sts")
+
+
 def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/390 Flight Plan Related Data: compound, up to 2 presence bytes.
 
@@ -4293,8 +4332,7 @@ def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     """
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 2)
-    names = ("fppsid", "csn", "ifpsflightid", "flightcat", "toa", "wtc", "adep",
-              "ades", "rwy", "cfl", "ccp", "tod", "ast", "sts")
+    names = _CAT11__DECODE_390_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "fppsid":
@@ -4369,11 +4407,14 @@ def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT11__DECODE_500_NAMES = ("apc", "apw", "ath", "avc", "arc", "aac")
+
+
 def _cat11__decode_500(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/500 Estimated Accuracies: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 1)
-    names = ("apc", "apw", "ath", "avc", "arc", "aac")
+    names = _CAT11__DECODE_500_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "apc":
@@ -4713,13 +4754,15 @@ def _cat15__netbird_ip() -> str:
 
 
 def _cat15__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat15_iter_frames_tcp(sock: socket.socket):
@@ -4815,11 +4858,14 @@ def _cat15__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
+_CAT15__DECODE_270_NAMES = ("len", "wdt", "hgt", "ort")
+
+
 def _cat15__decode_270(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/270 Target Size and Orientation: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("len", "wdt", "hgt", "ort")
+    names = _CAT15__DECODE_270_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if pos + 2 > len(data): return out, len(data)
@@ -4856,11 +4902,14 @@ def _cat15__decode_600(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_601_NAMES = ("gh", "rsgh", "sdgh", "ci6", "ci9", "coghhp", "coghhv", "coghha")
+
+
 def _cat15__decode_601(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/601 Geometric Height Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = ("gh", "rsgh", "sdgh", "ci6", "ci9", "coghhp", "coghhv", "coghha")
+    names = _CAT15__DECODE_601_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "gh":
@@ -4885,11 +4934,14 @@ def _cat15__decode_601(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_602_NAMES = ("hv", "rshv", "sdhv", "cohvhp")
+
+
 def _cat15__decode_602(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/602 Horizontal Velocity Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("hv", "rshv", "sdhv", "cohvhp")
+    names = _CAT15__DECODE_602_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "hv":
@@ -4916,11 +4968,14 @@ def _cat15__decode_602(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_603_NAMES = ("ha", "sdha", "cohahp", "cohahv")
+
+
 def _cat15__decode_603(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/603 Horizontal Acceleration Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("ha", "sdha", "cohahp", "cohahv")
+    names = _CAT15__DECODE_603_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "ha":
@@ -4949,11 +5004,14 @@ def _cat15__decode_603(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_604_NAMES = ("vv", "rsvv", "sdvv", "covvhp", "covvhv", "covvha")
+
+
 def _cat15__decode_604(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/604 Vertical Velocity Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("vv", "rsvv", "sdvv", "covvhp", "covvhv", "covvha")
+    names = _CAT15__DECODE_604_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "vv":
@@ -4974,13 +5032,16 @@ def _cat15__decode_604(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_605_NAMES = ("va", "rsva", "covahp", "covahv", "covaha")
+
+
 def _cat15__decode_605(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/605 Vertical Acceleration Information (spec's own title mislabels
     this "Vertical Velocity Information" a second time — content and UAP
     position confirm it is acceleration): compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("va", "rsva", "covahp", "covahv", "covaha")
+    names = _CAT15__DECODE_605_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "va":
@@ -4999,11 +5060,14 @@ def _cat15__decode_605(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_625_NAMES = ("r", "rsr", "sdr", "rr", "rsrr", "sdrr", "ra", "sdra")
+
+
 def _cat15__decode_625(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/625 Range Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = ("r", "rsr", "sdr", "rr", "rsrr", "sdrr", "ra", "sdra")
+    names = _CAT15__DECODE_625_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "r":
@@ -5036,11 +5100,14 @@ def _cat15__decode_625(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_626_NAMES = ("dv", "sddv", "da", "sdda", "codvr", "codvrr", "codvra", "codar", "codarr", "codara")
+
+
 def _cat15__decode_626(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/626 Doppler Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = ("dv", "sddv", "da", "sdda", "codvr", "codvrr", "codvra", "codar", "codarr", "codara")
+    names = _CAT15__DECODE_626_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "dv":
@@ -5067,11 +5134,14 @@ def _cat15__decode_626(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_627_NAMES = ("az", "rsaz", "sdasz", "azr", "sdazr", "azex")
+
+
 def _cat15__decode_627(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/627 Azimuth Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("az", "rsaz", "sdasz", "azr", "sdazr", "azex")
+    names = _CAT15__DECODE_627_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "az":
@@ -5097,11 +5167,14 @@ def _cat15__decode_627(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_628_NAMES = ("el", "rsel", "sdel", "er", "sder", "elex")
+
+
 def _cat15__decode_628(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/628 Elevation Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("el", "rsel", "sdel", "er", "sder", "elex")
+    names = _CAT15__DECODE_628_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "el":
@@ -5127,11 +5200,14 @@ def _cat15__decode_628(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT15__DECODE_630_NAMES = ("dpp", "dps", "rpp", "rps")
+
+
 def _cat15__decode_630(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/630 Path Quality: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = ("dpp", "dps", "rpp", "rps")
+    names = _CAT15__DECODE_630_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name in ("dpp", "dps", "rps"):
@@ -5453,13 +5529,15 @@ def _cat16__netbird_ip() -> str:
 
 
 def _cat16__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat16_iter_frames_tcp(sock: socket.socket):
@@ -5767,13 +5845,15 @@ def _cat17__netbird_ip() -> str:
 
 
 def _cat17__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat17_iter_frames_tcp(sock: socket.socket):
@@ -6129,13 +6209,15 @@ def _cat18__netbird_ip() -> str:
 
 
 def _cat18__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat18_iter_frames_tcp(sock: socket.socket):
@@ -6325,6 +6407,10 @@ def _cat18__cartesian_to_wgs84(origin_lat: float, origin_lon: float, x_nm: float
     return lat, lon
 
 
+_CAT18_DECODE_CAT018_RECORD_FLAGS = ("status", "com", "eca", "cqf", "cqf_method", "polar_position", "cartesian_position")
+_CAT18_DECODE_CAT018_RECORD_MORE = ("aircraft_id", "mode_a", "speed", "height", "heading")
+
+
 def _cat18_decode_cat018_record(data: bytes, pos: int, site_lat=None, site_lon=None):
     """Decode exactly the public EUROCONTROL CAT-018 Edition 1.8 UAP."""
     fspec, pos = _cat18_parse_fspec(data, pos)
@@ -6434,12 +6520,12 @@ def _cat18_decode_cat018_record(data: bytes, pos: int, site_lat=None, site_lon=N
         elif frn == 18:                 # I018/009 Aircraft Data Link Report Request (FX)
             if pos >= len(data): return track, len(data)
             b = data[pos]; pos += 1
-            flags = ("status", "com", "eca", "cqf", "cqf_method", "polar_position", "cartesian_position")
+            flags = _CAT18_DECODE_CAT018_RECORD_FLAGS
             requested = [name for i, name in enumerate(flags) if b & (0x80 >> i)]
             while b & 0x01:
                 if pos >= len(data): return track, len(data)
                 b = data[pos]; pos += 1
-                more = ("aircraft_id", "mode_a", "speed", "height", "heading")
+                more = _CAT18_DECODE_CAT018_RECORD_MORE
                 requested += [name for i, name in enumerate(more) if b & (0x80 >> i)]
             if requested: track["report_requested_fields"] = requested
         elif frn == 19:                 # I018/010 Transponder Communications Capability
@@ -6689,13 +6775,15 @@ def _cat19__netbird_ip() -> str:
 
 
 def _cat19__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat19_iter_frames_tcp(sock: socket.socket):
@@ -6741,6 +6829,9 @@ def _cat19__skip_len_field(data: bytes, pos: int) -> int:
         return len(data)
     length = data[pos]
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
+
+
+_CAT19_DECODE_CAT019_NAMES = ("reftr1", "reftr2", "reftr3", "reftr4")
 
 
 def _cat19_decode_cat019(data: bytes) -> dict | None:
@@ -6798,7 +6889,7 @@ def _cat19_decode_cat019(data: bytes) -> dict | None:
             if sensors: msg["remote_sensors"] = sensors
         elif frn == 6:                  # I019/553 Reference Transponder Detailed Status (FX)
             statuses = {}
-            names = ("reftr1", "reftr2", "reftr3", "reftr4")
+            names = _CAT19_DECODE_CAT019_NAMES
             index = 0
             while True:
                 if pos >= len(data): break
@@ -7004,13 +7095,15 @@ def _cat20__netbird_ip() -> str:
     return socket.gethostname()
 
 def _cat20__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat20_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -7204,6 +7297,9 @@ def _cat20__decode_bds30(mb: bytes) -> dict:
     out["acas_multi_threat"]   = bool(_bit(16))
     return out
 
+_MSG310 = ("", "towing_aircraft", "follow_me", "runway_check", "emergency_operation", "work_in_progress")
+
+
 def _cat20_decode_cat020_record(data: bytes, pos: int):
     """Decode one EUROCONTROL CAT-020 Edition 1.11 MLAT record."""
     fspec, pos = _cat20_parse_fspec(data, pos)
@@ -7329,14 +7425,6 @@ def _cat20_decode_cat020_record(data: bytes, pos: int):
             b = data[pos]; pos += 1
             if b & 0x80: track["in_trouble"] = True
             msg_type = b & 0x7F
-            _MSG310 = (
-                "",
-                "towing_aircraft",
-                "follow_me",
-                "runway_check",
-                "emergency_operation",
-                "work_in_progress",
-            )
             if msg_type:
                 track["preprog_msg"] = (
                     _MSG310[msg_type]
@@ -7605,13 +7693,15 @@ def _cat21__netbird_ip() -> str:
     return socket.gethostname()
 
 def _cat21__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat21_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -7811,6 +7901,14 @@ def _cat21__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
+_CAT21_DECODE_CAT021_RECORD_SIZES = (2, 2, 2, 1)
+_CAT21_DECODE_CAT021_RECORD_NAMES = ("aircraft_status", "target_descriptor", "mode3a", "quality", "trajectory",
+                                     "amplitude", "geometric_height", "flight_level", "selected_altitude",
+                                     "final_altitude", "air_speed", "true_air_speed", "mag_heading", "baro_vr",
+                                     "geo_vr", "ground_vector", "track_angle_rate", "target_id", "target_status",
+                                     "met", "roll", "acas_ra", "surface_capabilities")
+
+
 def _cat21_decode_cat021_record(data: bytes, pos: int):
     """Decode one EUROCONTROL CAT-021 Edition 2.7 ADS-B record."""
     fspec, pos = _cat21_parse_fspec(data, pos)
@@ -7983,7 +8081,7 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
         elif frn == 30:                 # I021/220
             try: flags, pos = _cat21__presence(data, pos, 1)
             except ValueError: return track, len(data)
-            sizes = (2, 2, 2, 1)
+            sizes = _CAT21_DECODE_CAT021_RECORD_SIZES
             for index, size in enumerate(sizes):
                 if index < len(flags) and flags[index]:
                     if not need(size): return track, len(data)
@@ -8081,11 +8179,7 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
         elif frn == 41:                 # I021/295
             try: flags, pos = _cat21__presence(data, pos, 4)
             except ValueError: return track, len(data)
-            names = ("aircraft_status", "target_descriptor", "mode3a", "quality", "trajectory",
-                     "amplitude", "geometric_height", "flight_level", "selected_altitude",
-                     "final_altitude", "air_speed", "true_air_speed", "mag_heading", "baro_vr",
-                     "geo_vr", "ground_vector", "track_angle_rate", "target_id", "target_status",
-                     "met", "roll", "acas_ra", "surface_capabilities")
+            names = _CAT21_DECODE_CAT021_RECORD_NAMES
             for index, name in enumerate(names):
                 if index < len(flags) and flags[index]:
                     if not need(1): return track, len(data)
@@ -8274,13 +8368,15 @@ def _cat23__netbird_ip() -> str:
 
 
 def _cat23__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat23_iter_frames_tcp(sock: socket.socket):
@@ -8578,13 +8674,15 @@ def _cat25__netbird_ip() -> str:
 
 
 def _cat25__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat25_iter_frames_tcp(sock: socket.socket):
@@ -8926,13 +9024,15 @@ def _cat32__netbird_ip() -> str:
 
 
 def _cat32__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat32_iter_frames_tcp(sock: socket.socket):
@@ -8997,11 +9097,14 @@ def _cat32__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
+_CAT32__DECODE_500_NAMES = ("ifi", "rvp", "rds", "tod", "ast", "sts", "sid", "star")
+
+
 def _cat32__decode_500(data: bytes, pos: int) -> tuple[dict, int]:
     """I032/500 Supplementary Flight Data: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat32__presence(data, pos, 2)
-    names = ("ifi", "rvp", "rds", "tod", "ast", "sts", "sid", "star")
+    names = _CAT32__DECODE_500_NAMES
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "ifi":
@@ -9352,13 +9455,15 @@ def _cat34__netbird_ip() -> str:
     return socket.gethostname()
 
 def _cat34__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat34_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -9407,6 +9512,9 @@ def _cat34__s24(b: bytes) -> int:
     raw = (b[0] << 16) | (b[1] << 8) | b[2]
     return raw - (1 << 24) if raw >= (1 << 23) else raw
 
+_CAT34__DECODE_I034_050_CHANNEL_NAMES = ("none", "a", "b", "diversity")
+
+
 def _cat34__decode_i034_050(data: bytes, pos: int) -> tuple[dict, int]:
     """I034/050 System Configuration and Status — compound."""
     out = {}
@@ -9431,7 +9539,7 @@ def _cat34__decode_i034_050(data: bytes, pos: int) -> tuple[dict, int]:
         out["sys_ovl_xmt"] = bool(com & 0x08)
         out["sys_msc_connected"] = not bool(com & 0x04)
         out["sys_tsv_invalid"] = bool(com & 0x02)
-    channel_names = ("none", "a", "b", "diversity")
+    channel_names = _CAT34__DECODE_I034_050_CHANNEL_NAMES
     for prefix, mask, size in (("psr", 0x10, 1), ("ssr", 0x08, 1),
                                ("mds", 0x04, 2)):
         if sf & mask:
@@ -9495,6 +9603,11 @@ def _cat34__skip_len_field(data: bytes, pos: int) -> int:
     length = data[pos]
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
 
+_FILT034 = {0: "invalid", 1: "weather", 2: "jamming", 3: "psr",
+            4: "ssr_mode_s", 5: "combined", 6: "enhanced_surveillance",
+            7: "psr_enhanced", 8: "psr_enhanced_ssr_not_aoi", 9: "all"}
+
+
 def _cat34_decode_cat034(data: bytes) -> dict | None:
     if len(data) < 1:
         return None
@@ -9545,9 +9658,6 @@ def _cat34_decode_cat034(data: bytes) -> dict | None:
             pos += 8
         elif frn == 9:                  # I034/110  Data Filter (1 byte)
             if pos + 1 > len(data): break
-            _FILT034 = {0: "invalid", 1: "weather", 2: "jamming", 3: "psr",
-                        4: "ssr_mode_s", 5: "combined", 6: "enhanced_surveillance",
-                        7: "psr_enhanced", 8: "psr_enhanced_ssr_not_aoi", 9: "all"}
             msg["data_filter"] = _FILT034.get(data[pos], "type_{}".format(data[pos]))
             pos += 1
         elif frn == 10:                 # I034/120 3D Position of Data Source (fixed 8 bytes)
@@ -9941,13 +10051,15 @@ def _cat48__netbird_ip() -> str:
     return socket.gethostname()
 
 def _cat48__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat48_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -10208,6 +10320,41 @@ def _cat48__compound_presence(data: bytes, pos: int) -> tuple[list[bool], int]:
         if not byte & 0x01:
             return present, pos
 
+_TYP048 = ("no_detection", "psr", "ssr", "ssr_psr", "mode_s_all_call",
+           "mode_s_roll_call", "mode_s_all_call_psr", "mode_s_roll_call_psr")
+_CAT48_DECODE_CAT048_RECORD_NAMES = (
+    "ssr_runlength_deg",
+    "ssr_reply_count",
+    "ssr_amplitude_dbm",
+    "psr_runlength_deg",
+    "psr_amplitude_dbm",
+    "psr_ssr_range_diff_nm",
+    "psr_ssr_az_diff_deg",
+)
+_WE048 = {
+    1: "multipath_reply", 2: "sidelobe_reply", 3: "split_plot",
+    4: "second_time_around", 5: "angel", 6: "terrestrial_vehicle",
+    7: "fixed_psr_plot", 8: "slow_psr_target", 9: "low_quality_psr",
+    10: "phantom_ssr", 11: "mode3a_mismatch", 12: "abnormal_altitude",
+    13: "clutter", 14: "max_zero_filter_doppler", 15: "transponder_anomaly",
+    16: "duplicate_illegal_address", 17: "mode_s_error_correction",
+    18: "undecodable_altitude", 19: "bird", 20: "flock_of_birds",
+    21: "mode1_present", 22: "mode2_present", 23: "wind_turbine",
+    24: "helicopter", 25: "max_surveillance_reinterrogations",
+    26: "max_bds_reinterrogations", 27: "bds_overlay_incoherence",
+    28: "potential_bds_swap", 29: "zenithal_gap_update",
+    30: "mode_s_track_reacquired", 31: "duplicate_mode5_pair",
+    32: "wrong_df_format", 33: "mode_ac_all_call_anomaly",
+    34: "si_capability_anomaly", 35: "potential_ic_conflict",
+    36: "ic_conflict_detection_possible", 37: "duplicate_mode5_pin",
+}
+_STAT230 = (
+    "no_alert_no_spi_airborne", "no_alert_no_spi_ground",
+    "alert_no_spi_airborne", "alert_no_spi_ground",
+    "alert_spi", "no_alert_spi", "unassigned", "unknown",
+)
+
+
 def _cat48_decode_cat048_record(data: bytes, pos: int,
                          radar_lat: float | None, radar_lon: float | None):
     """Decode one CAT-048 record. Returns (track_dict, new_pos)."""
@@ -10228,8 +10375,6 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             if pos >= len(data): return track, len(data)
             b = data[pos]; pos += 1
             typ = (b >> 5) & 0x07
-            _TYP048 = ("no_detection", "psr", "ssr", "ssr_psr", "mode_s_all_call",
-                       "mode_s_roll_call", "mode_s_all_call_psr", "mode_s_roll_call_psr")
             track["detection_type"] = _TYP048[typ]
             if b & 0x10: track["simulated"]       = True   # SIM
             if b & 0x08: track["rdp_chain"]       = True   # RDP
@@ -10283,15 +10428,7 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
                 return track, len(data)
             if any(present[7:]):
                 return track, len(data)
-            names = (
-                "ssr_runlength_deg",
-                "ssr_reply_count",
-                "ssr_amplitude_dbm",
-                "psr_runlength_deg",
-                "psr_amplitude_dbm",
-                "psr_ssr_range_diff_nm",
-                "psr_ssr_az_diff_deg",
-            )
+            names = _CAT48_DECODE_CAT048_RECORD_NAMES
             for index, name in enumerate(names):
                 if not present[index]:
                     continue
@@ -10379,23 +10516,6 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             pos += 4
         elif frn == 15:                 # I048/030  Warning/Error Conditions (FX repeating type codes)
             # Each octet: bits 7-1 = condition code (1-127), bit 0 = FX
-            _WE048 = {
-                1: "multipath_reply", 2: "sidelobe_reply", 3: "split_plot",
-                4: "second_time_around", 5: "angel", 6: "terrestrial_vehicle",
-                7: "fixed_psr_plot", 8: "slow_psr_target", 9: "low_quality_psr",
-                10: "phantom_ssr", 11: "mode3a_mismatch", 12: "abnormal_altitude",
-                13: "clutter", 14: "max_zero_filter_doppler", 15: "transponder_anomaly",
-                16: "duplicate_illegal_address", 17: "mode_s_error_correction",
-                18: "undecodable_altitude", 19: "bird", 20: "flock_of_birds",
-                21: "mode1_present", 22: "mode2_present", 23: "wind_turbine",
-                24: "helicopter", 25: "max_surveillance_reinterrogations",
-                26: "max_bds_reinterrogations", 27: "bds_overlay_incoherence",
-                28: "potential_bds_swap", 29: "zenithal_gap_update",
-                30: "mode_s_track_reacquired", 31: "duplicate_mode5_pair",
-                32: "wrong_df_format", 33: "mode_ac_all_call_anomaly",
-                34: "si_capability_anomaly", 35: "potential_ic_conflict",
-                36: "ic_conflict_detection_possible", 37: "duplicate_mode5_pin",
-            }
             codes = []
             while True:
                 if pos >= len(data): break
@@ -10454,11 +10574,6 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             com  = (b0 >> 5) & 0x07
             stat = (b0 >> 2) & 0x07
             track["com_capability"] = com
-            _STAT230 = (
-                "no_alert_no_spi_airborne", "no_alert_no_spi_ground",
-                "alert_no_spi_airborne", "alert_no_spi_ground",
-                "alert_spi", "no_alert_spi", "unassigned", "unknown",
-            )
             track["transponder_status"] = _STAT230[stat]
             if stat in (1, 3): track["on_ground"] = True
             if stat in (2, 3, 4): track["alert"] = True
@@ -10737,13 +10852,15 @@ _cat62__EMERGENCY_CODES = {
 }
 
 def _cat62__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 def _cat62_iter_frames_tcp(sock: socket.socket):
     """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
@@ -11075,11 +11192,14 @@ def _cat62__skip_len_field(data: bytes, pos: int) -> int:
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
 
 
+_CAT62__DECODE_380_ED121_FIXED = (3, 6, 2, 2, 2, 2, 2, 1, None, 2, 2, 7, 2, 2,
+                                  2, 2, 2, 2, 1, None, 1, 6, 2, 1, None, 2, 2, 2)
+
+
 def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 4)
-    fixed = (3, 6, 2, 2, 2, 2, 2, 1, None, 2, 2, 7, 2, 2,
-             2, 2, 2, 2, 1, None, 1, 6, 2, 1, None, 2, 2, 2)
+    fixed = _CAT62__DECODE_380_ED121_FIXED
     for index, size in enumerate(fixed):
         if index >= len(flags) or not flags[index]: continue
         if index == 8:                  # trajectory intent: REP + 15 octets each
@@ -11150,13 +11270,17 @@ def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT62__DECODE_390_ED121_SIZES = (2, 7, 4, 1, 4, 1, 4, 4, 3, 2, 2, None, 6, 1, 7, 7, 2, 7)
+_CAT62__DECODE_390_ED121_NAMES = (None, "flight_plan_callsign", None, None, "aircraft_type", "wake_turb_cat",
+                                  "departure_icao", "destination_icao", None, None, None, None,
+                                  "aircraft_stand", None, "sid", "star", None, "pre_emergency_callsign")
+
+
 def _cat62__decode_390_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 3)
-    sizes = (2, 7, 4, 1, 4, 1, 4, 4, 3, 2, 2, None, 6, 1, 7, 7, 2, 7)
-    names = (None, "flight_plan_callsign", None, None, "aircraft_type", "wake_turb_cat",
-             "departure_icao", "destination_icao", None, None, None, None,
-             "aircraft_stand", None, "sid", "star", None, "pre_emergency_callsign")
+    sizes = _CAT62__DECODE_390_ED121_SIZES
+    names = _CAT62__DECODE_390_ED121_NAMES
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if index == 11:                 # TOD: Time of Departure/Arrival, REP x 4 bytes
@@ -11223,10 +11347,13 @@ def _cat62__decode_390_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT62__DECODE_500_ED121_SIZES = (4, 2, 4, 1, 1, 2, 2, 1)
+
+
 def _cat62__decode_500_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 2)
-    sizes = (4, 2, 4, 1, 1, 2, 2, 1)
+    sizes = _CAT62__DECODE_500_ED121_SIZES
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if pos + size > len(data): return out, len(data)
@@ -11239,10 +11366,13 @@ def _cat62__decode_500_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
+_CAT62__DECODE_340_ED121_SIZES = (2, 4, 2, 4, 2, 1)
+
+
 def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 1)
-    sizes = (2, 4, 2, 4, 2, 1)
+    sizes = _CAT62__DECODE_340_ED121_SIZES
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if pos + size > len(data): return out, len(data)
@@ -11254,6 +11384,15 @@ def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
         elif index == 4: out["squawk"] = "{:04o}".format(_cat62__u16(data[pos:pos + 2]) & 0x0FFF)
         pos += size
     return out, pos
+
+
+_CAT62_DECODE_CAT62_RECORD_NAMES = ("track", "psr", "ssr", "mode_s", "ads_c", "ads_b_es", "vdl4", "uat", "loop", "mlat")
+_I062_295_NAMES = (
+    "mfl", "md1", "md2", "mda", "md4", "md5", "mhg", "ias", "tas",
+    "sal", "fss", "tid", "com", "sab", "acs", "bvr", "gvr", "ran",
+    "tar", "tan", "gsp", "vun", "met", "emc", "pos", "gal", "pun",
+    "mb", "iar", "mac", "bps",
+)
 
 
 def _cat62_decode_cat62_record(data: bytes, pos: int):
@@ -11335,7 +11474,7 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
         elif frn == 13:                 # I062/290
             try: flags, pos = _cat62__presence(data, pos, 2)
             except ValueError: return track, len(data)
-            names = ("track", "psr", "ssr", "mode_s", "ads_c", "ads_b_es", "vdl4", "uat", "loop", "mlat")
+            names = _CAT62_DECODE_CAT62_RECORD_NAMES
             for index, name in enumerate(names):
                 if index < len(flags) and flags[index]:
                     size = 2 if index == 4 else 1
@@ -11352,12 +11491,6 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
         elif frn == 15:                 # I062/295, 31 one-byte age fields
             try: flags, pos = _cat62__presence(data, pos, 5)
             except ValueError: return track, len(data)
-            _I062_295_NAMES = (
-                "mfl", "md1", "md2", "mda", "md4", "md5", "mhg", "ias", "tas",
-                "sal", "fss", "tid", "com", "sab", "acs", "bvr", "gvr", "ran",
-                "tar", "tan", "gsp", "vun", "met", "emc", "pos", "gal", "pun",
-                "mb", "iar", "mac", "bps",
-            )
             ages = {}
             for index, name in enumerate(_I062_295_NAMES):
                 if index >= len(flags) or not flags[index]: continue
@@ -11571,13 +11704,15 @@ def _cat63__netbird_ip() -> str:
 
 
 def _cat63__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat63_iter_frames_tcp(sock: socket.socket):
@@ -11892,13 +12027,15 @@ def _cat65__netbird_ip() -> str:
 
 
 def _cat65__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat65_iter_frames_tcp(sock: socket.socket):
@@ -12165,13 +12302,15 @@ def _cat150__netbird_ip() -> str:
 
 
 def _cat150__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat150_iter_frames_tcp(sock: socket.socket):
@@ -12557,13 +12696,15 @@ def _cat205__netbird_ip() -> str:
 
 
 def _cat205__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat205_iter_frames_tcp(sock: socket.socket):
@@ -12903,13 +13044,15 @@ def _cat240__netbird_ip() -> str:
 
 
 def _cat240__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat240_iter_frames_tcp(sock: socket.socket):
@@ -13187,13 +13330,15 @@ def _cat247__netbird_ip() -> str:
 
 
 def _cat247__recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _cat247_iter_frames_tcp(sock: socket.socket):

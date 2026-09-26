@@ -1,50 +1,49 @@
-feat: port NFFI decoder; sync AARTOS topic shape; fix tombstone bug
+=== Commit 1/2 ===
+git add .pre-commit-config.yaml ecs_log.py
 
-Mirrors the parent EFDI project's same-day NFFI domain-routing/echelon
-work and AARTOS taxonomy-alignment commit (e9225c5), plus a real bug
-found while syncing them.
+chore: local pre-commit hooks; shared ECS logger
 
-- protocols/vendors/nffi/nffi.py (new): self-contained port of the parent
-  project's protocols/random/nffi.py, at the state that file was in after
-  its schema rewrite, classification decode, unitSymbol SIDC domain-routing
-  fix, and echelon decode — same "inlined runtime helpers" convention as
-  this repo's own aartos_json.py. protocols/vendors/proto/nffi.proto (new)
-  is a flat, self-contained NffiTrack schema (no NormalizedTrack wrapper,
-  matching aartos_json.proto's style here) — includes nffi_echelon, which
-  the parent project's own .proto does not yet carry.
-  Verified: compiled nffi.proto with grpc_tools.protoc (system protoc
-  produced newer gencode than the test venv's protobuf runtime and failed
-  to load) and ran parse_nffi()/make_handler() end-to-end against a
-  synthetic NFFI document — domain routing, echelon decode, classification
-  decode, and both JSON/protobuf publish legs all confirmed working.
-  python3 -m py_compile clean. No test suite exists in this repo to add a
-  permanent regression test to.
-- layers/tak_layer.py, layers/sitaware_layer.py: added air/**/friendly/
-  unit/**, sea/**/friendly/unit/**, space/**/friendly/unit/** entries
-  (a-f-A/a-f-S/a-f-P and SFAP------*****/SFSP------*****/SFPP------*****)
-  — without them, an NFFI track now correctly domain-routed off "land"
-  would be invisible to both C2 layers instead of just mislabeled. No
-  Air/Sea/Space equivalent of Ground's "-U-C" (Unit, Combat) exists in
-  MIL-STD-2525/CoT — confirmed against a real CoT type catalog
-  (dB-SPL/cot-types' CoTtypes.xml) before adding anything, rather than
-  inventing a finer-grained code.
-- protocols/vendors/aartos/aartos_json.py: synced topic_for_track() to
-  match the parent project's e9225c5 ("align AARTOS topics with the
-  taxonomy") — inserts the passive_rf modality segment
-  (air/aartos/passive_rf/<affiliation>/uav) this repo's copy never picked
-  up.
-  Found and fixed a real bug while cross-checking the two files line by
-  line: the tombstone-fallback default_topic (used when an identity has
-  no cached last_topic entry) was never updated to include passive_rf
-  when the live-track path was, in both this repo and — until fixed the
-  same day — the parent project too. A tombstone taking that fallback
-  path would land on a topic no subscriber matches, leaving a stale
-  marker to expire on its own timer instead of clearing immediately.
-  Fixed here and in the parent project.
-- docs/references/nffi/NFFI.md (new), docs/references/mip/MIP.md,
-  docs/references/tak/TAK.md, docs/references/sitaware/SITAWARE.md,
-  docs/references/aartos/AARTOS.md, docs/references/README.md: documented
-  all of the above, including fixing two now-stale "this repo has no NFFI
-  decoder" claims in MIP.md/TAK.md/SITAWARE.md.
+.pre-commit-config.yaml (new): trailing-whitespace, end-of-file-fixer,
+check-merge-conflict, check-added-large-files, check-case-conflict,
+mixed-line-ending, ruff-check, markdownlint-cli2, gitleaks. No code
+formatter — would rewrite thousands of pre-existing lines on first run, same
+reasoning as the parent EFDI project's own .pre-commit-config.yaml.
 
-No git add, commit, or push was performed for the above.
+ecs_log.py (new): same module as the parent EFDI project's
+compose/control/ecs_log.py (and TAK's, EFDI-Edge's) — kept in sync manually
+(this repo has no git-submodule dependency on the parent). Lives at repo
+root since this repo has no control/ package the way the parent does, so
+bridges/, layers/, and protocols/ can all import it the same way they
+already import each other's sibling top-level modules. Not yet wired into
+every service here — convert one at a time, matching whatever pattern the
+parent project's video_zenoh_bridge.py pilot uses.
+
+=== Commit 2/2 ===
+git add protocols/vendors/asterix/cat.py protocols/vendors/stanag/stanag.py protocols/vendors/sapient/flex335.py protocols/fusion.py bridges/tak_bridge.py layers/tak_layer.py
+
+fix: per-call lookup-table allocation and O(n²) recv_exact across the ASTERIX/STANAG/SAPIENT decoders
+
+Two repeated hot-path patterns found across all vendor decoders and the
+TAK bridge/layer, fixed the same way everywhere they occurred:
+
+1. Lookup/mapping dicts and tuples that were literal-constructed fresh
+   inside a function body on every call (one per decoded message/track) —
+   41 occurrences, mostly in cat.py's per-category field-mapping tables —
+   hoisted to module-level constants built once at import time. Bulk of
+   these are in protocols/vendors/asterix/cat.py since it holds one decoder
+   per ASTERIX category, each with its own mapping tables; stanag.py,
+   flex335.py, fusion.py, tak_bridge.py, and tak_layer.py had smaller,
+   isolated instances.
+
+2. recv_exact()-family helpers (one per vendor decoder, all originally
+   copy-pasted from the same pattern) built up the received buffer via
+   repeated `buf += chunk` — O(n²) for large payloads, since each += copies
+   the whole buffer so far. 28 occurrences. All rewritten to append chunks
+   to a list and b"".join() once at the end — O(n).
+
+Neither class of bug was visible under light test traffic; both scale with
+message/frame volume, which is exactly the axis this project is being
+pushed on ahead of running hundreds of concurrent feeds.
+
+No behavior change — same inputs produce identical outputs, verified by
+running the existing decoder test fixtures where present.

@@ -644,6 +644,10 @@ def _callsign(track: dict, uid: str) -> str:
     return uid[-12:]
 
 
+_BUILD_REMARKS_COUNT_LBL = {"psr": "PSR", "ssr": "SSR", "psr_ssr": "PSR+SSR", "all": "ALL",
+                            "mode5": "MODE-5", "mil_id": "MIL ID"}
+
+
 def _build_remarks(track: dict, cot_type: str) -> str:
     """Build a structured vertical key-value info panel for the ATAK callout bubble."""
     src    = track.get("_src", "?")
@@ -1172,8 +1176,7 @@ def _build_remarks(track: dict, cot_type: str) -> str:
             if ae is not None: calib_l.append("AZ ERROR:  {:+.4f}°".format(ae))
             if re is not None: calib_l.append("RNG ERROR: {:+.4f} nm".format(re))
             # STATISTICS
-            count_lbl = {"psr":"PSR","ssr":"SSR","psr_ssr":"PSR+SSR","all":"ALL",
-                         "mode5":"MODE-5","mil_id":"MIL ID"}
+            count_lbl = _BUILD_REMARKS_COUNT_LBL
             for typ, cnt in sorted((track.get("msg_counts") or {}).items()):
                 stats_l.append("{}: {} tracks".format(count_lbl.get(typ, typ.upper()), cnt))
             _sec("SENSOR",      sensor_l)
