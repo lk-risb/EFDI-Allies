@@ -46,10 +46,11 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import zenoh
+import zenoh.ext
 from namespace_prefix import topic_root
 from zenoh_auth import apply_zenoh_auth
 
@@ -1866,6 +1867,22 @@ def make_radar_status_handler(sender, verbose: bool):
 # Main
 # ---------------------------------------------------------------------------
 
+# Every publisher on this fabric (backbone_bridge, the ASTERIX/SAPIENT/STANAG
+# bridges, etc.) is a plain zenoh.Publisher — none of them enable the
+# advanced-publisher cache/heartbeat side of this pattern, so periodic_queries
+# is the right recovery mode here, not heartbeat-driven miss detection (see
+# the goat "resilient subscriber" reference). max_age=300s covers every
+# _TOPIC_COT stale_s value except the 3600s weather-station one; a longer
+# window would mostly replay tracks the handlers' own staleness logic then
+# immediately discards, for no benefit against the actual failure this fixes
+# — a restart (this process gets SIGTERM'd on every supervisor/config-apply
+# cycle, confirmed live: 103 restarts in one gateway's uptime) dropping
+# whatever tracks were live at the moment it died, leaving WinTAK sparse
+# until fresh data trickles back in on its own.
+_TRACK_HISTORY = zenoh.ext.HistoryConfig(detect_late_publishers=True, max_age=300.0)
+_TRACK_RECOVERY = zenoh.ext.RecoveryConfig(periodic_queries=timedelta(seconds=10))
+
+
 def run(args):
     hosts = [(h, args.port) for h in args.host]
     tls = getattr(args, "tls", False)
@@ -1887,16 +1904,18 @@ def run(args):
     for suffix, (cot_type, stale_s) in _TOPIC_COT.items():
         key = "{}/{}".format(TOPIC_ROOT, suffix)
         fn = cot_type.__name__ if callable(cot_type) else str(cot_type)
-        subs.append(session.declare_subscriber(
-            key, make_handler(cot_type, sender, args.verbose, stale_s=stale_s)))
+        subs.append(zenoh.ext.declare_advanced_subscriber(
+            session, key, make_handler(cot_type, sender, args.verbose, stale_s=stale_s),
+            history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
         print("SUB {} → {} stale={}s".format(key, fn, stale_s), flush=True)
 
     # Radar sensor site status (CAT-34) — updates _radar_status dict + renders CoT marker
     # The source segment is a wildcard: a radar names itself by SAC/SIC, so its
     # topic is only known once a record has been decoded.
     radar_key = "{}/land/*/radar/neutral/radar/**".format(TOPIC_ROOT)
-    subs.append(session.declare_subscriber(radar_key,
-                make_radar_status_handler(sender, args.verbose)))
+    subs.append(zenoh.ext.declare_advanced_subscriber(
+        session, radar_key, make_radar_status_handler(sender, args.verbose),
+        history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
     print("SUB {} → [radar sensor sites]".format(radar_key), flush=True)
 
     # The subscribers run on Zenoh's threads; this thread exists only to hold

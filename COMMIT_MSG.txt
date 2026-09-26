@@ -1,49 +1,64 @@
-=== Commit 1/2 ===
-git add .pre-commit-config.yaml ecs_log.py
+fix: tak_layer subscriptions had no reconnect catch-up or mid-session recovery
 
-chore: local pre-commit hooks; shared ECS logger
+Found via review of goat's own efdi-moon-pod reference examples
+(resilient_subscriber.py): every subscription here used plain
+session.declare_subscriber() — no history, no recovery. A network blip or
+this process's own restart (it gets SIGTERM'd on every supervisor/
+config-apply cycle; 103 restarts logged in one gateway's uptime this
+session) meant whatever was published while this process was down or
+reconnecting was gone for good — the exact mechanism behind tonight's
+"WinTAK map looks sparse after a restart" symptom.
 
-.pre-commit-config.yaml (new): trailing-whitespace, end-of-file-fixer,
-check-merge-conflict, check-added-large-files, check-case-conflict,
-mixed-line-ending, ruff-check, markdownlint-cli2, gitleaks. No code
-formatter — would rewrite thousands of pre-existing lines on first run, same
-reasoning as the parent EFDI project's own .pre-commit-config.yaml.
+layers/tak_layer.py: both subscription sites (the per-CoT-type loop over
+_TOPIC_COT, and the radar-status wildcard subscriber) now use
+zenoh.ext.declare_advanced_subscriber() instead of
+session.declare_subscriber(), with:
+  - history: max_age=300s, detect_late_publishers=True — on (re)connect,
+    catch up the last 5 minutes instead of starting cold. 300s covers every
+    _TOPIC_COT stale_s value except the 3600s weather-station one; a
+    longer window would mostly replay tracks the handlers' own staleness
+    logic immediately discards anyway.
+  - recovery: periodic_queries every 10s — heals a mid-session drop on its
+    own. Not heartbeat-based, since none of this fabric's publishers
+    (backbone_bridge, the ASTERIX/SAPIENT/STANAG bridges) implement the
+    advanced-publisher side of this pattern yet — periodic_queries is the
+    correct choice against plain publishers per goat's own reference notes.
+  - subscriber_detection=True — advertises this subscriber so a
+    late-joining advanced publisher (if one is ever added) can find it.
 
-ecs_log.py (new): same module as the parent EFDI project's
-compose/control/ecs_log.py (and TAK's, EFDI-Edge's) — kept in sync manually
-(this repo has no git-submodule dependency on the parent). Lives at repo
-root since this repo has no control/ package the way the parent does, so
-bridges/, layers/, and protocols/ can all import it the same way they
-already import each other's sibling top-level modules. Not yet wired into
-every service here — convert one at a time, matching whatever pattern the
-parent project's video_zenoh_bridge.py pilot uses.
+.undeclare() cleanup at shutdown is unchanged — AdvancedSubscriber exposes
+the same method, confirmed against the installed eclipse-zenoh==1.9.0
+package (matches this repo's pin).
 
-=== Commit 2/2 ===
-git add protocols/vendors/asterix/cat.py protocols/vendors/stanag/stanag.py protocols/vendors/sapient/flex335.py protocols/fusion.py bridges/tak_bridge.py layers/tak_layer.py
+CROSS-REPO DEPENDENCY, hard requirement: this only works if the sibling
+EFDI repo's examples/zenoh-router.json5.tmpl carries its
+"pod-advanced-pubsub-internals" ACL rule (key_exprs: ["**/@adv/**"],
+granted to local-tcp) and that rendered config is actually deployed on the
+gateway this process runs against. zenoh.ext's advanced subscriber puts its
+own protocol traffic (the history/recovery query machinery) under
+"<topic>/@adv/sub/<zid>/..." NESTED under each subscribed topic — confirmed
+live this session that Zenoh's "**" wildcard never matches a chunk starting
+with "@", so even a blanket "**" ACL rule does not cover this. Without that
+rule on the gateway's router, this subscriber declares without error and
+runs exactly like the old plain subscriber it replaced — no crash, no log
+line, just silently no history/recovery benefit. History catch-up itself
+was confirmed live (throwaway zenohd 1.9.0, advanced publisher + advanced
+subscriber, both fixes applied) to work correctly once that ACL rule is
+present. Recovery (periodic_queries healing a mid-session gap) was NOT
+separately live-tested — it registers the same "@adv/sub/..." resource
+family observed during the history test, so it almost certainly has the
+same ACL dependency, but that specific behavior wasn't independently
+exercised this session.
 
-fix: per-call lookup-table allocation and O(n²) recv_exact across the ASTERIX/STANAG/SAPIENT decoders
+Not done, and deliberately out of scope for this change: upgrading any
+publisher to zenoh.ext.declare_advanced_publisher() (cache + heartbeat +
+publisher_detection) for true sequence-numbered miss recovery — every
+producer on this fabric is still a plain zenoh.Publisher, so recovery here
+is periodic-re-query-based rather than heartbeat-based. Worth doing on the
+handful of streams that must not silently drop (see goat's
+must_deliver_publisher.py reference), as a separate, deliberate change.
 
-Two repeated hot-path patterns found across all vendor decoders and the
-TAK bridge/layer, fixed the same way everywhere they occurred:
-
-1. Lookup/mapping dicts and tuples that were literal-constructed fresh
-   inside a function body on every call (one per decoded message/track) —
-   41 occurrences, mostly in cat.py's per-category field-mapping tables —
-   hoisted to module-level constants built once at import time. Bulk of
-   these are in protocols/vendors/asterix/cat.py since it holds one decoder
-   per ASTERIX category, each with its own mapping tables; stanag.py,
-   flex335.py, fusion.py, tak_bridge.py, and tak_layer.py had smaller,
-   isolated instances.
-
-2. recv_exact()-family helpers (one per vendor decoder, all originally
-   copy-pasted from the same pattern) built up the received buffer via
-   repeated `buf += chunk` — O(n²) for large payloads, since each += copies
-   the whole buffer so far. 28 occurrences. All rewritten to append chunks
-   to a list and b"".join() once at the end — O(n).
-
-Neither class of bug was visible under light test traffic; both scale with
-message/frame volume, which is exactly the axis this project is being
-pushed on ahead of running hundreds of concurrent feeds.
-
-No behavior change — same inputs produce identical outputs, verified by
-running the existing decoder test fixtures where present.
+No behavior change to what's decoded or forwarded — only how subscriptions
+recover from gaps. Verified: ast.parse clean, ruff check --select F,E9
+clean (one pre-existing unrelated F841 at line ~1714, not touched by this
+change).
