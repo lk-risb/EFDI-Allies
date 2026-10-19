@@ -65,12 +65,17 @@ protocols/
 layers/
   tak_layer.py             Zenoh tracks → TAK Server / ATAK CoT (egress)
   sitaware_layer.py        Zenoh tracks → SitaWare NVG 2.0.2 feed (egress)
+  nffi_layer.py            TAK users → NFFI feed for SitaWare force tracking (egress)
+  ffi_layer.py             The same feed as APP-11(D) FFI messages, the newer format (egress)
+  sitaware_profile.py      SITAWARE_VERSION (6.21 or 6.22): the defaults of the SitaWare settings that differ between versions
 bridges/
   vendors/
     asterix/asterix_bridge.py    Relays a remote ASTERIX Zenoh feed onto a local one
     aaronia/aartos_bridge.py     Relays a remote AARTOS raw-sample Zenoh feed onto a local one
     tak/tak_bridge.py            TAK Server CoT ingress → Zenoh
     sitaware/sitaware_bridge.py  SitaWare HQ REST ingress → Zenoh
+    nffi/nffi_bridge.py          SitaWare NFFI server (IP1 Classic) → Zenoh raw (SitaWare tracks into TAK)
+    nffi/ffi_bridge.py           The same for a server set to the FFI payload (APP-11 Ed D)
 ```
 
 Each bridge gets its own vendor directory under `bridges/vendors/`, same
@@ -153,6 +158,7 @@ python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
 python3 protocols/fusion.py --verbose
 python3 layers/tak_layer.py --host <tak-server-ip> --port 8089 --tls --cert cert.pem --key key.pem --ca ca.pem
 python3 layers/sitaware_layer.py --port 8088
+NFFI_LAYER_CONNECT=<sitaware-host>:<port> python3 layers/nffi_layer.py
 python3 bridges/vendors/tak/tak_bridge.py --host <tak-server-ip> --port 8089 --tls --ca ca.pem
 python3 bridges/vendors/sitaware/sitaware_bridge.py --discover
 ```
@@ -197,6 +203,25 @@ writes the fabric out to a C2 system. Both TAK ingress and SitaWare REST
 ingress need real deployment credentials (`TAK_HOST`/`TAK_CA`/…,
 `SITAWARE_URL`/`SITAWARE_API_PATH`/…) supplied via environment variables at
 runtime — nothing deployment-specific is hardcoded in either file.
+
+### TAK users in SitaWare force tracking
+
+A TAK client's position reaches SitaWare Headquarters by one of two routes, chosen by a setting, so a SitaWare upgrade needs no new code.
+`nffi_layer.py` sends the TAK users as NFFI force tracks to an NFFI IP1 Client created in SitaWare's NFFI and FFI Manager; it connects
+out to that client's port (`NFFI_LAYER_CONNECT=host:port`). It is the route confirmed on SitaWare 6.21, which draws a user from the
+15-character letter SIDC only (friendly ground unit, Team echelon, infantry). `sitaware_layer.py` can draw the same users in the NVG feed,
+where the APP-6D dismounted individual is possible for a SitaWare that draws it (6.22 or later perhaps; not checked here).
+`SITAWARE_TAK_USERS_NVG=true|false` chooses whether the NVG feed draws the TAK users; unset, it draws them unless the NFFI feed is
+configured, so a user is never drawn twice. `NFFI_LAYER_VERSION` (1.3 by default, the version 6.21 writes; 1.4) and `NFFI_LAYER_FRAMING`
+(`ip1` by default, SitaWare's own 16-byte header in front of each document) are there for a version that differs. `tak_bridge.py` repeats
+a client's last position every `TAK_INGEST_REPUBLISH_S` seconds (30) until its stale time, because TAK sends one only every few minutes.
+`ffi_layer.py` is the same feed as APP-11(D) FFI messages (tried on SitaWare 6.21: the IP1 Client takes them and draws the letter symbol; the numeric
+APP-6(D) individual it accepts but draws as a plain frame) (`FFI_LAYER_CONNECT`, `FFI_LAYER_SYMBOL_STANDARD=APP-6(B)|APP-6(D)`), a separate layer so the
+NFFI route stays as it is; its UnitSymbol comes with a SymbolStandard and may carry the numeric APP-6(D) individual. Run one of the two against a
+client. The way back is `bridges/vendors/nffi/nffi_bridge.py` and `ffi_bridge.py`, which dial an IP1 Classic Server of SitaWare's NFFI and FFI Manager (it answers only a
+host that has a contract), and `protocols/vendors/nffi/nffi.py` and `ffi.py`, which decode what they publish; `tak_layer.py` draws a SitaWare infantry, armour,
+artillery, reconnaissance, engineer, air-defence, medical or signal unit with the icon of that arm. Tracks this pod itself sent to SitaWare come back and are
+dropped by their source system (`EFDI-<namespace>`, subsystem `TAK`); SitaWare's own tracks are not exported to its NVG feed again. How the formats were found out is in [docs/references/nffi/NFFI.md](docs/references/nffi/NFFI.md).
 
 ## References
 

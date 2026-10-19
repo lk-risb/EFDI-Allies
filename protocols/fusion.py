@@ -71,6 +71,7 @@ import argparse
 import json
 import math
 import os
+import re
 import threading
 import time
 
@@ -358,6 +359,79 @@ def _uid_of(track: dict) -> str:
     return "unknown"
 
 
+# ── Loose copies of an ICAO-keyed aircraft (one aircraft, one marker, whatever feeds it) ──────────
+# An aircraft can reach the fabric twice: keyed by its ICAO address (icao24) and as a unit whose id or
+# callsign only looks like that address. Fusion sees every source, so it announces the loose copy on
+# <ORG>/air/trackfusion/suppress/twin/<uid> and the output layers hold back a track that has no icao24
+# and whose uid is announced.
+TWIN_FRESH_S = 120.0         # a keyed or loose track counts for this long after it was last seen
+TWIN_NEAR_KM = 10.0
+_HEX = re.compile(r"^(?:[A-Za-z]+[:_-])?([0-9A-Fa-f]{6})$")
+_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def twin_topic(topic_root: str, uid: str) -> str:
+    return "{}/air/trackfusion/suppress/twin/{}".format(topic_root, _UNSAFE.sub("_", str(uid)))
+
+
+def _address(text) -> str | None:
+    match = _HEX.match(str(text or "").strip())
+    return match.group(1).lower() if match else None
+
+
+def _callsign(track: dict) -> str:
+    return str(track.get("callsign") or "").strip().upper()
+
+
+def _km(lat1, lon1, lat2, lon2) -> float:
+    a = (math.sin(math.radians(lat2 - lat1) / 2) ** 2
+         + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(a))
+
+
+class TwinIndex:
+    """Fusion side: feed every track to observe(); it returns the uids of loose copies to announce."""
+
+    def __init__(self):
+        self._keyed: dict = {}      # icao24 -> (seen, lat, lon, callsign)
+        self._by_call: dict = {}    # callsign -> (seen, lat, lon, icao24)
+        self._loose: dict = {}      # uid -> (seen, address read from uid/callsign, lat, lon, callsign)
+        self._lock = threading.Lock()
+
+    def observe(self, track: dict, now: float | None = None) -> list:
+        now = time.time() if now is None else now
+        lat, lon, uid = track.get("lat_deg"), track.get("lon_deg"), track.get("uid")
+        if (track.get("_delete") or lat is None or lon is None or not uid or track.get("geometry")
+                or str(uid).endswith("-TRAIL")):
+            return []
+        callsign = _callsign(track)
+        icao = str(track.get("icao24") or "").strip().lower()
+        with self._lock:
+            if icao:
+                self._keyed[icao] = (now, lat, lon, callsign)
+                if len(callsign) >= 4:
+                    self._by_call[callsign] = (now, lat, lon, icao)
+                return [u for u, entry in list(self._loose.items()) if self._is_twin(entry, now)]
+            self._loose[str(uid)] = (now, _address(uid) or _address(track.get("callsign")), lat, lon, callsign)
+            self._forget(now)
+            return [str(uid)] if self._is_twin(self._loose[str(uid)], now) else []
+
+    def _is_twin(self, entry, now) -> bool:
+        seen, address, lat, lon, callsign = entry
+        if now - seen > TWIN_FRESH_S:
+            return False
+        keyed = self._keyed.get(address) if address else None
+        if keyed and now - keyed[0] <= TWIN_FRESH_S:
+            return True
+        same = self._by_call.get(callsign) if len(callsign) >= 4 else None
+        return bool(same and now - same[0] <= TWIN_FRESH_S and _km(lat, lon, same[1], same[2]) <= TWIN_NEAR_KM)
+
+    def _forget(self, now) -> None:
+        for table in (self._keyed, self._by_call, self._loose):
+            for key in [k for k, v in table.items() if now - v[0] > 3600]:
+                table.pop(key, None)
+
+
 class TrackFuser:
     def __init__(self, session: "zenoh.Session", verbose: bool):
         self._session = session
@@ -378,6 +452,8 @@ class TrackFuser:
         self._radar_primary: dict[str, str] = {}
         # Periodic age-out: ensures _radar_by_icao is cleaned even when radar goes
         # silent (no on_radar() calls), so ADS-B fallback kicks in automatically.
+        self._twins = TwinIndex()
+        self._twin_sent: dict[str, float] = {}
         self._start_age_timer()
 
     # ------------------------------------------------------------------
@@ -509,6 +585,30 @@ class TrackFuser:
             self._radar_primary.setdefault(uid, uid)
 
         return self._radar_primary[uid]
+
+    def on_any_track(self, sample):
+        """Every track on the fabric, whatever its source: announce the loose copies of aircraft that
+        another feed already reports by their ICAO address, so the output layers draw one marker."""
+        topic = str(sample.key_expr)
+        if not topic.endswith("/tracks/v1") or topic.startswith(_OWN_PREFIX):
+            return
+        if strip_version(topic).rsplit("/", 1)[-1] in {"sapient", "proto", "raw"}:
+            return
+        try:
+            track = json.loads(bytes(sample.payload).decode())
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(track, dict):
+            return
+        now = time.time()
+        for uid in self._twins.observe(track, now):
+            with self._lock:
+                if now - self._twin_sent.get(uid, 0) < 5.0:
+                    continue
+                self._twin_sent[uid] = now
+            self._session.put(twin_topic(TOPIC_ROOT, uid), json.dumps({"uid": uid, "ts": now}).encode())
+            if self._verbose:
+                print("twin of an ICAO-keyed aircraft: {}".format(uid), flush=True)
 
     def on_adsb(self, sample):
         topic = str(sample.key_expr)
@@ -723,6 +823,10 @@ def run(args):
     for topic in _ADSB_TOPICS:
         subs.append(subscribe(session, topic, fuser.on_adsb))
         print("  SUB adsb:  {}".format(topic), flush=True)
+    for domain in ("air", "land", "sea"):
+        topic = "{}/{}/**".format(TOPIC_ROOT, domain)
+        subs.append(subscribe(session, topic, fuser.on_any_track))
+        print("  SUB twins:  {}".format(topic), flush=True)
 
     print("Fusion running — Ctrl-C to stop", flush=True)
     try:

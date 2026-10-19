@@ -32,6 +32,7 @@ import hmac
 import json
 import math
 import os
+import re
 import ssl
 import threading
 import time
@@ -44,7 +45,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import zenoh
 from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
+from layers import nffi_layer, sitaware_profile
 from layers.tak_layer import (
+    TwinSuppressions,
     _build_remarks,
     _callsign as _cot_callsign,
     _course,
@@ -64,8 +67,13 @@ _ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
 
 NVG_NS      = "https://tide.act.nato.int/schemas/2012/10/nvg"
 NVG_VERSION = "2.0.2"
+# ExtendedDataType/SimpleDataSectionType both require this (nvg.types.2.0.xsd)
+# — an opaque identifier for EFDI's own ad-hoc field vocabulary, not a
+# fetchable resource (the attribute is xs:string, not xs:anyURI).
+NVG_SCHEMA_REF = "urn:efdi:nvg-fields"
 REFRESH_S   = 10    # re-PUT all live tracks at this interval
 STALE_S     = 120   # delete tracks older than this
+MAX_SHAPE_POINTS = 20000   # a drawn shape is cut to this many vertices; the bridges simplify below it
 ZENOH_RETRY_S = 5
 
 # APP-6(B) SIDC codes — keyed by new schema wildcard patterns. `civ`/`mil`
@@ -96,10 +104,13 @@ def _unknown_air_sidc(track: dict) -> str:
         track.get("sapient_class")
         or track.get("remote_id_ua_type")
         or track.get("utm_vehicle_type")
+        or track.get("target_type")
         or ""
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "SUAPMFQ---*****"
+    if track.get("icao24"):
+        return _civil_air_sidc(track)           # same civil treatment as tak_layer
     return "SUAPMF----*****"
 
 
@@ -110,6 +121,30 @@ def _resolve_sidc(resolver, track: dict) -> str:
 # Views carrying the same object in a non-JSON encoding. Anything else,
 # including a bare topic with no view suffix, is the flat JSON payload.
 _NON_JSON_VIEWS = frozenset({"sapient", "proto", "raw"})
+
+def _ground_unit_sidc(affiliation: str):
+    """SIDC resolver for a ground unit. Bare "unit" (SxGPU-----) is an empty frame in SitaWare, while
+    TAK's a-x-G-U-C shows a combat symbol; this sends combat (UC) for hostile and unknown units
+    (friendly and neutral units come from NFFI, which keeps the unspecified frame) and, when the unit's name says what
+    it is, the specific MIL-STD-2525B function: infantry UCI, mechanized infantry UCIZ, armor UCA,
+    field artillery UCF, reconnaissance UCR."""
+    def resolve(track: dict) -> str:
+        name = " ".join(str(track.get(key) or "") for key in ("callsign", "label", "name")).lower()
+        if "motor rifle" in name or "mechanized" in name or "mechanised" in name:
+            function = "UCIZ--"
+        elif "tank" in name or "armor" in name or "armour" in name:
+            function = "UCA---"
+        elif "artillery" in name or "rocket" in name or "howitzer" in name:
+            function = "UCF---"
+        elif "recon" in name:
+            function = "UCR---"
+        elif any(word in name for word in ("infantry", "airborne", "marine", "assault", "rifle")):
+            function = "UCI---"
+        else:
+            function = "UC----"
+        return "S{}GP{}*****".format(affiliation, function)
+    return resolve
+
 
 _TOPIC_SIDC = {
     "air/**/civ/aircraft/**":        _civil_air_sidc,
@@ -131,9 +166,9 @@ _TOPIC_SIDC = {
     "land/**/neutral/sensor/**":     "SNGPES----*****",  # Neutral Ground Sensor
     "land/**/neutral/radar/**":      "SNGPESR---*****",  # Neutral Ground Radar
     "land/**/friendly/unit/**":      "SFGPU-----*****",  # Friendly Ground Unit (NFFI)
-    "land/**/hostile/unit/**":       "SHGPU-----*****",
+    "land/**/hostile/unit/**":       _ground_unit_sidc("H"),   # combat unit, function from its name
     "land/**/neutral/unit/**":       "SNGPU-----*****",
-    "land/**/unknown/unit/**":       "SUGPU-----*****",
+    "land/**/unknown/unit/**":       _ground_unit_sidc("U"),
     # NFFI's friendly/unit entity, routed off "land" by its unitSymbol SIDC's
     # Battle Dimension (see nffi.py's OUTPUT_TOPICS). Air/Sea/Space have no
     # Unit/Equipment/Installation split in the standard the way Ground does
@@ -244,6 +279,24 @@ def _xml_safe_text(value: object, limit: int) -> str | None:
 def _nvg_text(value: object, limit: int = 256) -> str | None:
     text = _xml_safe_text(value, limit)
     return " ".join(text.split()) if text else None
+
+
+_QNAME_INVALID_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+
+
+def _qname_key(label: str) -> str:
+    """Convert a human-readable field label into a schema-valid NCName
+    (NVG's SimpleData@key is typed xs:QName, per nvg.types.2.0.xsd — no
+    spaces or punctuation like "/" or "()" are allowed). Keeps the wording
+    recognizable (underscores in place of spaces) rather than inventing an
+    opaque code, since SimpleData has no separate human-readable label
+    attribute for a viewer to fall back on."""
+    slug = _QNAME_INVALID_RE.sub("_", label).strip("_")
+    if not slug:
+        slug = "Field"
+    if not (slug[0].isalpha() or slug[0] == "_"):
+        slug = "_" + slug
+    return slug
 
 
 def _finite_number(value: object) -> float | None:
@@ -388,31 +441,42 @@ def _format_vertical_rate_fpm(value: object) -> str | None:
     return "{:+.0f} ft/min / {:+.1f} m/s".format(rate_fpm, rate_fpm / 196.85)
 
 
-def _nvg_extended_data(track: dict, uid: str, sidc: str) -> list[tuple[str, str]]:
-    """Build an operator-facing NVG attribute card, aligned with TAK remarks."""
-    result: list[tuple[str, str]] = []
+def _nvg_extended_data(track: dict, uid: str, sidc: str) -> list[tuple[str | None, str, str]]:
+    """Build an operator-facing NVG attribute card, aligned with TAK remarks.
+
+    Returns (section_title_or_None, qname_key, value) rows in emission
+    order. section_title groups consecutive rows under one real NVG
+    <Section> element (SimpleDataSectionType, nvg.types.2.0.xsd) — not a
+    fake dash-divider SimpleData row, which the schema has no room for
+    inside ExtendedDataType's actual sequence (SimpleData*, Section*).
+    qname_key is schema-valid: SimpleData@key is xs:QName.
+    """
+    result: list[tuple[str | None, str, str]] = []
     used_keys: dict[str, int] = {}
     seen_rows: set[tuple[str, str]] = set()
+    current_section: str | None = None
 
     def add(key: str, value: object, limit: int = 512) -> None:
         if len(result) >= 96:
             return
-        clean_key = _nvg_text(key, 96)
+        clean_label = _nvg_text(key, 96)
         clean_value = _metadata_text(value, limit)
-        if not clean_key or clean_value is None:
+        if not clean_label or clean_value is None:
             return
-        row = (clean_key, clean_value)
-        if row in seen_rows:
+        dedup_row = (clean_label, clean_value)
+        if dedup_row in seen_rows:
             return
-        seen_rows.add(row)
-        count = used_keys.get(clean_key, 0) + 1
-        used_keys[clean_key] = count
+        seen_rows.add(dedup_row)
+        qname = _qname_key(clean_label)
+        count = used_keys.get(qname, 0) + 1
+        used_keys[qname] = count
         if count > 1:
-            clean_key = "{} ({})".format(clean_key, count)
-        result.append((clean_key, clean_value))
+            qname = "{}_{}".format(qname, count)
+        result.append((current_section, qname, clean_value))
 
     def section(title: str) -> None:
-        add(title, "────────────")
+        nonlocal current_section
+        current_section = title
 
     # Reuse the domain-aware stat-card formatter used by TAK. This preserves
     # the detailed CAT-34/48/62 radar, IFF, flight-plan, maritime, sensor and
@@ -456,8 +520,8 @@ def _nvg_extended_data(track: dict, uid: str, sidc: str) -> list[tuple[str, str]
         ("measured_alt_ft", "Measured", 0.3048),
         ("meas_alt_ft", "Measured", 0.3048),
         ("calc_alt_ft", "Calculated", 0.3048),
-        ("selected_alt_ft", "Selected MCP/FCU", 0.3048),
-        ("fms_selected_alt_ft", "Selected FMS", 0.3048),
+        ("sel_alt_mcp_ft", "Selected MCP/FCU", 0.3048),  # CAT-048 I048/250 BDS 4,0
+        ("sel_alt_fms_ft", "Selected FMS", 0.3048),      # CAT-048 I048/250 BDS 4,0
         ("final_alt_ft", "Target / final", 0.3048),
     ):
         value = _finite_number(track.get(key))
@@ -483,8 +547,17 @@ def _nvg_extended_data(track: dict, uid: str, sidc: str) -> list[tuple[str, str]
         for label, value in altitude_rows:
             add(label, value)
 
+    # No source ever sets "nav_modes" as one string — CAT-048 I048/250 BDS 4,0
+    # (_cat48__decode_bds40) sets vnav_active/alt_hold/approach_mode as three
+    # separate booleans instead.
+    _nav_mode_names = (
+        ("vnav_active", "VNAV"),
+        ("alt_hold", "ALT HOLD"),
+        ("approach_mode", "APPR"),
+    )
+    nav_modes = ", ".join(name for key, name in _nav_mode_names if track.get(key))
     guidance_rows = (
-        ("Autopilot modes", track.get("nav_modes")),
+        ("Autopilot modes", nav_modes or None),
         ("Selected heading", (
             "{}°".format(track["selected_heading_deg"])
             if track.get("selected_heading_deg") is not None else None
@@ -551,6 +624,7 @@ def _nvg_extended_data(track: dict, uid: str, sidc: str) -> list[tuple[str, str]
 
     section("SYSTEM")
     add("EFDI track ID", uid)
+    add("EFDI provenance", "fabric-export")
     return result
 
 
@@ -621,6 +695,36 @@ def _nvg_modifiers(track: dict, label: str) -> str:
     return ";".join("{}:{}".format(key, safe(value)) for key, value in modifiers)
 
 
+# NVG shape style (a CSS-like `style` attribute on polygon/polyline/circle). Without it SitaWare
+# draws every zone in its default style, which is barely visible, while TAK gets coloured outlines
+# and 30% fills. Mirrors tak_layer's zone / wash / country / trail styles. Set
+# NVG_SHAPE_STYLE_ENABLE=0 if an HQ release rejects the attribute.
+_NVG_COLORS = {"red": "#FF2020", "orange": "#FF8C00", "yellow": "#FFD000", "blue": "#3399FF", "white": "#FFFFFF"}
+# Fill opacity rises with the level, as in EFDI: lowest (white) 10%, yellow and orange 15%, red 20%.
+_NVG_FILL_OPACITY = {"white": "0.1", "yellow": "0.15", "orange": "0.15", "red": "0.2"}
+
+
+def _nvg_shape_style(track: dict) -> str | None:
+    if os.environ.get("NVG_SHAPE_STYLE_ENABLE", "1") in {"0", "false", "no"}:
+        return None
+    level = str(track.get("shape_color") or "").lower()
+    color = _NVG_COLORS.get(level)
+    if color is None:
+        return None
+    opacity = _NVG_FILL_OPACITY.get(level, "0.2")
+    kind = track.get("shape_style")
+    if kind == "trail":
+        return "stroke:{};stroke-opacity:0.8;stroke-width:2;fill:none".format(color)
+    if kind == "wash":
+        return "stroke:{};stroke-opacity:0.33;stroke-width:1;fill:{};fill-opacity:{}".format(
+            color, color, opacity)
+    if kind == "country":
+        return "stroke:{};stroke-opacity:0.7;stroke-width:2;fill:{};fill-opacity:{}".format(
+            color, color, opacity)
+    return "stroke:{};stroke-opacity:1;stroke-width:3;fill:{};fill-opacity:{}".format(
+        color, color, opacity)
+
+
 def track_to_nvg_item(
     track: dict,
     sidc: str,
@@ -668,18 +772,31 @@ def track_to_nvg_item(
     if primary_altitude:
         point_attrs["z"] = str(primary_altitude[0])
     if any(track.get(key) is not None for key in ("speed_ms", "ground_speed_kts", "speed_kts", "sog_ms")):
-        point_attrs["speed"] = str(round(_speed_ms(track) * 3.6, 2))
+        # NVG's speed attribute is defined in knots (nvg.data.xsd speedType:
+        # "the speed the object is moving with, expressed in knots"),
+        # not km/h — verified against the vendored 1.5 schema.
+        point_attrs["speed"] = str(round(_speed_ms(track) * 1.943844, 2))
     if any(track.get(key) is not None for key in ("heading_deg", "track_deg", "cog_deg")):
         point_attrs["course"] = str(_course(track))
 
-    point = ET.SubElement(root, "{%s}point" % NVG_NS, point_attrs)
+    # A drawn area or line is just that shape, with no anchor marker: a trail's marker would sit on top of
+    # the threat's own, and a zone's would be a sensor-looking icon (SNGPES) in the middle of the region.
+    # Plain district zones carry no shape_style at all, so any polygon or line track counts.
+    geometry_type = (track.get("geometry") or {}).get("type") if isinstance(track.get("geometry"), dict) else None
+    trail_only = geometry_type in {"Polygon", "LineString", "MultiLineString"}
+    point = None if trail_only else ET.SubElement(root, "{%s}point" % NVG_NS, point_attrs)
+    content = point
     geometry = track.get("geometry")
     if isinstance(geometry, dict) and os.environ.get("NVG_GEOMETRY_ENABLE", "1") not in {"0", "false", "no"}:
         geometry_type = geometry.get("type")
         coordinates = geometry.get("coordinates")
 
-        def add_points(parent, values):
-            for coordinate in values[:256] if isinstance(values, list) else []:
+        def points_attr(values, closed: bool = False) -> str:
+            """NVG 2.0 polygon/polyline reference points: one `points` attribute of space-separated
+            "lon,lat" pairs (nvg.types.2.0.xsd ListOfLongLatType), not child elements. A polygon is
+            closed implicitly, so a repeated first vertex is dropped."""
+            pairs = []
+            for coordinate in values[:MAX_SHAPE_POINTS] if isinstance(values, list) else []:
                 if not isinstance(coordinate, (list, tuple)) or len(coordinate) < 2:
                     continue
                 try:
@@ -687,52 +804,90 @@ def track_to_nvg_item(
                 except (TypeError, ValueError):
                     continue
                 if -180 <= x_lon <= 180 and -90 <= y_lat <= 90:
-                    ET.SubElement(parent, "{%s}point" % NVG_NS, {
-                        "x": str(round(x_lon, 6)), "y": str(round(y_lat, 6))
-                    })
+                    pairs.append("{:.6f},{:.6f}".format(x_lon, y_lat))
+            if closed and len(pairs) > 1 and pairs[0] == pairs[-1]:
+                pairs.pop()
+            return " ".join(pairs)
 
         shape_attrs = {
-            "uri": "urn:efdi:" + urllib.parse.quote(uid + "-geometry", safe="-._~"),
+            "uri": "urn:efdi:" + urllib.parse.quote(uid + ("" if trail_only else "-geometry"), safe="-._~"),
             "label": label,
         }
+        shape_style = _nvg_shape_style(track)
+        if shape_style:
+            shape_attrs["style"] = shape_style
         if geometry_type == "Polygon" and isinstance(coordinates, list) and coordinates:
-            polygon = ET.SubElement(root, "{%s}polygon" % NVG_NS, shape_attrs)
-            add_points(polygon, coordinates[0])
+            points = points_attr(coordinates[0], closed=True)
+            if len(points.split()) >= 3:
+                polygon = ET.SubElement(root, "{%s}polygon" % NVG_NS, dict(shape_attrs, points=points))
+                content = content if content is not None else polygon
         elif geometry_type == "LineString":
-            line = ET.SubElement(root, "{%s}polyline" % NVG_NS, shape_attrs)
-            add_points(line, coordinates)
+            points = points_attr(coordinates)
+            if len(points.split()) >= 2:
+                line = ET.SubElement(root, "{%s}polyline" % NVG_NS, dict(shape_attrs, points=points))
+                content = content if content is not None else line
         elif geometry_type == "MultiLineString" and isinstance(coordinates, list):
             for index, values in enumerate(coordinates[:8]):
-                line = ET.SubElement(root, "{%s}polyline" % NVG_NS,
-                                      dict(shape_attrs, uri=shape_attrs["uri"] + "-{}".format(index)))
-                add_points(line, values)
+                points = points_attr(values)
+                if len(points.split()) >= 2:
+                    line = ET.SubElement(root, "{%s}polyline" % NVG_NS,
+                                         dict(shape_attrs, points=points, uri=shape_attrs["uri"] + "-{}".format(index)))
+                    content = content if content is not None else line
         elif geometry_type == "Circle" and isinstance(geometry.get("radius_km"), (int, float)):
-            ET.SubElement(root, "{%s}circle" % NVG_NS, dict(
-                shape_attrs, x=str(round(lon, 6)), y=str(round(lat, 6)),
-                radius_km=str(round(float(geometry["radius_km"]), 3))))
+            # nvg.data.2.0.xsd CircleType: centre cx/cy in degrees, radius r in METRES.
+            circle = ET.SubElement(root, "{%s}circle" % NVG_NS, dict(
+                shape_attrs, cx="{:.6f}".format(lon), cy="{:.6f}".format(lat),
+                r=str(round(float(geometry["radius_km"]) * 1000, 1))))
+            content = content if content is not None else circle
+    # ContentType's sequence (nvg.data.2.0.xsd) is fixed order: metadata?,
+    # ExtendedData?, textInfo?, TimeStamp?, TimeSpan? — ExtendedData MUST
+    # come before textInfo/TimeStamp/TimeSpan, not after.
+    extended_fields = _nvg_extended_data(track, uid, sidc)
+    if content is None:
+        return None
+    if extended_fields:
+        extended_data = ET.SubElement(
+            content, "{%s}ExtendedData" % NVG_NS, {"schemaRef": NVG_SCHEMA_REF}
+        )
+        sections: dict[str | None, list[tuple[str, str]]] = {}
+        section_order: list[str | None] = []
+        for section_title, key, value in extended_fields:
+            if section_title not in sections:
+                sections[section_title] = []
+                section_order.append(section_title)
+            sections[section_title].append((key, value))
+        # ExtendedDataType's own sequence is also fixed order: SimpleData*
+        # THEN Section* — ungrouped (section_title is None) rows must all
+        # come before any <Section>, never interleaved with them.
+        for section_title in sorted(section_order, key=lambda title: title is not None):
+            rows = sections[section_title]
+            if section_title is None:
+                for key, value in rows:
+                    ET.SubElement(
+                        extended_data, "{%s}SimpleData" % NVG_NS, {"key": key}
+                    ).text = value
+            else:
+                section_el = ET.SubElement(extended_data, "{%s}Section" % NVG_NS, {
+                    "label": section_title, "schemaRef": NVG_SCHEMA_REF,
+                })
+                for key, value in rows:
+                    ET.SubElement(
+                        section_el, "{%s}SimpleData" % NVG_NS, {"key": key}
+                    ).text = value
+
     text_info = _xml_safe_text(
         _build_remarks(track, _cot_type_for_sidc(sidc)),
         20_000,
     )
     if text_info:
-        ET.SubElement(point, "{%s}textInfo" % NVG_NS).text = text_info
+        ET.SubElement(content, "{%s}textInfo" % NVG_NS).text = text_info
     timestamp = _timestamp(track)
     if timestamp:
-        ET.SubElement(point, "{%s}TimeStamp" % NVG_NS).text = timestamp
+        ET.SubElement(content, "{%s}TimeStamp" % NVG_NS).text = timestamp
     expiry = _iso_timestamp(valid_until)
     if expiry:
-        time_span = ET.SubElement(point, "{%s}TimeSpan" % NVG_NS)
+        time_span = ET.SubElement(content, "{%s}TimeSpan" % NVG_NS)
         ET.SubElement(time_span, "{%s}end" % NVG_NS).text = expiry
-    extended_fields = _nvg_extended_data(track, uid, sidc)
-    extended_fields.append(("EFDI provenance", "fabric-export"))
-    if extended_fields:
-        extended_data = ET.SubElement(point, "{%s}ExtendedData" % NVG_NS)
-        for key, value in extended_fields:
-            ET.SubElement(
-                extended_data,
-                "{%s}SimpleData" % NVG_NS,
-                {"key": key},
-            ).text = value
 
     xml_str = '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(root, encoding="unicode")
     return uid, xml_str
@@ -1019,6 +1174,24 @@ class NVGFeedHandler(BaseHTTPRequestHandler):
             print("NVG HTTP {} - {}".format(self.client_address[0], fmt % args), flush=True)
 
 
+_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
+
+
+# Two ways to put a TAK user into SitaWare force tracking: NFFI (nffi_layer.py), which SitaWare 6.21 accepts, and this NVG feed, for a
+# SitaWare that draws more. SITAWARE_TAK_USERS_NVG=true|false chooses whether this feed draws the TAK users; unset, it draws them unless
+# the NFFI or FFI feed is configured (NFFI_LAYER_* or FFI_LAYER_CONNECT / FFI_LAYER_PORT), so a user is not drawn twice.
+_NFFI_ON = any(os.environ.get(key, "").strip() for key in ("NFFI_LAYER_CONNECT", "NFFI_LAYER_PORT", "FFI_LAYER_CONNECT", "FFI_LAYER_PORT"))
+_TAK_USERS_NVG = (sitaware_profile.setting("SITAWARE_TAK_USERS_NVG").lower() in ("1", "true", "yes", "on")
+                  if sitaware_profile.setting("SITAWARE_TAK_USERS_NVG") else not _NFFI_ON)
+
+
+def _left_out_of_nvg(track: dict) -> bool:
+    """A TAK client (nffi_layer.is_tak_client) when the NVG
+    feed is not to draw the TAK users."""
+    return (not _TAK_USERS_NVG and track.get("_ingress") == "tak_server"
+            and nffi_layer.is_tak_client(track))
+
+
 def make_handler(
     sidc,
     cache: NVGFeedCache,
@@ -1042,12 +1215,20 @@ def make_handler(
         # subscription. The matching ingress bridge preserves the raw export.
         if track.get("_ingress") == "sitaware_nvg":
             return
+        if track.get("_src") in ("nffi", "ffi"):
+            return                                  # SitaWare's own force tracks, read back by nffi/ffi-bridge: not exported to it again
+        if _left_out_of_nvg(track):
+            cache.remove(track)
+            return
         if _is_unfused_sensor_track(track, str(sample.key_expr)):
             return
         if track.get("_delete"):
             uid = cache.remove(track)
             if verbose:
                 print("NVG feed removed {}".format(uid), flush=True)
+            return
+        if _twins.is_suppressed(track):
+            cache.remove(track)                     # the same aircraft is already shown from its ICAO key
             return
         uid = cache.upsert(
             track,
@@ -1105,6 +1286,8 @@ def run(args) -> None:
     session = zenoh.open(make_config())
     subscribers = []
     try:
+        subscribers.append(session.declare_subscriber(
+            "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT), _twins.on_sample))
         for suffix, sidc in _TOPIC_SIDC.items():
             key = "{}/{}".format(TOPIC_ROOT, suffix)
             item_stale_s = max(args.stale_s, _TOPIC_STALE_S.get(suffix, args.stale_s))

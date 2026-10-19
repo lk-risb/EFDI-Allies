@@ -25,8 +25,10 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
+import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -333,6 +335,11 @@ def _describe_detail(detail: ET.Element | None) -> dict[str, object]:
                 out["tak_device"] = attrs["device"]
             if attrs.get("platform"):
                 out["tak_platform"] = attrs["platform"]
+        elif name == "__group":                  # a client's team and role
+            if attrs.get("name"):
+                out["tak_team"] = attrs["name"]
+            if attrs.get("role"):
+                out["tak_role"] = attrs["role"]
         elif name == "takv":
             for key in ("platform", "device", "version", "os"):
                 if attrs.get(key):
@@ -420,6 +427,32 @@ def _topic_for_record(record: dict[str, object]) -> str:
     )
 
 
+_EMERGENCY_TYPES = {"b-a-o-tbl": "911 ALERT", "b-a-o-pan": "RING THE BELL", "b-a-o-opn": "IN CONTACT", "b-a-o-c": "TROOPS IN CONTACT",
+                    "b-a-g": "GEOFENCE BREACH"}
+
+
+def _emergency(event: ET.Element) -> tuple[str, str | None] | None:
+    """(client uid, emergency text) of a TAK emergency frame, text None when it cancels one; None for any other frame. TAK sends an
+    emergency as its own b-a-o-... event next to the client's position, linked to the client by a p-p link (or a uid ending -9-1-1)."""
+    cot_type = _text(event.get("type")) or ""
+    detail = _child(event, "detail")
+    marker = _child(detail, "emergency")
+    if not cot_type.startswith(("b-a-o", "b-a-g")) and marker is None:
+        return None
+    uid = ""
+    if detail is not None:
+        for link in detail:
+            if _local_name(link.tag) == "link" and link.get("relation") == "p-p" and link.get("uid"):
+                uid = link.get("uid") or ""
+    uid = uid or re.sub(r"-9-1-1$", "", _text(event.get("uid")) or "")
+    if not uid:
+        return None
+    if cot_type == "b-a-o-can" or (marker is not None and (marker.get("cancel") or "").lower() == "true"):
+        return uid, None
+    text = (marker.get("type") if marker is not None else "") or _EMERGENCY_TYPES.get(cot_type) or ""
+    return (uid, _text(text, 48) or "ALERT") if (marker is not None or cot_type in _EMERGENCY_TYPES) else None
+
+
 def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
     uid = _text(event.get("uid")) or _text(event.get("UID")) or _text(event.get("id"))
     cot_type = _text(event.get("type")) or ""
@@ -457,6 +490,11 @@ def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
         cot_detail=detail_map if detail_map else None,
     )
 
+    if detail_map.get("callsign"):
+        record["callsign"] = detail_map["callsign"]            # the name the user chose: the label of its marker
+    for key in ("tak_role", "tak_team", "tak_platform", "tak_device"):    # only a real TAK client reports these: a user, not a placed marker
+        if detail_map.get(key):
+            record[key] = detail_map[key]
     if cot_time:
         record["cot_time_epoch_s"] = _parse_time(cot_time)
     if cot_start:
@@ -569,6 +607,25 @@ def _extract_events(buffer: list[str]) -> list[str]:
         buffer[0] = text
 
 
+_REPUBLISH_S = float(os.environ.get("TAK_INGEST_REPUBLISH_S", "30"))
+_DEFAULT_STALE_S = 300.0
+
+
+def _due_republish(known: dict, now: float) -> list:
+    """(topic, record) of every remembered client position that is not stale yet, as a fresh sample: TAK sends a position only every
+    few minutes, and the layers (and the NFFI feed) expire what they have not seen for a short while, so what TAK last said is
+    repeated until its own stale time. known is uid -> (topic, record, received at); a spent entry is dropped."""
+    out = []
+    for uid in list(known):
+        topic, record, received = known[uid]
+        left = received + float(record.get("stale_s") or _DEFAULT_STALE_S) - now
+        if left <= 0:
+            known.pop(uid, None)
+            continue
+        out.append((topic, dict(record, _ts=now, stale_s=left)))
+    return out
+
+
 def run(args) -> None:
     hosts = [h for h in args.host if h]
     if not hosts:
@@ -596,6 +653,22 @@ def run(args) -> None:
     print("  Hosts  : {}".format(", ".join("{}:{}".format(h, args.port) for h in hosts)), flush=True)
     print("  TLS    : {}".format("on" if args.tls else "off"), flush=True)
     print("  Raw    : {}".format(_RAW_TOPIC), flush=True)
+
+    known: dict = {}                   # uid -> (topic, record, received at), repeated until the CoT's own stale time
+    known_lock = threading.Lock()
+    emergencies: dict = {}             # client uid -> its open emergency, until TAK cancels it
+
+    def republish():
+        while True:
+            time.sleep(_REPUBLISH_S)
+            with known_lock:
+                due = _due_republish(known, time.time())
+            for topic, record in due:
+                try:
+                    publish_dual(session, topic, record, NormalizedTrack)
+                except Exception as exc:
+                    print("TAK republish failed: {}".format(exc), flush=True)
+    threading.Thread(target=republish, daemon=True).start()
 
     idx = 0
     while True:
@@ -627,9 +700,29 @@ def run(args) -> None:
                     if _local_name(elem.tag) != "event":
                         continue
                     raw_pub.put(_raw_topic_message(xml), encoding=zenoh.Encoding.APPLICATION_OCTET_STREAM)
+                    alarm = _emergency(elem)
+                    if alarm is not None:
+                        client, text = alarm
+                        if text:
+                            emergencies[client] = text
+                        else:
+                            emergencies.pop(client, None)
+                        with known_lock:
+                            held = known.get(client)
+                            if held is not None:                 # show it now, not at the client's next position
+                                topic, record, received = held
+                                record = {k: v for k, v in record.items() if k != "emergency_str"}
+                                if text:
+                                    record["emergency_str"] = text
+                                known[client] = (topic, record, received)
+                                publish_dual(session, topic, dict(record, _ts=time.time()), NormalizedTrack, zenoh)
                     normalized = _normalize_event(elem)
+                    if normalized is not None and str(normalized[1].get("uid")) in emergencies:
+                        normalized[1]["emergency_str"] = emergencies[str(normalized[1].get("uid"))]
                     if normalized is not None:
                         topic, record = normalized
+                        with known_lock:
+                            known[str(record.get("uid"))] = (topic, record, time.time())
                         publish_dual(session, topic, record, NormalizedTrack)
                         if args.verbose:
                             print("TAK PUB {} uid={} type={}".format(

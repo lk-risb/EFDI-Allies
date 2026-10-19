@@ -127,10 +127,15 @@ def _unknown_air_type(track: dict) -> str:
         track.get("sapient_class")
         or track.get("remote_id_ua_type")
         or track.get("utm_vehicle_type")
+        or track.get("target_type")
         or ""
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "a-u-A-M-F-Q"
+    if track.get("icao24"):
+        # Mode-S traffic with no declared affiliation from a partner feed: one civil type, so the marker does
+        # not flip between feeds that report it differently.
+        return _CIV_AIR_TYPE
     return "a-u-A-C-F"
 
 _CIV_SEA_TYPE = "a-n-S-X-L"
@@ -181,6 +186,30 @@ def _is_unfused_sensor_track(track: dict, key: str) -> bool:
 # NOTE: air/trackfusion/fused/** is caught by the broad air/** wildcards below —
 # no separate fused entries needed. They also catch SAPIENT, which
 # do not go through the radar fusion path.
+# The CoT type of a friendly ground unit read from the SIDC of its NFFI/FFI track: its function letters when the function is one of the ground
+# combat arms or the TAK role functions below (ATAK and WinTAK draw "a-f-G-U-C-I" as the infantry icon), else the plain combat unit. Letter code
+# (APP-6(B) / 2525B): function id at index 4-9 of the 15 characters. Numeric APP-6(D): the entity at index 10-15, by symbol set (checked 2026-10-13
+# in the APP-6D tables of the milstd package: set 10 land unit 121100 infantry, 121102 armoured/mechanized infantry, 120500 armour, 130300 field
+# artillery, 121300 reconnaissance, 140700 engineer, 130100 air defence, 161300 medical, 111000 signal; set 27 dismounted individual 110101
+# infantry, 110102 medical, 110103 reconnaissance, 110104 signal). Other entities, or none, stay the plain unit.
+_APP6D_UNIT_FUNCTION = {"121100": "UCI---", "121102": "UCIZ--", "120500": "UCA---", "130300": "UCF---", "121300": "UCR---",
+                        "140700": "UCE---", "130100": "UCD---", "161300": "USM---", "111000": "UUS---"}
+_APP6D_INDIVIDUAL_FUNCTION = {"110101": "UCI---", "110102": "USM---", "110103": "UCR---", "110104": "UUS---"}
+_KNOWN_FUNCTION = {"UCI---", "UCIZ--", "UCIA--", "UCA---", "UCF---", "UCR---", "UCE---", "UCD---", "UH----", "USM---", "UUS---"}
+
+
+def _friendly_unit_cot_type(symbol) -> str:
+    symbol = str(symbol or "").strip()
+    function = ""
+    if len(symbol) >= 20 and symbol.isdigit():
+        function = {"10": _APP6D_UNIT_FUNCTION, "27": _APP6D_INDIVIDUAL_FUNCTION}.get(symbol[4:6], {}).get(symbol[10:16], "")
+    elif len(symbol) >= 10 and symbol[2:3] == "G":
+        function = symbol[4:10]
+    if function not in _KNOWN_FUNCTION:
+        return "a-f-G-U-C"
+    return "a-f-G-" + "-".join(function.rstrip("-"))
+
+
 _TOPIC_COT = {
     # AIR — affiliation slot drives CoT type. Covers fused tracks
     # (air/trackfusion/fused/**) + SAPIENT.
@@ -190,8 +219,8 @@ _TOPIC_COT = {
     "air/**/unknown/**":         (_unknown_air_type, AIR_STALE_S),
     # LAND — full affiliation matrix for SitaWare / NFFI
     "land/**/civ/vehicle/**":    ("a-f-G-E-V-C", LAND_STALE_S),
-    "land/**/neutral/station/**":("a-n-G-I-R",   LAND_STALE_S),
-    "land/**/friendly/unit/**":  ("a-f-G-U-C",   LAND_STALE_S),
+    "land/**/neutral/station/**":("a-n-G-E-S",   LAND_STALE_S),   # ground sensor equipment, as sitaware_layer's SNGPES
+    "land/**/friendly/unit/**":  (lambda track: _friendly_unit_cot_type(track.get("unit_type")), LAND_STALE_S),   # NFFI/FFI: by the symbol
     "land/**/hostile/unit/**":   ("a-h-G-U-C",   LAND_STALE_S),
     "land/**/neutral/unit/**":   ("a-n-G-U-C",   LAND_STALE_S),
     "land/**/unknown/unit/**":   ("a-u-G-U-C",   LAND_STALE_S),
@@ -231,7 +260,7 @@ _TOPIC_COT = {
     "space/**/neutral/satellite/**":  ("a-n-P",   SAT_STALE_S),
     "space/**/unknown/satellite/**":  ("a-u-P",   SAT_STALE_S),
     # ENV — weather stations and air quality sensors show as ground icons
-    "env/weather/station/**":    ("a-n-G-I-R",   ENV_STALE_S),
+    "env/weather/station/**":    ("a-n-G-E-S-E", ENV_STALE_S),    # emplaced ground sensor, as sitaware_layer's SNGPESE
     # ACOUSTIC / RF SENSOR SITES — sensor box; recolors green/yellow/red by
     # last_detection_ts (see _sensor_alert_cot_type), same icon throughout
     "land/**/neutral/sensor/**": (_sensor_alert_cot_type, LAND_STALE_S * 2),
@@ -621,7 +650,8 @@ def _callsign(track: dict, uid: str) -> str:
     # Aircraft label priority: REG > TRK-# > callsign
     reg       = (track.get("registration") or "").strip()
     atype     = (track.get("aircraft_type") or "").strip()
-    cs        = (track.get("callsign")      or "").strip()
+    # A decoder that only sets `label` still names its marker.
+    cs        = (track.get("callsign") or track.get("label") or "").strip()
     track_num = track.get("track_num")
     if reg:
         label = reg
@@ -1335,6 +1365,37 @@ def _course(track: dict) -> float:
     return 0.0
 
 
+_TWIN_TTL_S = 20.0           # how long a loose copy stays held back after track fusion last announced it
+
+
+class TwinSuppressions:
+    """Layer side: on_sample() for the announcements, is_suppressed(track) before drawing a track."""
+
+    def __init__(self, ttl_s: float = _TWIN_TTL_S):
+        self._ttl = ttl_s
+        self._until: dict = {}
+        self._lock = threading.Lock()
+
+    def on_sample(self, sample) -> None:
+        try:
+            uid = json.loads(bytes(sample.payload).decode()).get("uid")
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            return
+        if uid:
+            with self._lock:
+                self._until[str(uid)] = time.time() + self._ttl
+
+    def is_suppressed(self, track: dict, now: float | None = None) -> bool:
+        if track.get("icao24") or not track.get("uid"):
+            return False
+        now = time.time() if now is None else now
+        with self._lock:
+            return self._until.get(str(track["uid"]), 0.0) > now
+
+
+_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
+
+
 def _delete_point_cot(uid: str, ts: float | None = None) -> str:
     """Standard CoT "delete point" event (type t-x-d-d) — tells a TAK client
     to remove the marker for this uid immediately, whatever its real type
@@ -1589,6 +1650,10 @@ class TcpSender:
         self._thread.start()
 
     def send(self, xml: str) -> None:
+        if not self._thread.is_alive() and not self._stop.is_set():
+            print("TAK writer thread was not running, restarting it", flush=True)
+            self._thread = threading.Thread(target=self._run, name="tak-writer", daemon=True)
+            self._thread.start()
         # Hand off to the writer thread; never blocks the caller. On overflow,
         # drop the oldest queued CoT so the freshest still gets through.
         while not self._stop.is_set():
@@ -1619,47 +1684,62 @@ class TcpSender:
         return s
 
     def _run(self) -> None:
+        # The writer must never die: a dead thread leaves the layer running and connected to
+        # Zenoh but silently sending nothing to TAK. Anything unexpected is logged and the
+        # connect/write loop starts over; _serve closes its own socket on the way out.
+        while not self._stop.is_set():
+            try:
+                self._serve()
+            except Exception as exc:
+                print("TAK writer error ({}: {}), restarting in {}s".format(
+                    type(exc).__name__, exc, RECONNECT_S), flush=True)
+                self._stop.wait(RECONNECT_S)
+
+    def _serve(self) -> None:
         sock: socket.socket | None = None
         idx = 0
-        while not self._stop.is_set():
-            if sock is None:
-                host, port = self.hosts[idx % len(self.hosts)]
+        try:
+            while not self._stop.is_set():
+                if sock is None:
+                    host, port = self.hosts[idx % len(self.hosts)]
+                    try:
+                        sock = self._open(host, port)
+                        print("TAK {} connected → {}:{}".format(
+                            "TLS" if self._tls else "TCP", host, port), flush=True)
+                    except Exception as exc:     # OSError, ssl.SSLError, ValueError from a bad cert path...
+                        # Connect failed → this path is down; rotate to the next
+                        # candidate and back off. One thread, so no reconnect storm.
+                        print("TAK connect failed ({}:{}) — {}, next candidate in {}s".format(
+                            host, port, exc, RECONNECT_S), flush=True)
+                        idx += 1
+                        self._stop.wait(RECONNECT_S)
+                        continue
                 try:
-                    sock = self._open(host, port)
-                    print("TAK {} connected → {}:{}".format(
-                        "TLS" if self._tls else "TCP", host, port), flush=True)
-                except OSError as exc:
-                    # Connect failed → this path is down; rotate to the next
-                    # candidate and back off. One thread, so no reconnect storm.
-                    print("TAK connect failed ({}:{}) — {}, next candidate in {}s".format(
-                        host, port, exc, RECONNECT_S), flush=True)
-                    idx += 1
+                    xml = self._q.get(timeout=1.0)
+                except queue.Empty:
+                    continue  # idle: loop back to re-check the stop flag
+                try:
+                    sock.sendall((xml + "\n").encode("utf-8"))
+                except Exception as exc:
+                    print("TAK write failed ({}), reconnecting in {}s".format(exc, RECONNECT_S), flush=True)
+                    # A failed write means the server closed an established stream,
+                    # not that the path is down — reconnect to the SAME candidate.
+                    # The candidates are alternate addresses of one TAK Server, which
+                    # identifies clients by certificate, so returning on a different
+                    # address would drop the prior session and churn. If the path is
+                    # genuinely down, the next connect fails and rotation happens there.
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    sock = None
                     self._stop.wait(RECONNECT_S)
-                    continue
-            try:
-                xml = self._q.get(timeout=1.0)
-            except queue.Empty:
-                continue  # idle: loop back to re-check the stop flag
-            try:
-                sock.sendall((xml + "\n").encode("utf-8"))
-            except OSError:
-                # A failed write means the server closed an established stream,
-                # not that the path is down — reconnect to the SAME candidate.
-                # The candidates are alternate addresses of one TAK Server, which
-                # identifies clients by certificate, so returning on a different
-                # address would drop the prior session and churn. If the path is
-                # genuinely down, the next connect fails and rotation happens there.
+        finally:
+            if sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-                sock = None
-                self._stop.wait(RECONNECT_S)
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
 
     def close(self) -> None:
         self._stop.set()
@@ -1742,6 +1822,12 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
                 print("CoT deleted {}".format(uid), flush=True)
             return
         if _is_unfused_sensor_track(track, key):
+            return
+        if _twins.is_suppressed(track):
+            uid = _uid(track)                       # the same aircraft is already drawn from its ICAO key
+            sender.send(_delete_point_cot(uid, track.get("_ts")))
+            with _dr_lock:
+                _dr_store.pop(uid, None)
             return
         # ATC towers / ground vehicles show up in ADS-B with "TWR", "GND" etc.
         # Reclassify as neutral ground radar/radio station instead of aircraft.
@@ -1901,6 +1987,10 @@ def run(args):
     session = zenoh.open(make_config())
     _start_dr_thread(sender)
     subs = []
+    twin_key = "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT)
+    subs.append(zenoh.ext.declare_advanced_subscriber(
+        session, twin_key, _twins.on_sample, history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
+    print("SUB {} → [duplicate suppression from track fusion]".format(twin_key), flush=True)
     for suffix, (cot_type, stale_s) in _TOPIC_COT.items():
         key = "{}/{}".format(TOPIC_ROOT, suffix)
         fn = cot_type.__name__ if callable(cot_type) else str(cot_type)

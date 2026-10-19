@@ -1,85 +1,98 @@
-fix: vendor-then-type directory convention for protocols/ and bridges/, plus a broken import class this move introduced
+=== Commit 1/5 ===
+fix: sitaware_layer wrote NVG the schema rejects (shapes, extended data, speed); give units a symbol function; harden the TAK writer
 
-Mirrors the directory convention adopted this session in the parent EFDI
-repo: every schema/script directory splits by vendor first, then by type
-under it, with a `random/` bucket (nested under `vendors/`, not top-level)
-for anything not tied to one named source.
+git add layers/sitaware_layer.py layers/tak_layer.py protocols/fusion.py protocols/vendors/stanag/stanag.py
 
-bridges/: aartos_bridge.py, asterix_bridge.py, sitaware_bridge.py,
-tak_bridge.py — the 4 flat files here — moved into
-bridges/vendors/{aaronia,asterix,sitaware,tak}/. No `random/` bucket
-needed in this repo: every bridge here is tied to a named source.
+These are the EFDI fixes that apply to this repository's two layers, ported rather than synced
+wholesale because this copy has its own session handling.
 
-protocols/vendors/: the 5 partner-provided/reverse-engineered schemas
-(tytan, palantir, socbx, fpv, usareur) each gained a proto/ subfolder —
-tytan and socbx get two files each (c2.proto+interceptor_status.proto,
-socbx_alerts.proto+socbx_unified.proto), palantir/fpv/usareur one each.
-These are schema-only: no decoder .py exists for them in this repo (the
-ingress wiring that would use them is internal to EFDI's own fabric, not
-shared here), so no Python import needed fixing for this half of the move.
-tytan's c2.proto internal `import "protocols/vendors/tytan/proto/
-interceptor_status.proto"` already resolves correctly against protoc's -I
-include root.
+sitaware_layer: a feed document with a point, a zone polygon, a trail, a circle and a hostile
+unit did not validate against nvg.2.0.xsd (INTCORE's NVG 2.0 canonical schema): ExtendedData came
+after TimeSpan where the schema's sequence puts it first, its key names contained spaces and
+punctuation although SimpleData@key is an xs:QName, schemaRef was missing, polygons and polylines
+used child <point> elements instead of the required `points` attribute, circles used x, y and
+radius_km instead of cx, cy and r (metres), and speed was written in km/h where NVG wants knots.
+track_to_nvg_item and _nvg_extended_data are now EFDI's versions: valid ExtendedData with real
+Sections, shapes with `points`, a CSS `style` attribute from shape_color and shape_style (zone,
+wash, country, trail), and no anchor marker for a polygon or line track (it would draw a
+sensor-looking icon in the middle of a zone). Hostile and unknown ground units use combat (UC) plus
+a function taken from their name (infantry, mechanized infantry for "motor rifle", armor, field
+artillery, reconnaissance) instead of the bare unit symbol, which SitaWare draws as an empty frame.
 
-protocols/vendors/proto/ (7 EFDI-authored, not-vendor-specific contracts:
-aartos_json, cat, flex335, nffi, normalized_track, raw_envelope, stanag)
-moved to protocols/vendors/random/proto/ — same as the parent repo's
-identical move. 3 internal .proto cross-imports (flex335/cat/stanag each
-importing normalized_track.proto) already point at the new
-protocols/vendors/random/proto/ path.
+tak_layer: the TAK writer thread handled only OSError and printed nothing for a failed write, so
+any other error, or a stopped thread, left the layer connected to Zenoh and sending nothing to TAK
+(seen on EFDI after the TAK containers were recreated). It now logs "TAK writer error" and starts the
+connect/write loop over, catches any exception on connect and write, logs "TAK write failed", and
+send() restarts the thread if it finds it stopped. Neutral station and weather station use the
+ground-sensor types a-n-G-E-S and a-n-G-E-S-E, matching sitaware_layer's SNGPES and SNGPESE.
 
-BUG FOUND AND FIXED, not just moved: 7 Python files still imported the OLD
-flat protocols.vendors.proto.*_pb2 path after the .proto source files were
-already renamed out from under them — protocols/vendors/nffi/nffi.py,
-protocols/fusion.py (3 sites), bridges/vendors/tak/tak_bridge.py (2 sites),
-protocols/vendors/stanag/stanag.py, protocols/vendors/sapient/flex335.py
-(3 sites), protocols/vendors/aartos/aartos_json.py,
-protocols/vendors/asterix/cat.py (3 sites) — 13 import statements total,
-several of them top-level (module-load-time failure, not a deferred one).
-This is the exact same bug class the parent EFDI repo hit and fixed on its
-own identical move earlier this session (there: 18 import statements
-across 17 files, one of them only caught via a string-literal
-importlib.import_module() call, not a plain `import` grep) — except here
-it had never been fixed at all until this pass, despite the .proto files
-already showing as renamed in git status. Caught by grepping the dotted
-import STRING (protocols\.vendors\.proto\.), not just scanning for `import`
-lines, per the lesson recorded in the parent repo's own commit history for
-this same mistake. All 13 fixed to protocols.vendors.random.proto..
+sitaware_layer's shape fill opacity now rises with the level (white 10%, yellow and orange 15%, red 20%) as in
+EFDI, and its MAX_SHAPE_POINTS is 20000 (it was cut at 256 before), so zones and outlines are drawn near
+their source resolution; EFDI raised the same limit.
 
-protocols/vendors/random/json/ created: this repo's own copy of the
-parent's 8 JSON Schema files (mavlink_command, mavlink_ack, sitaware_track,
-intcore_track, meteolt_forecast, radar_sensor_site, aartos_tombstone,
-dronuradaras_device_status) — schemas for topics that carry plain JSON
-rather than protobuf, documented here for the same reason the parent repo
-keeps them: this repo's own JSON-emitting paths carry the identical shape.
+Not ported because this repository has no counterpart: the dangausakis, mapa and NEPTUN bridges,
+the partner-feed decoders (socbx, generic_json) with their echo, ghost and twin filters, the router
+watchdog, the update scripts, and tak_layer's per-track stale_s and zone styles.
 
-.github/workflows/compile-check.yml: its schema-match loop built the
-expected schema path as protocols/vendors/proto/$(basename ...).proto —
-would have failed every CI run after the proto move (every SAPIENT
-translator's schema check reporting "Missing matching schema"). Fixed to
-protocols/vendors/random/proto/$(basename ...).proto.
+Duplicate aircraft are now suppressed in track fusion, not per source. An aircraft can arrive twice, keyed by
+its ICAO address (icao24) and as a unit whose id or callsign only looks like that address, and the two draw as
+an aircraft and an unknown ground unit. fusion.py gains a TwinIndex that watches every track on air/land/sea,
+recognises a loose copy of an aircraft another feed reports by ICAO address (address read from its uid or
+callsign, or the same callsign within 10 km) and announces it on <ORG>/air/trackfusion/suppress/twin/<uid>.
+tak_layer and sitaware_layer hold back a track that has no icao24 and whose uid is announced (tak_layer also
+retracts it if it was already drawn); the keyed copy is never held back. The code is kept inline in fusion.py
+and tak_layer.py to match this repository's self-contained files; sitaware_layer imports the class from tak_layer.
 
-Doc/comment path updates (no behavior change, but would otherwise mislead
-a contributor): README.md's Layout section rewritten to describe the
-vendor+type convention and the corrected protoc invocation examples
-(protocols/vendors/random/proto/*.proto, not the old flat path);
-docs/references/aartos/AARTOS.md, docs/references/nffi/NFFI.md,
-protocols/vendors/aartos/aartos_json.py's own module docstring, and
-SECURITY.md's bridge path mentions all updated to the new bridges/vendors/
-locations.
+protocols/vendors/stanag/stanag.py: the Link 16 bridge printed its topic list with an undefined name
+(_5516_ORG, left over from an earlier rename), so it raised NameError right after connecting; it now uses
+_5516_TOPIC_ROOT, as the parent repository does.
 
-Verified: python3 -m py_compile clean on all 7 fixed Python files plus the
-4 moved bridge files. grep-verified zero remaining
-protocols.vendors.proto./protocols/vendors/proto/ references anywhere in
-the tree (code or docs) after the fix. No pre-generated *_pb2.py bindings
-are committed in this repo (protoc runs at CI/build time against whatever
-.proto layout exists on disk), so there was no stale generated-output
-directory to also clean up — unlike the parent repo, which regenerates via
-scripts/generate-protobuf.sh and had to confirm the auto-discovery still
-found the moved sources.
+tak_layer._callsign also falls back to a track's `label` when it has no callsign, as in the parent repository, so
+a decoder that only sets `label` names its marker instead of showing the tail of its uid.
 
-Not done, deliberately out of scope: EFDI-Allies' own cat.proto remains a
-smaller/older message than EFDI's current one (missing ~90 generated
-CAT-010 fields) — pre-existing content drift between the two repos,
-unrelated to this directory move, noted previously and still not
-addressed here.
+tak_layer._unknown_air_type and sitaware_layer._unknown_air_sidc also read `target_type` (a track declared a "uav" draws
+as an unmanned aircraft) and return the civil type for a Mode-S track with an icao24 and no declared affiliation, as in
+the parent repository, so one aircraft does not flip type between feeds.
+
+Verification: a feed document with a point, a zone polygon, a trail, a circle and a hostile
+"Motor Rifle" unit validates against nvg.2.0.xsd with lxml, as the unmodified file did not. The
+TcpSender survives an unexpected error on connect and on write, checked with a stub socket; send()
+logged "TAK writer thread was not running, restarting it" for a stopped thread, but my stub then ran out
+of sockets, so the revived thread's output was not confirmed here (the same code is tested in EFDI). The twin index and the layer-side set were run against a keyed and a loose copy of one aircraft (announced, held back, keyed copy not held back). This repository has no test suite, so none of these checks is kept as a test. Not run against
+a live TAK Server or SitaWare.
+
+=== Commit 2/5 ===
+ci: scan the whole history for secrets on every push; keep the workflow actions current
+
+git add .github/workflows/security.yml .github/dependabot.yml .gitleaks.toml
+
+Adds a security workflow that runs gitleaks over the full history on every push, pull request and weekly (mark it a
+required check on main), with gitleaks installed from a checksum-verified, pinned release and checkout pinned by commit,
+plus a gitleaks configuration on the default rules and Dependabot for the workflow actions. The repository has no
+dependency manifests, so there is no dependency audit job. gitleaks finds nothing in the history with this configuration.
+
+
+=== Commit 3/5 ===
+chore: commit the project-local RTK filters, as EFDI and TAK do
+
+git add .rtk/filters.toml
+
+RTK's own header asks for .rtk/filters.toml to be committed with the repository, and EFDI and TAK already do, so a
+checkout here gets the same condensed command output as there. The file holds output-filter rules only, no secrets.
+
+=== Commit 4/5 ===
+chore: ignore the local repowise index
+
+git add .gitignore
+
+repowise writes a per-machine index (wiki.db, graph and parse caches, about 50 MB) into .repowise/. It is generated, so
+it is listed in .gitignore with the other local tool directories.
+
+=== Commit 5/5 ===
+feat: nffi_layer and ffi_layer, TAK users in SitaWare force tracking by NFFI or FFI, with the NVG route switchable for a newer SitaWare
+
+git add layers/nffi_layer.py layers/ffi_layer.py layers/sitaware_profile.py bridges/vendors/tak/tak_bridge.py bridges/vendors/nffi/nffi_bridge.py bridges/vendors/nffi/ffi_bridge.py protocols/vendors/nffi/nffi.py protocols/vendors/nffi/ffi.py README.md docs/references/nffi/NFFI.md docs/references/sitaware/SITAWARE.md
+
+SitaWare 6.21 does not draw the numeric APP-6D dismounted individual that sitaware_layer can send in the NVG feed, so a TAK client was only a unit frame there. nffi_layer.py sends the TAK users as NFFI force tracks to an NFFI IP1 Client in SitaWare's NFFI and FFI Manager (it connects out to the client's port), written the way a live SitaWare 6.21 writes NFFI itself: version 1.3 and a 16-byte header in front of each document; NFFI_LAYER_VERSION and NFFI_LAYER_FRAMING cover a SitaWare that differs. A user with no role is infantry, Team echelon, since the NFFI unitSymbol takes only the 15-character letter code. tak_bridge.py now repeats each client's last position every TAK_INGEST_REPUBLISH_S seconds until its stale time, because TAK sends one only every few minutes and a layer started later would otherwise see nothing. The NVG route stays for 6.22 or later: SITAWARE_TAK_USERS_NVG (in sitaware_layer.py, in commit 1) chooses whether the NVG feed draws the TAK users, and by default it does not when the NFFI feed is configured, so a user is not drawn twice. The README and the NFFI and SitaWare references describe the two routes and what was verified. ffi_layer.py is the same feed as APP-11(D) FFI messages (the structure a SitaWare 6.21 server writes as FFI, with a SymbolStandard that may carry the numeric APP-6(D) individual), a separate layer so the NFFI route stays as it is; tried on a SitaWare 6.21 IP1 Client it takes the messages and draws the letter symbol, and draws a plain frame for the numeric APP-6(D) individual. SITAWARE_VERSION (6.21 default, 6.22 assumed and unmeasured) is a new layers/sitaware_profile.py that sets the default of NFFI_LAYER_VERSION, FFI_LAYER_SYMBOL_STANDARD and SITAWARE_TAK_USERS_NVG for the layers here (a setting set on its own wins). tak_bridge.py now also reads the CoT __group element (team and role) and puts callsign, tak_role, tak_team, tak_platform and tak_device on the record itself (they were only inside cot_detail, where the layers never looked, so the NFFI and FFI layers would have sent nothing); a TAK client is told from a marker a user placed by any of device, platform, team or role, not by position, and tak_layer's PLATFORM and DEVICE remarks now carry values too. The source system of the force tracks is "EFDI-" and the pod's namespace (not just EFDI, which every pod writes), so a pod's own tracks can be told from a partner pod's when SitaWare sends them back; the filter itself is in the parent project's fusion.py and is not mirrored here. The way back is mirrored too: bridges/vendors/nffi/nffi_bridge.py and ffi_bridge.py dial a SitaWare IP1 Classic Server (it answers only a host with a contract) and cut its stream by the 16-byte header, protocols/vendors/nffi/nffi.py now matches elements by local name (NFFI 1.3 and 1.4) and keeps the source system, subsystem and transponder id, and a new ffi.py decodes the APP-11(D) message; both real captures decode offline to the same positions. tak_layer.py draws a friendly ground unit read from its symbol by the CoT type of its arm (infantry, armour, artillery, reconnaissance, engineer, air defence, medical, signal; the APP-6D entities were checked in the milstd tables), other symbols stay the plain unit. Tracks this pod sent to SitaWare are dropped when they come back, by their source system (EFDI-<namespace>, subsystem TAK); sitaware_layer.py no longer exports tracks read from SitaWare back to it. The parent project's EchoFilter id match and tests are not mirrored (this repository has neither). The tak_layer.py and sitaware_layer.py hunks of this are in those files, whose other changes belong to the commits above. The 6.22 profile (assumed, unmeasured) keeps NFFI 1.3 and the APP-6(B) symbol standard and expects only the NVG feed to draw the numeric person symbol. The 6.22 profile's numeric NVG scheme tag is app06 (2525d is the other candidate), an untested guess, since app6d drew a question mark on 6.21.
+
+The 16-byte NFFI/FFI header can carry a system number, a subsystem number and an ISO 3166 numeric country (NFFI_LAYER_HEADER_SYSTEM, NFFI_LAYER_HEADER_SUBSYSTEM, NFFI_LAYER_HEADER_COUNTRY; default 0, what SitaWare 6.21 accepts). nffi_layer sends operStatusData/alert before the remark when a track has emergency_str, and tak_bridge sets emergency_str from a TAK client's own emergency frame (b-a-o-..., or an <emergency> detail) until TAK cancels it. The emergency frame shapes are not yet seen live.

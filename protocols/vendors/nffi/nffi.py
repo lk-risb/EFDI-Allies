@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 import defusedxml.ElementTree as ET
@@ -270,12 +271,28 @@ _NFFI_NS = "urn:nato:fft:protocols:nffi14"
 # NFFI XML parser
 # ---------------------------------------------------------------------------
 
+def _local(tag) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
 def _child(elem, tag):
-    """Find a direct child by local tag name, NFFI-namespaced or not."""
-    e = elem.find("{%s}%s" % (_NFFI_NS, tag))
-    if e is None:
-        e = elem.find(tag)
-    return e
+    """Find a direct child by local tag name, whatever the NFFI namespace (1.3 or 1.4) or none."""
+    for e in elem:
+        if _local(e.tag) == tag:
+            return e
+    return None
+
+
+def own_force_track_system() -> str:
+    """The source system of this pod's force tracks (nffi_layer.py): "EFDI-" and the pod's namespace, cut to the 30 characters NFFI takes."""
+    tag = re.sub(r"[^A-Z0-9]+", "-", (ORG.strip("/") or TOPIC_ROOT).upper()).strip("-")
+    return ("EFDI-" + tag).rstrip("-")[:30] if tag else "EFDI"
+
+
+def is_own_force_track(track: dict) -> bool:
+    """True for a decoded track that this pod itself sent to SitaWare (its own system and subsystem TAK) and SitaWare sends back; another
+    pod's tracks, or any other system's, are kept."""
+    return (str(track.get("source_system") or "").upper(), str(track.get("source_subsystem") or "").upper()) == (own_force_track_system(), "TAK")
 
 
 def _child_text(elem, tag) -> str | None:
@@ -364,6 +381,9 @@ def _parse_track(track_elem) -> dict | None:
         # reasoning stanag.py applies to PPLI (see that file's own comment).
         "affiliation": "friendly",
         "nffi_affiliation": "FRIEND",
+        "source_system": system,
+        "source_subsystem": subsystem,
+        "transponder_id": transponder_id,
     }
 
     altitude = _child_text(coordinates, "altitude")
@@ -441,11 +461,9 @@ def parse_nffi(xml_bytes: bytes) -> list[dict]:
         print("NFFI XML parse error:", exc, flush=True)
         return []
 
-    track_elems = root.findall("{%s}track" % _NFFI_NS) or root.findall("track")
-    if not track_elems:
-        root_local = root.tag.split("}")[-1] if "}" in root.tag else root.tag
-        if root_local == "track":
-            track_elems = [root]
+    track_elems = [e for e in root if _local(e.tag) == "track"]
+    if not track_elems and _local(root.tag) == "track":
+        track_elems = [root]
 
     tracks = []
     for track_elem in track_elems:
@@ -455,19 +473,26 @@ def parse_nffi(xml_bytes: bytes) -> list[dict]:
     return tracks
 
 
-def make_handler(session, verbose: bool = False):
+def make_handler(session, verbose: bool = False, parse=None, label: str = "NFFI", domain_of=None):
+    """Zenoh callback for raw documents. ffi.py reuses this with its own `parse`, `label` and `domain_of`."""
+    parse = parse or parse_nffi
+    domain_of = domain_of or _output_topic
+
     def on_sample(sample) -> None:
         xml_bytes = payload_bytes(sample)
         if not xml_bytes or len(xml_bytes) > MAX_NFFI_XML:
             if verbose:
                 print("NFFI ignored invalid payload size from", sample.key_expr, flush=True)
             return
-        for track in parse_nffi(xml_bytes):
-            topic = _output_topic(track.get("unit_type"))
+        for track in parse(xml_bytes):
+            if is_own_force_track(track):       # a TAK user of this pod that SitaWare sends back
+                continue
+            topic = domain_of(track.get("unit_type"))
             publish_dual(session, topic, track, NffiTrack)
             if verbose:
                 print(
-                    "NFFI {} lat={} lon={}".format(
+                    "{} {} lat={} lon={}".format(
+                        label,
                         track["callsign"],
                         track["lat_deg"],
                         track["lon_deg"],

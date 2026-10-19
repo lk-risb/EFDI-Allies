@@ -17,3 +17,13 @@ env/
 
 .idea/
 .vscode/
+
+# secrets and local backups (added 2026-10-08)
+.env.*
+!.env.example
+*.bak
+*.bak-*
+*.orig
+
+# Local repowise index (generated, large, per-machine)
+.repowise/

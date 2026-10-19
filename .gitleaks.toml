@@ -1,0 +1,6 @@
+# Secret scanning rules (gitleaks). The default rules stay on. Add an allowlist entry only for a value that is
+# known not to be a credential, with the reason beside it.
+title = "gitleaks"
+
+[extend]
+useDefault = true
