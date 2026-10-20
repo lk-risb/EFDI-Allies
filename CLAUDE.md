@@ -15,3 +15,4 @@ Truncated results state their recovery path in their own output. Re-run a
 command as `rtk proxy <cmd>` only when its result is unusable: empty when
 output was clearly expected, contradicting its exit code, or garbled.
 <!-- /rtk-instructions -->
+- Radar sites stay out of what is published: `protocols/vendors/asterix/radar_privacy.py` strips the site, coverage and `range_nm`/`azimuth_deg` from CAT-34/48 output unless `integrations/radar/visibility.json` lists the radar (README). Do not add the site or polar fields to a layer output.

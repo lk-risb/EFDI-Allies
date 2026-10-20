@@ -223,6 +223,16 @@ host that has a contract), and `protocols/vendors/nffi/nffi.py` and `ffi.py`, wh
 artillery, reconnaissance, engineer, air-defence, medical or signal unit with the icon of that arm. Tracks this pod itself sent to SitaWare come back and are
 dropped by their source system (`EFDI-<namespace>`, subsystem `TAK`); SitaWare's own tracks are not exported to its NVG feed again. How the formats were found out is in [docs/references/nffi/NFFI.md](docs/references/nffi/NFFI.md).
 
+## Radar site privacy
+
+A monoradar ASTERIX report (CAT-48) is measured from the radar, so georeferencing it needs the radar's own position (CAT-34 I034/120, or `CAT48_RADAR_LAT/LON`). That position, and the range and azimuth kept next to the resulting latitude and longitude, would let anyone who receives a track compute where the radar is. The translators therefore withhold the site by default:
+
+- the CAT-34 translator writes each radar's position to `${POD_STATE_DIR}/integrations/radar/sites.json` (mode 600) and the CAT-48 translator reads it there; no Zenoh topic carries it;
+- published status and tracks lose the position, coverage, and the `range_nm`/`azimuth_deg`/`cart_x_nm`/`cart_y_nm` fields, the raw ASTERIX record is not published, and the hidden status goes out as JSON only; `tak_layer` draws no radar marker, ring or beam without a position;
+- a radar is published in full only when `${POD_STATE_DIR}/integrations/radar/visibility.json` lists it, e.g. `{"sensors": {"112-64": true}}` (SAC-SIC). A missing or unreadable file hides every radar. The parent EFDI project writes this file from its admin console; here you edit it.
+
+`protocols/vendors/asterix/radar_privacy.py` holds the rules. They apply to every monoradar category georeferenced from a site (CAT-001, 007, 010, 011, 015, 018, 048); the CAT-34 beam is only published together with the marker. AARTOS sensor sites are published with their positions on purpose. The tracks of a radar still show its coverage area on a map: this hides the exact site, not the region.
+
 ## References
 
 Wondering where a protocol translator's wire-format knowledge came from and

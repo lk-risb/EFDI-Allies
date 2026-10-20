@@ -19,6 +19,8 @@ re-deriving it.
   work was decoded from, pulled directly from the upstream repository (not
   paraphrased), one per implemented category, plus that repository's
   `LICENSE`.
+- [`radars/TPS-77.md`](radars/TPS-77.md) — what is publicly known about the Lockheed Martin AN/TPS-77 radar and its (ASTERIX-based) interface, what
+  EFDI already decodes, and the plan and open questions for connecting one through an edge router (added 2026-10-20; no ICD was available).
 - [`aartos/AARTOS.md`](aartos/AARTOS.md) — source and trust assessment for
   `vendors/aartos/aartos_json.py`, including what has been verified against
   a real Aaronia RTSA-Suite PRO deployment and what hasn't.

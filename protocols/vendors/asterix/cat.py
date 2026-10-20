@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 
+from protocols.vendors.asterix import radar_privacy
 from protocols.vendors.random.proto.cat_pb2 import (
     AsterixCat1Track,
     AsterixCat2Status,
@@ -408,11 +409,12 @@ def normalized_track_message(message_class, track: dict, affiliation: str):
 
 
 def publish_dual(session, topic: str, track: dict, message_class,
-                 wrapper_field: str = "track") -> None:
+                 wrapper_field: str = "track", json_only: bool = False) -> None:
     key = semantic_topic(topic, track)
     try:
-        from protocols.vendors.sapient.flex335 import publish_sapient
-        publish_sapient(session, key, track)
+        if not json_only:
+            from protocols.vendors.sapient.flex335 import publish_sapient
+            publish_sapient(session, key, track)
     except Exception as exc:  # noqa: BLE001
         print("sapient view failed for {}: {}".format(key, exc), flush=True)
 
@@ -421,6 +423,8 @@ def publish_dual(session, topic: str, track: dict, message_class,
         json.dumps(track, separators=(",", ":")).encode(),
         encoding=zenoh.Encoding.APPLICATION_JSON,
     )
+    if json_only:        # the typed views need a position, which a hidden radar does not publish
+        return
 
     try:
         fields = message_class.DESCRIPTOR.fields_by_name
@@ -458,6 +462,16 @@ def publish_native(session, topic: str, payload: bytes, protocol: str,
         print("native envelope failed for {}: {}".format(topic, exc), flush=True)
         return
     session.put(topic, data, encoding=proto_encoding(envelope))
+
+
+def _site_shown(track: dict) -> bool:
+    """True when the admin console lists this radar (SAC/SIC) as shown on C2; see radar_privacy."""
+    return radar_privacy.show_on_c2(track.get("sac"), track.get("sic"))
+
+
+def _hide_site(track: dict) -> dict:
+    """The track without the range/azimuth/cartesian fields that, next to its latitude/longitude, give the radar's position away."""
+    return radar_privacy.public_track(track, _site_shown(track))
 
 
 def _asterix_source(track: dict) -> str:
@@ -952,7 +966,7 @@ def _cat1__make_handler(session, verbose_default: bool, site_lat=None, site_lon=
         msg["_ts"] = time.time()
         msg["_src"] = "ASTERIX CAT-1 Ed.1.4"
         topic = _cat1_TOPIC_TRACK.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat1Track)
+        publish_dual(session, topic, _hide_site(msg), AsterixCat1Track)
         if verbose:
             print("PUB CAT-1 {} track={} type={}".format(
                 topic, msg.get("track_num"), "track" if msg.get("is_track") else "plot"), flush=True)
@@ -2601,7 +2615,7 @@ def _cat7__make_handler(session, verbose_default: bool, site_lat=None, site_lon=
         msg["_ts"] = time.time()
         msg["_src"] = "ASTERIX CAT-7 Ed.1.12"
         topic = _cat7_TOPIC_TRACK.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat7Track)
+        publish_dual(session, topic, _hide_site(msg), AsterixCat7Track)
         if verbose:
             print("PUB CAT-7 {} msg_type={} track={}".format(
                 topic, msg.get("msg_type"), msg.get("track_num")), flush=True)
@@ -3749,10 +3763,11 @@ def _cat10__make_cat010_handler(session, site, site_name):
                 ground = track.get("target_type") == "ground_vehicle" or "vehicle_fleet" in track
                 topic = (_cat10_TOPIC_010_GROUND if ground else _cat10_TOPIC_010_AIR
                          ).format(source=_asterix_source(track))
-                publish_dual(session, topic, track, AsterixCat10Track)
-                publish_native(session, native_topic(semantic_topic(topic, track)),
-                               asterix_data_block(10, data[previous:pos]),
-                               "asterix", profile="cat010")
+                publish_dual(session, topic, _hide_site(track), AsterixCat10Track)
+                if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
+                    publish_native(session, native_topic(semantic_topic(topic, track)),
+                                   asterix_data_block(10, data[previous:pos]),
+                                   "asterix", profile="cat010")
                 if verbose:
                     print("cat10 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
             elif track.get("msg_type") in ("start_update_cycle", "periodic_status", "event_status"):
@@ -3768,12 +3783,14 @@ def _cat10__make_cat010_handler(session, site, site_name):
                         "lon_deg": site[1],
                     }
                 )
+                shown = _site_shown(track)
                 publish_dual(
                     session,
                     _cat10_TOPIC_010_SENSOR.format(source=_asterix_source(track)),
-                    status,
+                    radar_privacy.public_status(status, shown),
                     AsterixCat10SensorStatus,
                     wrapper_field="sensor",
+                    json_only=not shown,
                 )
     return _h
 
@@ -4579,10 +4596,11 @@ def _cat11__make_handler(session, site, verbose_default: bool):
                 continue
             ground = "vehicle_fleet" in track
             topic = (_cat11_TOPIC_GROUND if ground else _cat11_TOPIC_AIR).format(source=_asterix_source(track))
-            publish_dual(session, topic, track, AsterixCat11Track)
-            publish_native(session, native_topic(semantic_topic(topic, track)),
-                           asterix_data_block(11, data[previous:pos]),
-                           "asterix", profile="cat011")
+            publish_dual(session, topic, _hide_site(track), AsterixCat11Track)
+            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
+                publish_native(session, native_topic(semantic_topic(topic, track)),
+                               asterix_data_block(11, data[previous:pos]),
+                               "asterix", profile="cat011")
             if verbose:
                 print("cat11 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
     return _h
@@ -5368,10 +5386,11 @@ def _cat15__make_handler(session, site, verbose_default: bool):
                     print("cat15 record without map position; configure CAT15_SITE_LAT/LON for range/azimuth georeferencing", flush=True)
                 continue
             topic = _cat15_TOPIC_AIR.format(source=_asterix_source(track))
-            publish_dual(session, topic, track, AsterixCat15Track)
-            publish_native(session, native_topic(semantic_topic(topic, track)),
-                           asterix_data_block(15, data[previous:pos]),
-                           "asterix", profile="cat015")
+            publish_dual(session, topic, _hide_site(track), AsterixCat15Track)
+            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
+                publish_native(session, native_topic(semantic_topic(topic, track)),
+                               asterix_data_block(15, data[previous:pos]),
+                               "asterix", profile="cat015")
             if verbose:
                 print("cat15 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
     return _h
@@ -6620,13 +6639,14 @@ def _cat18__make_handler(session, site, verbose_default: bool):
                 break
             if "lat_deg" in track and "lon_deg" in track:
                 topic = _cat18_TOPIC_AIR.format(source=_asterix_source(track))
-                publish_dual(session, topic, track, AsterixCat18Track)
+                publish_dual(session, topic, _hide_site(track), AsterixCat18Track)
             else:
                 topic = _cat18_TOPIC_SENSOR.format(source=_asterix_source(track))
-                publish_dual(session, topic, track, AsterixCat18Track, wrapper_field="sensor")
-            publish_native(session, native_topic(semantic_topic(topic, track)),
-                           asterix_data_block(18, data[previous:pos]),
-                           "asterix", profile="cat018")
+                publish_dual(session, topic, _hide_site(track), AsterixCat18Track, wrapper_field="sensor")
+            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
+                publish_native(session, native_topic(semantic_topic(topic, track)),
+                               asterix_data_block(18, data[previous:pos]),
+                               "asterix", profile="cat018")
             if verbose:
                 print("cat18 {} -> {}".format(track.get("msg_type", "record"), topic), flush=True)
     return _h
@@ -9700,6 +9720,18 @@ def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m
     _range_sources: dict[str, str] = {}    # key → "advertised" | "configured"
     KEEPALIVE_S    = 60   # republish site marker every 60 s so ATAK never loses it
 
+    def _publish_status(payload: dict):
+        """Publish a status without the radar's position unless the admin console shows this radar on C2 (radar_privacy)."""
+        show = radar_privacy.show_on_c2(payload.get("sac"), payload.get("sic"))
+        publish_dual(
+            pub_sensor,
+            _cat34_TOPIC_SENSOR.format(source=_asterix_source(payload)),
+            radar_privacy.public_status(payload, show),
+            AsterixCat34Status,
+            wrapper_field="sensor",
+            json_only=not show,
+        )
+
     def _keepalive_thread(key: str):
         """Republish the last known full status every KEEPALIVE_S seconds.
         This keeps the ATAK radar site marker alive even when the radar is offline."""
@@ -9711,13 +9743,7 @@ def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m
                 return
             payload = dict(status)
             payload["_ts"] = time.time()
-            publish_dual(
-                pub_sensor,
-                _cat34_TOPIC_SENSOR.format(source=_asterix_source(payload)),
-                payload,
-                AsterixCat34Status,
-                wrapper_field="sensor",
-            )
+            _publish_status(payload)
 
     def _sweep_thread(key: str):
         """Publish radar beam CoT at 5 Hz using dead-reckoned antenna azimuth."""
@@ -9733,17 +9759,13 @@ def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m
             # Stop animating if no north marker for > 3 rotations (radar offline)
             if time.time() - s["north_ts"] > rot * 3:
                 continue
+            if not radar_privacy.show_on_c2(s["status"].get("sac"), s["status"].get("sic")):
+                continue    # the beam is drawn around the radar marker: without the marker there is nothing to publish
             az = (time.time() - s["north_ts"]) / rot * 360.0 % 360.0
             payload = dict(s["status"])
             payload["sweep_azimuth_deg"] = round(az, 1)
             payload["_ts"] = time.time()
-            publish_dual(
-                pub_sensor,
-                _cat34_TOPIC_SENSOR.format(source=_asterix_source(payload)),
-                payload,
-                AsterixCat34Status,
-                wrapper_field="sensor",
-            )
+            _publish_status(payload)
 
     def _h(data: bytes, verbose: bool):
         msg = _cat34_decode_cat034(data)
@@ -9785,6 +9807,7 @@ def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m
                 missing_sites.add(key)
             return
         site_lat, site_lon = active_site
+        radar_privacy.record_site(sac, sic, site_lat, site_lon)
 
         now = time.time()
         range_m, range_source = _cat34__coverage_range_m(msg, configured_range_m)
@@ -9850,13 +9873,7 @@ def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m
                 _keepalive_active.add(key)
 
             # Publish the full status update (no sweep azimuth — just the site marker)
-            publish_dual(
-                pub_sensor,
-                _cat34_TOPIC_SENSOR.format(source=_asterix_source(status)),
-                status,
-                AsterixCat34Status,
-                wrapper_field="sensor",
-            )
+            _publish_status(status)
 
             if start_thread:
                 threading.Thread(target=_sweep_thread, args=(key,),
@@ -10024,9 +10041,6 @@ _cat48_TOPIC_ROOT = topic_root()
 
 _cat48_TOPIC_048    = _cat48_TOPIC_ROOT + "/air/{source}/radar/unknown/aircraft"
 _cat48_RAW_INPUT_TOPIC = "{}/raw/asterix/cat48".format(_cat48_TOPIC_ROOT)
-_cat48_SITE_INPUT_TOPIC = (
-    _cat48_TOPIC_ROOT + "/land/*/radar/neutral/radar/*/*/tracks/v1"
-)
 
 _cat48_CAT_048 = 0x30
 
@@ -10264,26 +10278,6 @@ def _cat48__polar_to_wgs84(radar_lat: float, radar_lon: float,
     return math.degrees(lat2), math.degrees(lon2)
 
 
-def _cat48__cache_cat34_site(
-    track: dict,
-    sites: dict[tuple[int, int], tuple[float, float]],
-) -> bool:
-    """Cache a CAT-34 radar position for CAT-48 polar geolocation."""
-    if not str(track.get("_src", "")).startswith("ASTERIX CAT-34"):
-        return False
-    try:
-        sac = int(track["sac"])
-        sic = int(track["sic"])
-        lat = float(track["lat_deg"])
-        lon = float(track["lon_deg"])
-    except (KeyError, TypeError, ValueError):
-        return False
-    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-        return False
-    sites[(sac, sic)] = (lat, lon)
-    return True
-
-
 def _cat48__geolocate_from_site(
     track: dict,
     default_site: list[float | None],
@@ -10299,7 +10293,8 @@ def _cat48__geolocate_from_site(
         return False
     if range_nm <= 0:
         return False
-    site = sites.get((int(track.get("sac", 0)), int(track.get("sic", 0))))
+    sac, sic = int(track.get("sac", 0)), int(track.get("sic", 0))
+    site = sites.get((sac, sic)) or radar_privacy.site_for(sac, sic)
     if site is None and None not in default_site:
         site = (float(default_site[0]), float(default_site[1]))
     if site is None:
@@ -10621,11 +10616,12 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             sac, sic, track.get("track_num", 0))
     return track, pos
 
-def _cat48__pub(pub, track: dict, label: str, verbose: bool):
+def _cat48__pub(pub, track: dict, label: str, verbose: bool, show: bool = False):
     if "lat_deg" not in track or "lon_deg" not in track:
         return
+    # The range and azimuth from the radar next to a latitude/longitude would give the radar's position away (radar_privacy).
     publish_dual(pub, _cat48_TOPIC_048.format(source=_asterix_source(track)),
-                 track, AsterixCat48Track)
+                 radar_privacy.public_track(track, show), AsterixCat48Track)
     if verbose:
         ident = (track.get("icao24") or track.get("callsign") or
                  track.get("radar_id") or track.get("track_num") or "?")
@@ -10658,11 +10654,13 @@ def _cat48__make_cat048_handler(pub, site, sites=None, site_lock=None):
                     ident = track.get("icao24") or track.get("radar_id") or "PSR"
                     print("cat48 {} no-position (awaiting CAT-34 site or set --radar-lat/--radar-lon)".format(
                         ident), flush=True)
-                _cat48__pub(pub, track, "cat48", verbose)
-                publish_native(pub, native_topic(semantic_topic(
-                                   _cat48_TOPIC_048.format(source=_asterix_source(track)), track)),
-                               asterix_data_block(48, data[previous:pos]),
-                               "asterix", profile="cat048")
+                show = radar_privacy.show_on_c2(track.get("sac"), track.get("sic"))
+                _cat48__pub(pub, track, "cat48", verbose, show)
+                if show:     # the original record holds the polar position, so it is only published for a radar shown on C2
+                    publish_native(pub, native_topic(semantic_topic(
+                                       _cat48_TOPIC_048.format(source=_asterix_source(track)), track)),
+                                   asterix_data_block(48, data[previous:pos]),
+                                   "asterix", profile="cat048")
     return _h
 
 def _cat48__process_stream(frame_iter, handlers: dict, verbose: bool):
@@ -10763,34 +10761,12 @@ def _cat48_main():
             time.sleep(10)
     sites: dict[tuple[int, int], tuple[float, float]] = {}
     site_lock = threading.Lock()
-
-    def _on_cat34_site(sample):
-        try:
-            track = json.loads(bytes(sample.payload))
-        except (TypeError, ValueError, UnicodeDecodeError):
-            return
-        with site_lock:
-            learned = _cat48__cache_cat34_site(track, sites)
-        if learned and args.verbose:
-            print(
-                "CAT-48 learned site SAC{}/SIC{} at {},{}".format(
-                    track["sac"], track["sic"], track["lat_deg"], track["lon_deg"]
-                ),
-                flush=True,
-            )
-
-    site_subscriber = subscribe(
-        session,
-        os.environ.get("CAT48_SITE_INPUT_TOPIC", _cat48_SITE_INPUT_TOPIC),
-        _on_cat34_site,
-    )
     handler = _cat48__make_cat048_handler(session, site, sites, site_lock)
     try:
         if args.zenoh_raw: _cat48__run_zenoh_raw(session, args.input_topic, _cat48_CAT_048, handler, args.verbose)
         else: _cat48__run_inbound(args.port, args.tcp, "CAT-48 Ed.1.32", {_cat48_CAT_048: handler}, args.verbose)
     except KeyboardInterrupt: pass
     finally:
-        site_subscriber.undeclare()
         session.close()
 
 decode_cat048_record = _cat48_decode_cat048_record

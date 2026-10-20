@@ -1926,6 +1926,8 @@ def make_radar_status_handler(sender, verbose: bool):
                 # Only update enrichment store from full status (not sweep ticks)
                 if "sweep_azimuth_deg" not in track:
                     _radar_status[key] = track
+        if track.get("lat_deg") is None or track.get("lon_deg") is None:
+            return   # no site marker, ring or beam: the radar's position is withheld unless it is listed in integrations/radar/visibility.json
         if "sweep_azimuth_deg" in track:
             if not track.get("radar_range_m"):
                 return
