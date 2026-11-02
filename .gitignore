@@ -27,3 +27,6 @@ env/
 
 # Local repowise index (generated, large, per-machine)
 .repowise/
+
+# Commit message notes (kept by the agent, written by the owner when committing)
+COMMIT_MSG.txt
