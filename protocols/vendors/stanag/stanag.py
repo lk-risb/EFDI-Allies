@@ -71,6 +71,10 @@ import socket
 import struct
 import threading
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:                       # only for the quoted "zenoh.Session" annotations below
+    import zenoh
 
 _4586_TOPIC_ROOT  = topic_root()
 
@@ -1445,7 +1449,7 @@ def _5516_decode_j22(words: list[bytes]) -> dict | None:
 
     lon_msb      = r.u(49, 26)
     lon_raw_u    = lon_msb                             # complete 26-bit BAM field
-    lon_raw_s    = lon_raw_u - (1 << 25) if lon_raw_u >= (1 << 25) else lon_raw_u
+    lon_raw_s    = lon_raw_u - (1 << 26) if lon_raw_u >= (1 << 25) else lon_raw_u     # 26-bit two's complement (was 1 << 25)
     lon_deg      = lon_raw_s * (360.0 / (1 << 26))
 
     alt_raw      = r.u(86, 10)

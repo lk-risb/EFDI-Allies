@@ -57,6 +57,7 @@ from layers.tak_layer import (
     _uid as _cot_uid,
 )
 from namespace_prefix import topic_root
+from protocols.vendors.random.sapient_fallback import SapientFallback
 from zenoh_auth import apply_zenoh_auth
 
 ORG    = os.environ.get("PARTNER_NAMESPACE", "")
@@ -111,7 +112,7 @@ def _unknown_air_sidc(track: dict) -> str:
         return "SUAPMFQ---*****"
     if track.get("icao24"):
         return _civil_air_sidc(track)           # same civil treatment as tak_layer
-    return "SUAPMF----*****"
+    return "SUAP------*****"        # no ICAO address, no class: plain unknown air track, not military fixed wing; same rule as EFDI-Core
 
 
 def _resolve_sidc(resolver, track: dict) -> str:
@@ -699,7 +700,7 @@ def _nvg_modifiers(track: dict, label: str) -> str:
 # draws every zone in its default style, which is barely visible, while TAK gets coloured outlines
 # and 30% fills. Mirrors tak_layer's zone / wash / country / trail styles. Set
 # NVG_SHAPE_STYLE_ENABLE=0 if an HQ release rejects the attribute.
-_NVG_COLORS = {"red": "#FF2020", "orange": "#FF8C00", "yellow": "#FFD000", "blue": "#3399FF", "white": "#FFFFFF"}
+_NVG_COLORS = {"red": "#FF2020", "orange": "#FF8C00", "yellow": "#FFD000", "blue": "#004990", "white": "#FFFFFF"}
 # Fill opacity rises with the level, as in EFDI: lowest (white) 10%, yellow and orange 15%, red 20%.
 _NVG_FILL_OPACITY = {"white": "0.1", "yellow": "0.15", "orange": "0.15", "red": "0.2"}
 
@@ -1238,7 +1239,7 @@ def make_handler(
         if verbose and uid:
             print("NVG feed cached {}".format(uid), flush=True)
 
-    return handler
+    return SapientFallback(handler)
 
 
 def _validate_args(args, password: str) -> None:

@@ -47,11 +47,13 @@ import time
 import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import zenoh
 import zenoh.ext
 from namespace_prefix import topic_root
+from protocols.vendors.random.sapient_fallback import SapientFallback
 from zenoh_auth import apply_zenoh_auth
 
 try:
@@ -136,7 +138,7 @@ def _unknown_air_type(track: dict) -> str:
         # Mode-S traffic with no declared affiliation from a partner feed: one civil type, so the marker does
         # not flip between feeds that report it differently.
         return _CIV_AIR_TYPE
-    return "a-u-A-C-F"
+    return "a-u-A"        # no ICAO address, no class: plain unknown air, not civil fixed wing (-C-F); same rule as EFDI-Core
 
 _CIV_SEA_TYPE = "a-n-S-X-L"
 
@@ -220,7 +222,7 @@ _TOPIC_COT = {
     # LAND — full affiliation matrix for SitaWare / NFFI
     "land/**/civ/vehicle/**":    ("a-f-G-E-V-C", LAND_STALE_S),
     "land/**/neutral/station/**":("a-n-G-E-S",   LAND_STALE_S),   # ground sensor equipment, as sitaware_layer's SNGPES
-    "land/**/friendly/unit/**":  (lambda track: _friendly_unit_cot_type(track.get("unit_type")), LAND_STALE_S),   # NFFI/FFI: by the symbol
+    "land/**/friendly/unit/**":  (lambda track: _friendly_unit_cot_type(track.get("unit_type") or track.get("sidc")), LAND_STALE_S),   # NFFI/FFI and SitaWare NVG: by the symbol
     "land/**/hostile/unit/**":   ("a-h-G-U-C",   LAND_STALE_S),
     "land/**/neutral/unit/**":   ("a-n-G-U-C",   LAND_STALE_S),
     "land/**/unknown/unit/**":   ("a-u-G-U-C",   LAND_STALE_S),
@@ -639,6 +641,12 @@ def _uid(track: dict) -> str:
     if cs:
         return "EFDI-{}-{}".format(src, cs)
     return "EFDI-{}-{:.5f}-{:.5f}".format(src, track.get("lat_deg", 0), track.get("lon_deg", 0))
+
+
+def _cot_uid(uid: str) -> str:
+    # WinTAK 5.8 interpolates this value into a SQLite lookup without escaping.
+    # Encode only at the wire boundary so source IDs still key our local state.
+    return quote(str(uid), safe="-._~:")
 
 
 def _callsign(track: dict, uid: str) -> str:
@@ -1404,6 +1412,7 @@ def _delete_point_cot(uid: str, ts: float | None = None) -> str:
     is why it works for a bare {"uid", "_delete": true} tombstone that never
     carries a real lat/lon at all — unlike track_to_cot(), which requires one."""
     now = ts if ts is not None and math.isfinite(ts) else time.time()
+    uid = _cot_uid(uid)
     event = ET.Element("event", {
         "version": "2.0",
         "uid":     uid,
@@ -1441,8 +1450,9 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
     if not math.isfinite(stale_s) or stale_s <= 0:
         return None
     stale = now + stale_s
-    uid   = _uid(track)
-    cs    = _callsign(track, uid)
+    source_uid = _uid(track)
+    uid   = _cot_uid(source_uid)
+    cs    = _callsign(track, source_uid)
 
     event = ET.Element("event", {
         "version": "2.0",
@@ -1904,7 +1914,7 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         if verbose:
             cs = track.get("callsign") or track.get("registration") or track.get("mmsi") or "?"
             print("CoT {} {}".format(cot_type, cs), flush=True)
-    return handler
+    return SapientFallback(handler)
 
 
 def make_radar_status_handler(sender, verbose: bool):
@@ -1955,7 +1965,7 @@ def make_radar_status_handler(sender, verbose: bool):
 # Main
 # ---------------------------------------------------------------------------
 
-# Every publisher on this fabric (backbone_bridge, the ASTERIX/SAPIENT/STANAG
+# Every publisher on this fabric (the ASTERIX/SAPIENT/STANAG
 # bridges, etc.) is a plain zenoh.Publisher — none of them enable the
 # advanced-publisher cache/heartbeat side of this pattern, so periodic_queries
 # is the right recovery mode here, not heartbeat-driven miss detection (see

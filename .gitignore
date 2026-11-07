@@ -30,3 +30,17 @@ env/
 
 # Commit message notes (kept by the agent, written by the owner when committing)
 COMMIT_MSG.txt
+
+# Agent files and folders (local only, never committed)
+CLAUDE.md
+AGENTS.md
+CODEX.md
+GEMINI.md
+.claude/
+.codex/
+.remember/
+.cursor/
+.gemini/
+.agents/
+.ai/
+.mcp.json

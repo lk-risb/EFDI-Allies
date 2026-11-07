@@ -34,14 +34,6 @@ protocols/
                            v2.0 schema (Apache-2.0, see LICENCE.txt) — the
                            official SAPIENT protobuf definitions.
     stanag/stanag.py       STANAG 4586/4607/4609/5516, one file (--proto N)
-    tytan/proto/, palantir/proto/, socbx/proto/, fpv/proto/, usareur/proto/
-                           Partner-provided/reverse-engineered .proto specs
-                           EFDI decodes but did not author — one top-level
-                           vendor directory each, split by type same as
-                           asterix/aartos/sapient/stanag above, just schema-
-                           only (no .py here: the ingress decoders that use
-                           these specs are internal to EFDI's own fabric
-                           wiring, not shared in this repo — see below).
     random/
       proto/                EFDI-authored .proto schemas not tied to one
                              vendor — cat.proto, aartos_json.proto,
@@ -92,9 +84,7 @@ would blur that distinction.
 Every vendor gets its own top-level directory under `protocols/vendors/`,
 split internally by type (`proto/`, and `json/`/`sapient/` where relevant) —
 the same split whether that vendor has real decoder code here (asterix,
-aartos, sapient, stanag) or only a schema (tytan, palantir, socbx, fpv,
-usareur — reverse-engineered from live trial-fabric traffic or a portal
-Schema viewer reference, no decoder shared in this repo). `random/` is the
+aartos, sapient, stanag). `random/` is the
 one directory that isn't a real vendor name: it holds schemas/scripts not
 tied to one named source, same convention EFDI's own repo uses.
 
