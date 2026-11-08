@@ -82,6 +82,7 @@ ENV_STALE_S    = 3600    # weather stations: polled every 15–30 min, 1 h gives
 RECONNECT_S    = 5
 SEND_TIMEOUT_S = 10
 TAK_QUEUE_MAX  = 10000   # bounded CoT backlog; drops oldest when a link stalls
+TAK_QUEUE_MAX_BYTES = int(os.environ.get("TAK_QUEUE_MAX_BYTES", str(64 * 1024 * 1024)))   # a count alone is not a memory bound
 
 # Dead-reckoning — extrapolate position forward when sensor updates stop
 _DR_TICK_S   = 2.0   # extrapolation interval (seconds)
@@ -1655,6 +1656,8 @@ class TcpSender:
         self._server_name = server_name
         self.drop_tak_ingress = True
         self._q: "queue.Queue[str]" = queue.Queue(maxsize=TAK_QUEUE_MAX)
+        self._bytes = 0                       # characters waiting in _q
+        self._bytes_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="tak-writer", daemon=True)
         self._thread.start()
@@ -1666,15 +1669,22 @@ class TcpSender:
             self._thread.start()
         # Hand off to the writer thread; never blocks the caller. On overflow,
         # drop the oldest queued CoT so the freshest still gets through.
+        size = len(xml)
+        if size > TAK_QUEUE_MAX_BYTES:           # one event alone over the ceiling is never queued, and never costs the others
+            return
         while not self._stop.is_set():
-            try:
-                self._q.put_nowait(xml)
-                return
-            except queue.Full:
+            with self._bytes_lock:
+                if self._bytes + size <= TAK_QUEUE_MAX_BYTES:
+                    try:
+                        self._q.put_nowait(xml)
+                        self._bytes += size
+                        return
+                    except queue.Full:
+                        pass
                 try:
-                    self._q.get_nowait()
+                    self._bytes -= len(self._q.get_nowait())
                 except queue.Empty:
-                    pass
+                    self._bytes = 0
 
     def _open(self, host: str, port: int) -> socket.socket:
         raw = socket.create_connection((host, port), timeout=SEND_TIMEOUT_S)
@@ -1728,6 +1738,8 @@ class TcpSender:
                     xml = self._q.get(timeout=1.0)
                 except queue.Empty:
                     continue  # idle: loop back to re-check the stop flag
+                with self._bytes_lock:
+                    self._bytes -= len(xml)
                 try:
                     sock.sendall((xml + "\n").encode("utf-8"))
                 except Exception as exc:
