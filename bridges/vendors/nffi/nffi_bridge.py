@@ -50,7 +50,7 @@ import ssl
 import time
 
 import zenoh
-from protocols.vendors.nffi.nffi import TOPIC_ROOT, open_session
+from translator.fabric import TOPIC_ROOT, open_session
 
 _READ_CHUNK = int(os.environ.get("NFFI_READ_CHUNK", "65536"))
 

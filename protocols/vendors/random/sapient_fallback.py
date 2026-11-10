@@ -19,7 +19,7 @@ GRACE_S = 2.0           # SAPIENT is published just before its JSON twin: wait t
 JSON_TTL_S = 60.0       # a JSON sample this recent means the object has a JSON source
 _MAX_SEEN = 20000
 
-_VIEWS = ("sapient", "proto", "raw")
+_VIEWS = ("sapient", "proto", "raw", "asterix")
 
 
 def split_key(key: str) -> tuple[str, str]:
@@ -75,6 +75,7 @@ class SapientFallback:
                 return                                   # the JSON twin arrived during the wait
             track = self._decode(payload)
         if track is not None:
+            track["derived"] = "sapient"         # translated from a feed that is already a common format; the JSON original never arrived
             self._handler(SimpleNamespace(key_expr=base + "/tracks/v1", payload=json.dumps(track).encode()))
 
     def _decode(self, payload: bytes) -> dict | None:

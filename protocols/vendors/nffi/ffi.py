@@ -16,19 +16,16 @@ SymbolStandard, UnitShortName). Elements are matched by local name. Not seen in 
 
 UnitSymbol is the 15-character letter code under APP-6(B), or the 20-digit APP-6(D) code under APP-6(D); the domain of a numeric symbol is
 its symbol set (digits 5-6: 01 air, 02 air missile, 05 space, 10-27 land, 30-36 sea; set names checked against the APP-6D symbol-set
-tables of the milstd package). A track this pod itself sent to SitaWare (this pod's system and subsystem TAK) and SitaWare sends back is dropped (nffi.is_own_force_track); a partner pod's tracks are kept.
+tables of the milstd package). A track this pod itself sent to SitaWare (this pod's system and subsystem TAK, or a transponderId this pod
+published) and SitaWare sends back is dropped (fusion.is_own_force_track); a partner pod's tracks are kept.
 """
 
-import argparse
-import os
 import time
 from datetime import datetime, timezone
+from xml.sax.saxutils import escape as xml_escape
 
 import defusedxml.ElementTree as ET
 from protocols.vendors.nffi import nffi
-
-TOPIC_ROOT = nffi.TOPIC_ROOT
-DEFAULT_INPUT_TOPIC = "{}/raw/ffi/**".format(TOPIC_ROOT)
 
 # APP-6(D) symbol set (digits 5-6 of the 20-digit code) -> output domain
 _DOMAIN_BY_SYMBOL_SET = {
@@ -38,12 +35,12 @@ _DOMAIN_BY_SYMBOL_SET = {
 }
 
 
-def _domain_topic(unit_symbol) -> str:
-    """The output topic for a UnitSymbol: by symbol set for a numeric APP-6(D) code, else as nffi.py does for a letter code."""
+def domain_of(unit_symbol) -> str:
+    """The domain of a UnitSymbol: by symbol set for a numeric APP-6(D) code, else as nffi.py does for a letter code."""
     symbol = str(unit_symbol or "").strip()
     if len(symbol) >= 20 and symbol.isdigit():
-        return nffi.OUTPUT_TOPICS[_DOMAIN_BY_SYMBOL_SET.get(symbol[4:6], "land")]
-    return nffi._output_topic(symbol)
+        return _DOMAIN_BY_SYMBOL_SET.get(symbol[4:6], "land")
+    return nffi.domain_of(symbol)
 
 
 def _text(elem, name):
@@ -134,33 +131,64 @@ def parse_ffi(xml_bytes: bytes) -> list[dict]:
     return tracks
 
 
-def run(args):
-    while True:
+def _ffi_time_xml(epoch: float) -> str:
+    t = datetime.fromtimestamp(float(epoch), tz=timezone.utc)
+    return ("<Year4Digit>{:04d}</Year4Digit><MonthNumeric>{:02d}</MonthNumeric><Day>{:02d}</Day><TimeDelimiter>T</TimeDelimiter>"
+            "<HourTime>{:02d}</HourTime><MinuteTime>{:02d}</MinuteTime><SecondTime>{:02d}</SecondTime><TimeZoneZulu>Z</TimeZoneZulu>"
+            ).format(t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+
+def _ffi_location_xml(lat: float, lon: float) -> str:
+    def part(value: float, width: int):
+        degrees, minutes = divmod(round(abs(value) * 60.0, 4), 60.0)
+        return "{:0{}d}".format(int(degrees), width), "{:07.4f}".format(minutes)
+    lat_d, lat_m = part(lat, 2)
+    lon_d, lon_m = part(lon, 3)
+    return ("<Location><LatitudeDegrees>{}</LatitudeDegrees><LatitudeMinutes04DecimalPlaces>{}</LatitudeMinutes04DecimalPlaces>"
+            "<LatitudinalHemisphere>{}</LatitudinalHemisphere><Hyphen>-</Hyphen><LongitudeDegrees>{}</LongitudeDegrees>"
+            "<LongitudeMinutes04DecimalPlaces>{}</LongitudeMinutes04DecimalPlaces><LongitudinalHemisphere>{}</LongitudinalHemisphere></Location>"
+            ).format(lat_d, lat_m, "N" if lat >= 0 else "S", lon_d, lon_m, "E" if lon >= 0 else "W")
+
+
+def build_ffi(tracks: list[dict], originator: str = "", published: float | None = None) -> bytes | None:
+    """One APP-11(D) FriendlyForceInformation document with one TrackInformation per track dict, the reverse of `parse_ffi` and in the structure a SitaWare 6.21
+    IP1 server writes. Keys: lat_deg, lon_deg, source_system, source_subsystem, transponder_id, callsign, unit_type, symbol_standard, ffi_time_epoch_s or _ts,
+    classification. A track with no usable position is left out; None when none is left. No IP1 framing and no TAK-only filtering (that is the SitaWare layer's)."""
+    esc = lambda text: xml_escape(str(text))                                      # noqa: E731
+    body = ""
+    for track in tracks:
         try:
-            session = nffi.open_session()
-            break
-        except Exception as exc:
-            print("FFI translator Zenoh connect failed: {} - retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    subscriber = nffi.subscribe(session, args.input_topic,
-                                nffi.make_handler(session, args.verbose, parse=parse_ffi, label="FFI", domain_of=_domain_topic))
-    print("FFI raw Zenoh input:", args.input_topic, flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        subscriber.undeclare()
-        session.close()
+            lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        label = esc(track.get("classification") or "UNCLASSIFIED")
+        epoch = track.get("ffi_time_epoch_s") or track.get("_ts") or time.time()
+        short = track.get("callsign")
+        body += ("<TrackInformation><TrackSource><TransponderId>{uid}</TransponderId><System>{system}</System><Subsystem>{subsystem}</Subsystem></TrackSource>"
+                 "<TrackSecurityLabel><TrackSecurityPolicy>0</TrackSecurityPolicy><TrackSecurityClassification><SecurityClassificationExtended>{label}"
+                 "</SecurityClassificationExtended></TrackSecurityClassification><TrackSecurityCategory>0</TrackSecurityCategory></TrackSecurityLabel>"
+                 "<TrackPositionalData><Time>{time}</Time>{location}</TrackPositionalData>"
+                 "<TrackIdentificationData>{symbol}{standard}{short}</TrackIdentificationData></TrackInformation>"
+                 ).format(uid=esc(track.get("transponder_id") or track.get("sensor_id") or short or "unknown"), system=esc(track.get("source_system") or "EFDI"),
+                          subsystem=esc(track.get("source_subsystem") or "-"), label=label, time=_ffi_time_xml(epoch), location=_ffi_location_xml(lat, lon),
+                          symbol="<UnitSymbol>{}</UnitSymbol>".format(esc(track["unit_type"])) if track.get("unit_type") else "",
+                          standard="<SymbolStandard>{}</SymbolStandard>".format(esc(track["symbol_standard"])) if track.get("symbol_standard") else "",
+                          short="<UnitShortName>{}</UnitShortName>".format(esc(short)) if short else "")
+    if not body:
+        return None
+    head = ('<mtf:FriendlyForceInformation xmlns:mtf="urn:nato:mtf:app-11(d):1:ffi" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" mtfid="FFI">'
+            "<MessageIdentifier><MessageTextFormatIdentifier>FFI</MessageTextFormatIdentifier><Standard>APP-11(D)</Standard><Version>1</Version>"
+            "<Originator>{}</Originator><ReferenceTimeOfPublication><DateTimeIso>{}</DateTimeIso></ReferenceTimeOfPublication>"
+            "<MessageSecurityPolicy>0</MessageSecurityPolicy></MessageIdentifier><GeodeticDatum><GeodeticDatum>WGE</GeodeticDatum></GeodeticDatum>"
+            ).format(esc(originator), _ffi_time_xml(published if published is not None else time.time()))
+    return (head + body + "</mtf:FriendlyForceInformation>").encode("utf-8")
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Raw APP-11(D) FFI XML on Zenoh -> normalized tracks")
-    ap.add_argument("--input-topic", default=os.environ.get("FFI_INPUT_TOPIC") or DEFAULT_INPUT_TOPIC)
-    ap.add_argument("--verbose", "-v", action="store_true")
-    run(ap.parse_args())
+def decode(data: bytes, origin: str = "") -> list[tuple[dict, dict]]:
+    """An APP-11(D) FFI document -> [(track, hints)]. No keys, no session: the route file beside this protocol decides where the result goes."""
+    return nffi.decode(data, origin, parse=parse_ffi, domain=domain_of)
 
 
-if __name__ == "__main__":
-    main()
+encode = build_ffi         # the encoder of this protocol sits in the same file

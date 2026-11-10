@@ -1,209 +1,39 @@
 #!/usr/bin/env python3
-"""Raw NATO NFFI XML on Zenoh -> normalized friendly-force track records.
+"""Raw NATO NFFI XML on Zenoh -> normalized friendly-force tracks.
 
-Subscribes to complete NFFI XML documents already published on this pod's
-own Zenoh router (by a partner's bridge, or a relay like this repo's
-bridges/vendors/tak/tak_bridge.py upstream feed). This module owns no source socket,
-endpoint, or vendor-specific connection logic.
+Subscribes to complete NFFI XML documents already published by a partner system
+through its attached Zenoh router. This module owns no source socket, endpoint,
+or vendor-specific connection logic.
 
 NFFI is the Friendly Force Tracking exchange used by ADatP-36 / STANAG 5527.
 STANAG 4677 is a separate dismounted-soldier interoperability family; one of
 its profiles can use an NFFI transport, but this generic NFFI translator does
 not claim to decode the STANAG 4677 JDSSDM profile.
 
-Targets the real STANAG 5527 / NFFI 1.4 schema (namespace
-urn:nato:fft:protocols:nffi14, root NFFIMessage/track*) — see the parent
-EFDI project's docs/references/nffi/NFFI.md for the source and how it was
-confirmed; this file is a straight port of that repo's protocols/random/
-nffi.py, not an independent re-verification.
+Targets the real STANAG 5527 NFFI schema (namespace urn:nato:fft:protocols:nffi14 or nffi13, root NFFIMessage/track*): SitaWare 6.21
+writes 1.3, the element names are the same in both, so elements are matched by local name — see docs/references/nffi/NFFI.md for the
+source and how it was confirmed. A track that this pod itself sent to SitaWare (this pod's system and subsystem TAK, or a transponderId this pod
+published) and SitaWare sends back is dropped (fusion.is_own_force_track); a partner pod's tracks are kept.
 
-Reference mirror of EFDI's own nffi.py translator: fully self-contained, no
-dependency on EFDI's own operational plumbing (deployment-specific
-namespace/auth state). Same "inlined runtime helpers" convention as
-protocols/vendors/aartos/aartos_json.py and protocols/vendors/sapient/
-flex335.py in this repo — see aartos_json.py's own comment for why. Compile
-nffi.proto with your own protoc/grpc_tools setup to produce nffi_pb2.
-
-============================================================================
-CONFIGURATION — nothing here is hardcoded to EFDI's own deployment
-============================================================================
-Every address, port, and topic below is read from an environment variable
-with a documented default; nothing about a specific partner's network
-topology is assumed. Set what your deployment needs and leave the rest:
-
-  ZENOH_LOCAL_ENDPOINT   Where THIS pod's own Zenoh router listens.
-                         Default: tcp/127.0.0.1:7448
-  NFFI_INPUT_TOPIC       Override the raw-XML subscribe topic entirely if
-                         your deployment's bridge publishes somewhere other
-                         than the default below.
-  PARTNER_NAMESPACE_PREFIX
-                         This pod's own topic root segment (see
-                         topic_root() below). Default: "EFDI".
-  EFDI_CERT_DIR, PARTNER_NAMESPACE
-                         Only read if ZENOH_LOCAL_ENDPOINT starts with
-                         "tls" (mTLS to your own local router) — see
-                         make_config() below. Plaintext (the default)
-                         ignores both.
-
-Run:
-  python3 nffi.py
+Raw input:  <PREFIX>/<ORG>/raw/nffi/<source-id>
+Output:     <PREFIX>/<ORG>/{domain}/nato/c2/friendly/unit/json/tracks
+            {domain} is one of space/air/land/sea, picked per track from the
+            decoded unitSymbol SIDC's Battle Dimension (land when absent).
 """
 
-from __future__ import annotations
-
-import json
-import os
-import re
 import time
+import xml.etree.ElementTree as ElementTree        # the builder writes with the standard library; parsing below uses defusedxml
+from datetime import datetime, timezone
 
 import defusedxml.ElementTree as ET
 
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-# ==========================================================================
-# Inlined runtime helpers (normally EFDI's protocols/gateway.py,
-# protocols/track_views.py, control/namespace_prefix.py, control/zenoh_auth.py)
-# — kept in this one file so nffi.py has no dependency beyond the generated
-# nffi_pb2 bindings. zenoh itself is optional (guarded import above); only
-# open_session()/subscribe()/session.put() touch it. Identical to
-# aartos_json.py's own copy of this block — see that file's comment for why
-# it's duplicated per vendor file instead of shared.
-# ==========================================================================
-
-def apply_zenoh_auth(config) -> None:
-    """Stub — configure your own Zenoh transport credentials here."""
-    return
-
-
-def topic_root() -> str:
-    return os.environ.get("PARTNER_NAMESPACE_PREFIX", "EFDI")
-
-
-_FORMATS = ("json", "proto", "raw")
-_VERSION_TAIL = "tracks/v1"
-
-
-def strip_version(topic: str) -> str:
-    parts = topic.split("/")
-    if (len(parts) >= 2 and parts[-2] == "tracks"
-            and parts[-1][:1] == "v" and parts[-1][1:].isdigit()):
-        return "/".join(parts[:-2])
-    return topic
-
-
-def view_key(topic: str, fmt: str) -> str:
-    parts = strip_version(topic).split("/")
-    if parts and parts[-1] in _FORMATS:
-        parts = parts[:-1]
-    base = "/".join(parts)
-    stem = base if fmt == "json" else base + "/" + fmt
-    return stem + "/" + _VERSION_TAIL
-
-
-def dual_topic(topic: str) -> str:
-    return view_key(topic, "proto")
-
-
-def proto_encoding(message, zenoh):
-    return zenoh.Encoding.APPLICATION_PROTOBUF.with_schema(message.DESCRIPTOR.full_name)
-
-
-def _assign(message, descriptor, key: str, value) -> None:
-    repeated = getattr(descriptor, "is_repeated", None)
-    if repeated is None:
-        repeated = getattr(descriptor, "label", None) == 3  # LABEL_REPEATED
-    try:
-        if repeated:
-            if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
-                return
-            getattr(message, key).extend(value)
-        else:
-            setattr(message, key, value)
-    except (TypeError, ValueError, AttributeError):
-        return
-
-
-def source_track_to_message(message_class, track: dict):
-    message = message_class()
-    fields = message.DESCRIPTOR.fields_by_name
-    for key, value in track.items():
-        name = "timestamp" if key == "_ts" else "source" if key == "_src" else key
-        if name not in fields or value is None:
-            continue
-        _assign(message, fields[name], name, value)
-    return message
-
-
-def publish_dual(session, topic: str, track: dict, message_class) -> None:
-    session.put(
-        view_key(topic, "json"),
-        json.dumps(track, separators=(",", ":")).encode(),
-        encoding=zenoh.Encoding.APPLICATION_JSON,
-    )
-    try:
-        message = source_track_to_message(message_class, track)
-        payload = message.SerializeToString()
-    except Exception as exc:  # noqa: BLE001
-        print("protobuf encode failed for {}: {}".format(topic, exc), flush=True)
-        return
-    session.put(dual_topic(topic), payload, encoding=proto_encoding(message, zenoh))
-
-
-TOPIC_ROOT = topic_root()
-ORG = os.environ.get("PARTNER_NAMESPACE", "")
-HERE = os.path.dirname(os.path.abspath(__file__))
-_CERT_DIR = os.environ.get("EFDI_CERT_DIR", HERE)
-_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
-
-
-def make_config() -> "zenoh.Config":
-    conf = zenoh.Config()
-    conf.insert_json5("mode", '"client"')
-    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
-    apply_zenoh_auth(conf)
-    if _ENDPOINT.startswith("tls"):
-        conf.insert_json5(
-            "transport/link/tls",
-            json.dumps({
-                "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
-                "connect_certificate": os.path.join(_CERT_DIR, ORG + "-cert.pem"),
-                "connect_private_key": os.path.join(_CERT_DIR, ORG + "-key.pem"),
-                "enable_mtls": True,
-                "verify_name_on_connect": True,
-            }),
-        )
-    return conf
-
-
-def open_session():
-    return zenoh.open(make_config())
-
-
-def subscribe(session, topic: str, callback):
-    return session.declare_subscriber(topic, callback)
-
-
-def payload_bytes(sample) -> bytes:
-    payload = getattr(sample, "payload", sample)
-    if hasattr(payload, "to_bytes"):
-        return payload.to_bytes()
-    return bytes(payload)
-
-
-from protocols.vendors.random.proto.nffi_pb2 import NffiTrack
-
 MAX_NFFI_XML = 10_000_000
-INPUT_TOPIC = os.environ.get("NFFI_INPUT_TOPIC") or TOPIC_ROOT + "/raw/nffi/**"
 
 # APP-6(A)/2525B SIDC position 3 (0-based index 2) is the Battle Dimension.
 # NFFI itself is domain-agnostic — identificationData/unitSymbol is documented
 # as a general APP-6(A) SIDC, not a land-only code — so the output topic's
 # domain segment is derived from that character instead of being assumed.
-# See the parent EFDI project's docs/references/nffi/NFFI.md for sourcing.
+# See docs/references/nffi/NFFI.md for the SIDC structure sourcing.
 _SIDC_BATTLE_DIMENSION_INDEX = 2
 _DOMAIN_BY_BATTLE_DIMENSION = {
     "P": "space",
@@ -215,19 +45,14 @@ _DOMAIN_BY_BATTLE_DIMENSION = {
 }
 _DEFAULT_DOMAIN = "land"  # unitSymbol absent or an unrecognized/unknown ('X') dimension
 
-OUTPUT_TOPICS = {
-    domain: "{}/{}/nato/c2/friendly/unit".format(TOPIC_ROOT, domain)
-    for domain in ("space", "air", "land", "sea")
-}
-
-
-def _output_topic(unit_symbol) -> str:
+def domain_of(unit_symbol) -> str:
+    """The domain (space, air, land, sea) a unitSymbol states; the translator route turns it into the output key."""
     domain = _DEFAULT_DOMAIN
     if unit_symbol and len(unit_symbol) > _SIDC_BATTLE_DIMENSION_INDEX:
         domain = _DOMAIN_BY_BATTLE_DIMENSION.get(
             unit_symbol[_SIDC_BATTLE_DIMENSION_INDEX].upper(), _DEFAULT_DOMAIN
         )
-    return OUTPUT_TOPICS[domain]
+    return domain
 
 
 # Symbol Modifier: Echelon/Size, SIDC positions 11-12 (0-based index 10:12).
@@ -235,8 +60,9 @@ def _output_topic(unit_symbol) -> str:
 # Carmenta Engine (a GIS vendor whose product decodes this exact standard) —
 # https://docs.carmenta.com/pages/milstd2525b_sidc_appendix_b.html. Not
 # independently cross-checked against the DoD's own MIL-STD-2525B/APP-6A PDF
-# text — same single-vendor-source caution as noted in the parent EFDI
-# project's docs/references/nffi/NFFI.md. The two placeholder forms
+# text (too large to search directly; no second corroborating source found),
+# so carries the same single-vendor-source caution as the daveb1034/NVGTools
+# note in docs/references/sitaware/SITAWARE.md. The two placeholder forms
 # ("--" = not displayed, "**" seen in wildcard/unspecified SIDCs) and any
 # other unrecognized code are left undecoded.
 _SIDC_ECHELON_INDEX = slice(10, 12)
@@ -263,7 +89,14 @@ def _echelon(unit_symbol) -> str | None:
     return _ECHELON_BY_SIDC_CODE.get(unit_symbol[_SIDC_ECHELON_INDEX])
 
 # The real STANAG 5527 / NFFI 1.4 namespace, per the primary NC3A-authored
-# XSD — see the parent EFDI project's docs/references/nffi/NFFI.md.
+# XSD (fetched and read in full 2026-09-06 from a public NATO-DDS-vendor
+# mirror — see docs/references/nffi/NFFI.md). Earlier versions of this file
+# used a "urn:nato:nffi:2.0"-family namespace and PascalCase tag names
+# (UnitInfo/Latitude/Heading/...) that do not exist in any confirmed NFFI
+# edition (1.3 or 1.4, the only two with any public evidence at all) — those
+# were never checked against a real schema and would not have matched real
+# NFFI traffic. This parser now targets the real 1.4 element structure,
+# with a namespace-less fallback for transports that strip it.
 _NFFI_NS = "urn:nato:fft:protocols:nffi14"
 
 
@@ -281,18 +114,6 @@ def _child(elem, tag):
         if _local(e.tag) == tag:
             return e
     return None
-
-
-def own_force_track_system() -> str:
-    """The source system of this pod's force tracks (nffi_layer.py): "EFDI-" and the pod's namespace, cut to the 30 characters NFFI takes."""
-    tag = re.sub(r"[^A-Z0-9]+", "-", (ORG.strip("/") or TOPIC_ROOT).upper()).strip("-")
-    return ("EFDI-" + tag).rstrip("-")[:30] if tag else "EFDI"
-
-
-def is_own_force_track(track: dict) -> bool:
-    """True for a decoded track that this pod itself sent to SitaWare (its own system and subsystem TAK) and SitaWare sends back; another
-    pod's tracks, or any other system's, are kept."""
-    return (str(track.get("source_system") or "").upper(), str(track.get("source_subsystem") or "").upper()) == (own_force_track_system(), "TAK")
 
 
 def _child_text(elem, tag) -> str | None:
@@ -378,7 +199,7 @@ def _parse_track(track_elem) -> dict | None:
         "lon_deg": round(lon_f, 6),
         # NFFI 1.4 carries no affiliation field at all — a Friendly Force
         # Tracking exchange is friendly-force-only by definition, the same
-        # reasoning stanag.py applies to PPLI (see that file's own comment).
+        # reasoning stanag.py applies to PPLI (see stanag.py's own comment).
         "affiliation": "friendly",
         "nffi_affiliation": "FRIEND",
         "source_system": system,
@@ -473,61 +294,84 @@ def parse_nffi(xml_bytes: bytes) -> list[dict]:
     return tracks
 
 
-def make_handler(session, verbose: bool = False, parse=None, label: str = "NFFI", domain_of=None):
-    """Zenoh callback for raw documents. ffi.py reuses this with its own `parse`, `label` and `domain_of`."""
-    parse = parse or parse_nffi
-    domain_of = domain_of or _output_topic
+# ---------------------------------------------------------------------------
+# NFFI XML builder (the reverse of parse_nffi)
+# ---------------------------------------------------------------------------
 
-    def on_sample(sample) -> None:
-        xml_bytes = payload_bytes(sample)
-        if not xml_bytes or len(xml_bytes) > MAX_NFFI_XML:
-            if verbose:
-                print("NFFI ignored invalid payload size from", sample.key_expr, flush=True)
-            return
-        for track in parse(xml_bytes):
-            if is_own_force_track(track):       # a TAK user of this pod that SitaWare sends back
-                continue
-            topic = domain_of(track.get("unit_type"))
-            publish_dual(session, topic, track, NffiTrack)
-            if verbose:
-                print(
-                    "{} {} lat={} lon={}".format(
-                        label,
-                        track["callsign"],
-                        track["lat_deg"],
-                        track["lon_deg"],
-                    ),
-                    flush=True,
-                )
+def build_nffi(tracks: list[dict], version: str = "1.4", country: str = "", default_system: str = "EFDI", default_subsystem: str = "") -> bytes | None:
+    """One NFFIMessage document (STANAG 5527, version 1.3 or 1.4) with one <track> per track dict, from the keys `parse_nffi` produces (lat_deg, lon_deg,
+    geo_alt_m, heading_deg, speed_ms, unit_type, callsign, source_system, source_subsystem, transponder_id, nffi_date_time or ffi_time_epoch_s or _ts, emergency,
+    nffi_strength, nffi_status, nffi_sec_policy/classification/category). A track with no usable position is left out; None when none is left. No framing
+    (the SitaWare IP1 header is the SitaWare layer's business, layers/.../nffi_layer.py) and no TAK-only filtering: this is the generic writer."""
+    if version not in ("1.3", "1.4"):
+        return None
+    namespace = "urn:nato:fft:protocols:nffi" + version.replace(".", "")
+    ElementTree.register_namespace("", namespace)
 
-    return on_sample
+    def sub(parent, name, text=None, **attrs):
+        element = ElementTree.SubElement(parent, "{%s}%s" % (namespace, name), attrs)
+        if text is not None:
+            element.text = str(text)
+        return element
 
-
-def run() -> None:
-    while True:
+    root = ElementTree.Element("{%s}NFFIMessage" % namespace)
+    written = 0
+    for track in tracks:
         try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("NFFI translator Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
+            lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        security = {"secPolicyName": str(track.get("nffi_sec_policy") or "0"),
+                    "secClassification": str(track.get("nffi_sec_classification") or track.get("classification") or "UNCLASSIFIED"),
+                    "secCategory": str(track.get("nffi_sec_category") or track.get("classification_caveat") or "0")}
+        node = sub(root, "track")
+        positional = sub(node, "positionalData", **security)
+        source = sub(positional, "trackSource")
+        system = sub(source, "sourceSystem")
+        if country:
+            sub(system, "country", country)
+        sub(system, "system", track.get("source_system") or default_system)
+        sub(system, "subsystem", track.get("source_subsystem") or default_subsystem or "-")
+        sub(source, "transponderId", track.get("transponder_id") or track.get("sensor_id") or track.get("callsign") or "unknown")
+        when = track.get("nffi_date_time")
+        if not when:
+            epoch = track.get("ffi_time_epoch_s") or track.get("_ts") or time.time()
+            when = datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+        sub(positional, "dateTime", when)
+        coordinates = sub(positional, "coordinates")
+        sub(coordinates, "latitude", round(lat, 6))
+        sub(coordinates, "longitude", round(lon, 6))
+        if track.get("geo_alt_m") is not None:
+            sub(coordinates, "altitude", round(float(track["geo_alt_m"]), 1))
+        if track.get("heading_deg") is not None:
+            sub(positional, "bearing", round(float(track["heading_deg"]) % 360.0, 1))
+        if track.get("speed_ms") is not None:
+            sub(positional, "speed", round(max(0.0, float(track["speed_ms"])) * 3.6, 2))
+        if track.get("unit_type") or track.get("callsign"):
+            ident = sub(node, "identificationData", **security)
+            if track.get("unit_type"):
+                sub(ident, "unitSymbol", track["unit_type"])
+            if track.get("callsign"):
+                sub(ident, "unitShortName", track["callsign"])
+        if track.get("emergency") is not None or track.get("nffi_strength") is not None or track.get("nffi_status"):
+            status = sub(node, "operStatusData", **security)
+            if track.get("nffi_strength") is not None:
+                sub(status, "strength", int(track["nffi_strength"]))
+            if track.get("nffi_status"):
+                sub(status, "statusCode", track["nffi_status"])
+            if track.get("emergency") is not None:
+                sub(status, "alert", "true" if track["emergency"] else "false")
+        written += 1
+    return ElementTree.tostring(root, encoding="utf-8") if written else None
 
-    subscriber = subscribe(session, INPUT_TOPIC, make_handler(session, verbose=False))
-    print("NFFI raw Zenoh input:", INPUT_TOPIC, flush=True)
-    print(
-        "NFFI normalized output (domain-routed by unitSymbol battle dimension):",
-        ", ".join(OUTPUT_TOPICS.values()),
-        flush=True,
-    )
-    try:
-        while True:
-            time.sleep(60)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        subscriber.undeclare()
-        session.close()
+
+def decode(data: bytes, origin: str = "", parse=None, domain=None) -> list[tuple[dict, dict]]:
+    """An NFFI document -> [(track, hints)]. No keys, no session: the route file beside this protocol decides where the result goes. ffi.py reuses this."""
+    if not data or len(data) > MAX_NFFI_XML:
+        return []
+    return [(track, {"domain": (domain or domain_of)(track.get("unit_type"))}) for track in (parse or parse_nffi)(data)]
 
 
-if __name__ == "__main__":
-    run()
+encode = build_nffi        # the encoder of this protocol sits in the same file

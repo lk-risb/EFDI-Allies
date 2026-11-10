@@ -139,11 +139,36 @@ or module. `fusion.py` follows the same rule: it duplicates its own
 `open_session()`/`publish_collection()` rather than importing them from
 `cat.py`.
 
+## The translator
+
+`translator/` is the one program that moves data between Zenoh and the protocol modules; it is the same `engine.py` and `main.py` as in EFDI-Core and
+EFDI-Edge. A protocol module is pure: `decode(data, origin)` returns `[(record, hints)]`, the encoder is in the same file, and there is no Zenoh, socket,
+key, environment variable or state path in it. Its route (input key, output key, checks, message class) is a `<protocol>.route.json` beside it, and
+`translator/` finds routes by scanning `protocols/`, so a protocol is added by adding its folder; `translator/` is not edited.
+
+Routes shipped: `aartos`, `nffi`, `ffi`, `sapient`, `generic_json`, `geojson`, `camera_sites`, `mqtt`, `cap`, `mission-route`, `sensor-health`.
+
+```
+python3 -m translator.main                 # every route found under protocols/
+python3 -m translator.main nffi cap        # only these
+```
+
+`translator/fabric.py` is the one file that differs between repos: it holds this repo's Zenoh helpers (`ZENOH_LOCAL_ENDPOINT`, `PARTNER_NAMESPACE_PREFIX`,
+mTLS through `EFDI_CERT_DIR`) and the checks a route may name (`own_force`, `cap_inactive`, `twin`, `ghost`). Sources other than a Zenoh key (`tcp_connect`, `tcp_listen`) are chosen from the route's environment, e.g. `SAPIENT_HOST`
+or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (needs `pytest defusedxml protobuf grpcio-tools eclipse-zenoh`; `tests/conftest.py` builds the protobuf bindings into `.build-protobuf/`). The tests are the same files as in EFDI-Core and EFDI-Edge.
+
+**What you accept is your choice.** Out of the box the translator hides nothing: a hidden real target is worse than a duplicate marker. Switch
+duplicate handling on yourself with `TRANSLATOR_CHECKS`, for example `TRANSLATOR_CHECKS=twin,ghost`: `twin` drops a record without an ICAO address
+whose callsign matches an ICAO-keyed record seen within 180 s and 50 km; `ghost` drops an address that differs by at most 2 bits from one already seen
+with the same callsign or registration (600 s window). `echo` (a copy of your own sensors' tracks) needs your pod's own track memory, which this
+program does not have, so naming it is refused at start; an unknown name is refused too. `CAP_ACTIVE_ONLY=0` publishes CAP alerts that are no longer
+active. Stale markers are not a translator matter: each C2 layer expires its own markers (see `layers/`), and a record's lifetime is set there. `cat.py`, `stanag.py` and `fusion.py` still carry their own I/O.
+
 ```
 python3 protocols/vendors/asterix/cat.py --category 48 --port 50048
-python3 protocols/vendors/aartos/aartos_json.py
+python3 -m translator.main aartos
 python3 bridges/vendors/aaronia/aartos_bridge.py
-python3 protocols/vendors/sapient/flex335.py --host <sensor-ip> --port 7001
+SAPIENT_HOST=<sensor-ip> SAPIENT_PORT=7001 python3 -m translator.main sapient
 python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
 python3 protocols/fusion.py --verbose
 python3 layers/tak_layer.py --host <tak-server-ip> --port 8089 --tls --cert cert.pem --key key.pem --ca ca.pem
@@ -170,7 +195,7 @@ AARTOS_ZENOH_UPSTREAM_ROOT=<upstream pod's own topic root>   # optional, see bel
 ZENOH_LOCAL_ENDPOINT=tcp/127.0.0.1:7448                      # this pod's own router
 python3 bridges/vendors/aaronia/aartos_bridge.py
 
-python3 protocols/vendors/aartos/aartos_json.py
+python3 -m translator.main aartos
 ```
 
 If your own deployment's upstream router uses a different topic root than

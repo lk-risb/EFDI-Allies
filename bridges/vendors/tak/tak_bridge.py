@@ -240,7 +240,7 @@ def publish_dual(session, topic: str, track: dict, message_class,
                  wrapper_field: str = "track") -> None:
     key = semantic_topic(topic, track)
     try:
-        from protocols.vendors.sapient.flex335 import publish_sapient
+        from translator.fabric import publish_sapient
         publish_sapient(session, key, track)
     except Exception as exc:  # noqa: BLE001
         print("sapient view failed for {}: {}".format(key, exc), flush=True)

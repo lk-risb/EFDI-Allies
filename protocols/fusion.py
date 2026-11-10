@@ -246,7 +246,7 @@ def publish_collection(session, topic: str, track: dict, message_class,
         key = key.rsplit("/", 1)[0]
 
     try:
-        from protocols.vendors.sapient.flex335 import publish_sapient
+        from translator.fabric import publish_sapient
         publish_sapient(session, key, track)
     except Exception as exc:  # noqa: BLE001
         print("sapient collection view failed for {}: {}".format(key, exc), flush=True)
