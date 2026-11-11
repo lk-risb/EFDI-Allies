@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.org/schemas/json/meteolt_forecast.schema.json",
+  "$id": "urn:efdi:schema:json:meteolt_forecast.schema.json",
   "title": "meteo.lt forecast point",
   "description": "Published BY bridges/meteolt_forecast_bridge.py to {TOPIC_ROOT}/env/weather/station/meteolt/forecast/{place}/tracks/v1, one publisher per configured place, polled from api.meteo.lt's nearest future forecast timestamp.",
   "x-efdi-topic": "{TOPIC_ROOT}/env/weather/station/meteolt/forecast/{place}/tracks/v1",

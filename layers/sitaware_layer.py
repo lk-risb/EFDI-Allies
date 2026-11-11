@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import zenoh
 from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
-from layers import nffi_layer, sitaware_profile
+from layers import nffi_layer, radar_marker, sitaware_profile
 from layers.tak_layer import (
     TwinSuppressions,
     _build_remarks,
@@ -895,8 +895,11 @@ def track_to_nvg_item(
 
 
 MAX_ZENOH_PAYLOAD = 1_000_000
+# A radar's site marker outlives a silent radar: the decoder sends one status per rotation and repeats nothing, so the lifetime is ours.
+RADAR_STALE_S = float(os.environ.get("SITAWARE_RADAR_STALE_S", "604800") or 604800)
 _TOPIC_STALE_S = {
     "env/weather/station/**": 7200.0,
+    "land/**/neutral/radar/**": RADAR_STALE_S,
 }
 _HQ_SYMBOL_SCHEME = "2525b"
 _ACCESS_LOG_INTERVAL_S = 60.0
@@ -904,6 +907,37 @@ _ACCESS_LOG_INTERVAL_S = 60.0
 
 def _env_true(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+_radar_markers = radar_marker.RadarMarkers()   # beam timing of the radars on the fabric (north marker, rotation period)
+_BEAM_STYLE = "stroke:#004990;stroke-opacity:1;stroke-width:2;fill:none"
+
+
+def _beam_elements(shown_uids: set, now: float | None = None) -> list:
+    """The beam of every radar whose marker is in the feed, as an NVG line from the site to its range, at the angle the beam has NOW.
+    SitaWare pulls this feed, so it sees the beam where it was at each fetch: how smoothly it moves is its own import interval."""
+    out = []
+    for status, azimuth, _rotation in _radar_markers.beams(now):
+        uid = _uid(status)
+        try:
+            lat, lon = math.radians(float(status["lat_deg"])), math.radians(float(status["lon_deg"]))
+            reach = min(float(status["radar_range_m"]), 1_000_000.0) / 6_371_000.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if uid not in shown_uids or reach <= 0:
+            continue                                     # no marker in the feed (expired, withheld, not released): no beam either
+        bearing = math.radians(azimuth)
+        end_lat = math.asin(math.sin(lat) * math.cos(reach) + math.cos(lat) * math.sin(reach) * math.cos(bearing))
+        end_lon = lon + math.atan2(math.sin(bearing) * math.sin(reach) * math.cos(lat), math.cos(reach) - math.sin(lat) * math.sin(end_lat))
+        attrs = {
+            "uri": "urn:efdi:" + urllib.parse.quote(uid + "-beam", safe="-._~"),
+            "label": "{} BEAM {:.0f}".format(status.get("sensor_name") or "RADAR", azimuth),
+            "points": "{:.6f},{:.6f} {:.6f},{:.6f}".format(math.degrees(lon), math.degrees(lat), math.degrees(end_lon), math.degrees(end_lat)),
+        }
+        if os.environ.get("NVG_SHAPE_STYLE_ENABLE", "1") not in {"0", "false", "no"}:
+            attrs["style"] = _BEAM_STYLE
+        out.append(ET.Element("{%s}polyline" % NVG_NS, attrs))
+    return out
 
 
 class NVGFeedCache:
@@ -980,6 +1014,9 @@ class NVGFeedCache:
             for child in item_root:
                 root.append(child)
                 count += 1
+        for beam in _beam_elements({uid for uid, _ in snapshot}):
+            root.append(beam)
+            count += 1
         body = b'<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(
             root, encoding="utf-8"
         )
@@ -1221,6 +1258,10 @@ def make_handler(
         if _left_out_of_nvg(track):
             cache.remove(track)
             return
+        if track.get("sensor_type") == "radar" and track.get("sac") is not None:
+            track = _radar_markers.update(track)    # beam timing for the feed; online_since and a moving site's speed/course for the marker
+            if track.get("msg_type") not in (None, "north_marker"):
+                return                              # a sector crossing only re-synchronises the beam
         if _is_unfused_sensor_track(track, str(sample.key_expr)):
             return
         if track.get("_delete"):

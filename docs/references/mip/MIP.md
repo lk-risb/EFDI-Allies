@@ -13,5 +13,5 @@ comes from this vocabulary.
 
 See the parent EFDI project's `docs/references/mip/MIP.md` for the full
 source (NC3A's STANAG 4778 "Metadata Binding" XSD, found among real
-INT-CORE deployment mapping data) and the three-field correspondence to
+deployment mapping data of a NATO integration platform) and the three-field correspondence to
 NFFI's `secPolicyName`/`secClassification`/`secCategory` attributes.

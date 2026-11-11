@@ -1,5 +1,5 @@
-"""Generate the protobuf bindings on first use (they are not committed) into a build directory that joins the `protocols` and `sapient_msg` packages,
-and put the repo root on the path. Needs grpcio-tools (or protoc)."""
+"""Generate the protobuf bindings on first use (they are not committed) into generated/, which protocols/__init__.py joins to the `protocols`
+package, and put the repo root, control/ and generated/ on the path. Needs grpcio-tools (or protoc)."""
 
 import pathlib
 import shutil
@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BUILD = ROOT / ".build-protobuf"
+BUILD = ROOT / "generated"        # where protocols/__init__.py looks for the bindings, as in EFDI-Core (compose/generated)
 
 
 def _protoc():
@@ -28,7 +28,5 @@ def pytest_configure(config):
         vendor = ROOT / "protocols" / "vendors" / "sapient"
         flex = sorted(str(p.relative_to(vendor)) for p in (vendor / "sapient_msg").rglob("*.proto"))
         subprocess.run(_protoc() + ["-I", str(vendor), "--python_out=" + str(BUILD)] + flex, check=False, capture_output=True, cwd=vendor)
+    sys.path.insert(0, str(ROOT / "control"))
     sys.path.insert(0, str(BUILD))
-    # `protocols` is a namespace package: the generated half joins the source half
-    import importlib
-    importlib.invalidate_caches()

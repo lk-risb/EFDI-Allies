@@ -1,34 +1,26 @@
 #!/usr/bin/env python3
-"""STANAG protocol translators — Zenoh <-> NATO STANAG interfaces.
+"""STANAG protocol codecs: NATO STANAG interfaces <-> track records.
 
 One file per the repo's protocol convention: every STANAG variant EFDI speaks
-lives here. Each variant is a fully self-contained, prefix-namespaced section
-(own make_config/helpers, no shared state between sections) — the same
-isolation-over-DRY convention as protocols/vendors/asterix/cat.py. Select
-which one to run with --proto {4586,4607,4609,5516}.
+lives here, each a prefix-namespaced section with its decoder and encoder.
+The file is pure: bytes in, tracks out. It opens no session, socket or key;
+translator/ does all I/O, from the route files beside this one
+(stanag_4586/4607/4609/5516.route.json), which pick the variant through the
+`variant` option handed to new_decoder().
 
-  --proto 4586  STANAG 4586 UAS VSM/CUCS telemetry     (TCP/UDP -> Zenoh)
-  --proto 4607  STANAG 4607 / NATO GMTI ground radar    (Zenoh raw -> tracks)
-  --proto 4609  STANAG 4609 / MISB KLV video metadata   (Zenoh raw -> tracks)
-  --proto 5516  STANAG 5516 / Link 16 JREAP-C           (UDP -> Zenoh)
+  4586  STANAG 4586 UAS VSM/CUCS telemetry   (stream of frames; keepalive)
+  4607  STANAG 4607 / NATO GMTI ground radar  (one packet per message)
+  4609  STANAG 4609 / MISB KLV video metadata (one KLV packet per message)
+  5516  STANAG 5516 / Link 16 JREAP-C         (one PDU per message)
 
 Run:
-  venv/bin/python3 protocols/vendors/stanag/stanag.py --proto 4586 --host 192.168.1.50 --port 4586
-  venv/bin/python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
-  venv/bin/python3 protocols/vendors/stanag/stanag.py --proto 4609 --zenoh-raw
-  venv/bin/python3 protocols/vendors/stanag/stanag.py --proto 5516 --port 3010 --verbose
+  venv/bin/python3 translator/main.py stanag4586 | stanag4607 | stanag4609 | stanag5516
 """
 
 from __future__ import annotations
 
-import sys
-
-from namespace_prefix import topic_root
-from protocols.gateway import ZError, open_session, publish_dual, publish_native, subscribe
-from protocols.track_views import native_topic, semantic_topic
-from protocols.vendors.random.proto.stanag_pb2 import (
-    Stanag4586Track, Stanag4607Track, Stanag4609Track, Stanag5516Track)
-
+import struct
+import time
 
 # ============================================================================
 # STANAG 4586 — UAS VSM/CUCS telemetry
@@ -59,29 +51,10 @@ from protocols.vendors.random.proto.stanag_pb2 import (
 # 4586 editions (2, 3, 4). Verify against the documentation for your specific
 # UAV ground station before connecting to live equipment.
 #
-# Config (compose/.env):
-#   STANAG4586_HOST=     VSM hostname/IP
-#   STANAG4586_PORT=4586 VSM port (STANAG-assigned: 4586)
+# Config is the route's (stanag_4586.route.json): STANAG4586_HOST / STANAG4586_PORT (the VSM), STANAG4586_PROFILE.
 # ============================================================================
 
-import argparse
-import json
-import os
-import socket
-import struct
-import threading
-import time
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:                       # only for the quoted "zenoh.Session" annotations below
-    import zenoh
-
-_4586_TOPIC_ROOT  = topic_root()
-
-_4586_RECONNECT_S   = 10
 _4586_HEARTBEAT_S   = 5
-_4586_TOPIC_UAV_OUT = "{}/air/stanag_4586/telemetry/civ/aircraft".format(_4586_TOPIC_ROOT)
-_4586_ZENOH_RETRY_S = 5
 
 # Historical deployment constants. They are not asserted to be universal.
 _4586_MSG_VSM_HEARTBEAT  = 0x4001
@@ -93,10 +66,9 @@ _4586_MAX_FRAME_BYTES = 1_048_576
 _4586_SUPPORTED_PROFILE = "legacy_ed3_approx"
 
 
-def _4586_require_profile() -> None:
-    profile = os.environ.get("STANAG4586_PROFILE", "").strip()
-    if profile != _4586_SUPPORTED_PROFILE:
-        raise SystemExit(
+def _4586_require_profile(profile: str) -> None:
+    if (profile or "").strip() != _4586_SUPPORTED_PROFILE:
+        raise ValueError(
             "STANAG 4586 wire layouts are edition/VSM-profile specific. "
             "Set STANAG4586_PROFILE={} only after validating this legacy layout "
             "against the deployed VSM ICD.".format(_4586_SUPPORTED_PROFILE)
@@ -112,31 +84,6 @@ def _4586_build_cucs_heartbeat(instance: int = 1) -> bytes:
     # Historical body: CUCS ID (uint16), timestamp (uint32), capabilities (uint8).
     body = struct.pack("<HIB", instance, int(time.time()) & 0xFFFFFFFF, 0x01)
     return _4586_build_header(_4586_MSG_CUCS_HEARTBEAT, len(body)) + body
-
-
-def _4586_recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("VSM connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _4586_recv_message(sock: socket.socket) -> tuple[int, int, bytes]:
-    """Read one STANAG 4586 message. Returns (msg_type, instance, body)."""
-    hdr = _4586_recv_exact(sock, _4586_HEADER_SIZE)
-    msg_type, total_size, instance = struct.unpack("<HHH", hdr)
-    if total_size < _4586_HEADER_SIZE:
-        raise ValueError(f"invalid STANAG 4586 message size: {total_size}")
-    if total_size > _4586_MAX_FRAME_BYTES:
-        raise ValueError(f"STANAG 4586 message exceeds {_4586_MAX_FRAME_BYTES} bytes")
-    body_size = total_size - _4586_HEADER_SIZE
-    body = _4586_recv_exact(sock, body_size) if body_size > 0 else b""
-    return msg_type, instance, body
 
 
 def _4586_decode_vehicle_state(body: bytes, instance: int) -> dict | None:
@@ -190,50 +137,24 @@ def _4586_decode_vehicle_state(body: bytes, instance: int) -> dict | None:
     return track
 
 
-def _4586_heartbeat_loop(sock: socket.socket, stop_evt: threading.Event):
-    while not stop_evt.wait(_4586_HEARTBEAT_S):
-        try:
-            sock.sendall(_4586_build_cucs_heartbeat())
-        except OSError:
-            break
-
-
-def _4586_run_session(host: str, port: int, session: "zenoh.Session", verbose: bool):
-    sock = socket.create_connection((host, port), timeout=10)
-    print("STANAG 4586 connected to {}:{}".format(host, port), flush=True)
-
-    stop_evt = threading.Event()
-    hb_thread = threading.Thread(target=_4586_heartbeat_loop,
-                                 args=(sock, stop_evt), daemon=True)
-    hb_thread.start()
-
+def _4586_encode_vehicle_state(track: dict, instance: int | None = None) -> bytes | None:
+    """One MSG_VEHICLE_STATE message (header + body), the reverse of `_4586_decode_vehicle_state` for the same legacy layout: latitude, longitude, altitude
+    MSL, altitude AGL, heading, ground speed, vertical speed as float64 and, when `fuel_pct` is given, the fuel float32. `alt_agl_m`, `heading_deg`, `speed_ms` and
+    `vertical_rate_ms` are written as 0 when absent (the layout has no 'missing' marker). None for a position outside range or without an altitude."""
     try:
-        while True:
-            msg_type, instance, body = _4586_recv_message(sock)
-
-            if msg_type == _4586_MSG_VSM_HEARTBEAT:
-                if verbose:
-                    print("VSM heartbeat instance={}".format(instance), flush=True)
-
-            elif msg_type == _4586_MSG_VEHICLE_STATE:
-                track = _4586_decode_vehicle_state(body, instance)
-                if track:
-                    publish_dual(session, _4586_TOPIC_UAV_OUT, track, Stanag4586Track)
-                    if verbose:
-                        print("STANAG4586 UAV{} lat={} lon={} alt={:.0f}m spd={:.1f}m/s".format(
-                            instance,
-                            round(track["lat_deg"], 4),
-                            round(track["lon_deg"], 4),
-                            track.get("alt_m", 0),
-                            track.get("speed_ms", 0)), flush=True)
-
-            elif verbose:
-                print("STANAG4586 msg 0x{:04x} len={} instance={}".format(
-                    msg_type, len(body), instance), flush=True)
-
-    finally:
-        stop_evt.set()
-        sock.close()
+        lat, lon, alt = float(track["lat_deg"]), float(track["lon_deg"]), float(track.get("alt_m", track.get("geo_alt_m")))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    number = int(instance if instance is not None else track.get("vsm_instance", 1))
+    if not 0 <= number <= 0xFFFF:
+        return None
+    body = struct.pack("<ddddddd", lat, lon, alt, float(track.get("alt_agl_m", 0.0)), float(track.get("heading_deg", 0.0)) % 360,
+                       float(track.get("speed_ms", 0.0)), float(track.get("vertical_rate_ms", 0.0)))
+    if track.get("fuel_pct") is not None:
+        body += struct.pack("<f", float(track["fuel_pct"]) / 100.0) + b"\x00"
+    return _4586_build_header(_4586_MSG_VEHICLE_STATE, len(body), number) + body
 
 
 def _4586_recv_message_from_bytes(frame: bytes) -> tuple[int, int, bytes]:
@@ -245,91 +166,42 @@ def _4586_recv_message_from_bytes(frame: bytes) -> tuple[int, int, bytes]:
     return msg_type, instance, frame[_4586_HEADER_SIZE:]
 
 
-def _4586_run(args):
-    _4586_require_profile()
-    if args.zenoh_raw:
-        return _4586_run_zenoh_raw(args)
-    while True:
-        try:
-            session = open_session()
+def _4586_split_frames(buffer: bytearray) -> list[bytes]:
+    """Take the complete frames off a byte stream (resynchronising one byte at a time on an impossible length)."""
+    frames = []
+    while len(buffer) >= _4586_HEADER_SIZE:
+        total_size = struct.unpack_from("<H", buffer, 2)[0]
+        if total_size < _4586_HEADER_SIZE or total_size > _4586_MAX_FRAME_BYTES:
+            del buffer[0]
+            continue
+        if len(buffer) < total_size:
             break
-        except ZError as exc:
-            print("STANAG4586 Zenoh connect failed: {} — retry in {}s".format(exc, _4586_ZENOH_RETRY_S), flush=True)
-            time.sleep(_4586_ZENOH_RETRY_S)
-    print("STANAG 4586 layer started", flush=True)
-    print("  VSM: {}:{}".format(args.host, args.port), flush=True)
-    print("  Profile: {} (deployment-validated opt-in required)".format(_4586_SUPPORTED_PROFILE), flush=True)
-
-    while True:
-        try:
-            _4586_run_session(args.host, args.port, session, args.verbose)
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            print("STANAG4586 error: {} — retry in {}s".format(exc, _4586_RECONNECT_S), flush=True)
-            time.sleep(_4586_RECONNECT_S)
-
-    session.close()
+        frames.append(bytes(buffer[:total_size]))
+        del buffer[:total_size]
+    return frames
 
 
-def _4586_run_zenoh_raw(args):
-    """Decode complete or concatenated Ed.3 frames from a Zenoh raw topic."""
-    while True:
-        try:
-            session = open_session()
-            break
-        except ZError as exc:
-            print("STANAG4586 raw Zenoh connect failed: {} — retry in {}s".format(exc, _4586_ZENOH_RETRY_S), flush=True)
-            time.sleep(_4586_ZENOH_RETRY_S)
-    topic = args.raw_topic or _4586_TOPIC_ROOT + "/raw/stanag_4586/**"
-    buffer = bytearray()
+class _4586_Decoder:
+    """One VSM stream. The profile is an explicit opt-in (see the section comment); without it the route does not start."""
 
-    def on_sample(sample):
-        try:
-            data = sample.payload.to_bytes() if hasattr(sample.payload, "to_bytes") else bytes(sample.payload)
-            buffer.extend(data)
-            while len(buffer) >= _4586_HEADER_SIZE:
-                total_size = struct.unpack_from("<H", buffer, 2)[0]
-                if total_size < _4586_HEADER_SIZE or total_size > _4586_MAX_FRAME_BYTES:
-                    del buffer[0]
-                    continue
-                if len(buffer) < total_size:
-                    break
-                msg_type, _instance, body = _4586_recv_message_from_bytes(bytes(buffer[:total_size]))
-                del buffer[:total_size]
-                if msg_type == _4586_MSG_VEHICLE_STATE:
-                    track = _4586_decode_vehicle_state(body, _instance)
-                    if track:
-                        publish_dual(session, _4586_TOPIC_UAV_OUT, track, Stanag4586Track)
-        except Exception as exc:
-            print("STANAG4586 raw decode error:", exc, flush=True)
+    keepalive_s = _4586_HEARTBEAT_S
+    encode = staticmethod(_4586_encode_vehicle_state)
 
-    subscriber = subscribe(session, topic, on_sample)
-    print("STANAG4586 Zenoh raw translator subscribed to {}".format(topic), flush=True)
-    try:
-        while True:
-            time.sleep(60)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        subscriber.undeclare()
-        session.close()
+    def __init__(self, options: dict) -> None:
+        _4586_require_profile(options.get("profile", ""))
 
+    split_frames = staticmethod(_4586_split_frames)
 
-def _4586_main():
-    ap = argparse.ArgumentParser(description="STANAG 4586 CUCS -> Zenoh bridge")
-    ap.add_argument("--host", default=os.environ.get("STANAG4586_HOST", ""),
-                    help="VSM hostname or IP")
-    ap.add_argument("--port", type=int,
-                    default=int(os.environ.get("STANAG4586_PORT", "4586")))
-    ap.add_argument("--verbose", "-v", action="store_true")
-    ap.add_argument("--zenoh-raw", action="store_true",
-                    help="decode bytes from .../raw/stanag_4586/** instead of opening VSM TCP")
-    ap.add_argument("--raw-topic", default=os.environ.get("STANAG4586_RAW_TOPIC", ""))
-    args = ap.parse_args()
-    if not args.host and not args.zenoh_raw:
-        raise SystemExit("Set STANAG4586_HOST in .env or pass --host")
-    _4586_run(args)
+    def keepalive(self) -> bytes:
+        """What a CUCS sends the VSM every keepalive_s seconds to keep the connection."""
+        return _4586_build_cucs_heartbeat()
+
+    def decode(self, frame: bytes, origin: str) -> list:
+        msg_type, instance, body = _4586_recv_message_from_bytes(frame)
+        if msg_type != _4586_MSG_VEHICLE_STATE:
+            return []                                    # heartbeats and messages this profile does not read
+        track = _4586_decode_vehicle_state(body, instance)
+        return [(track, {})] if track else []
 
 
 # ============================================================================
@@ -363,10 +235,6 @@ def _4586_main():
 # A track's lat_deg/lon_deg is only ever set from the absolute Hi-Res
 # Latitude/Longitude fields, which do have a confirmed formula.
 # ============================================================================
-
-_4607_TOPIC_ROOT = topic_root()
-_4607_TRACK_TOPIC = "{}/land/stanag_4607/gmti/neutral/vehicle".format(_4607_TOPIC_ROOT)
-_4607_RECONNECT_S = float(os.environ.get("STANAG4607_RECONNECT_S", "10"))
 
 _4607_MISSION_SEGMENT = 1
 _4607_DWELL_SEGMENT = 2
@@ -681,6 +549,68 @@ def _4607_decode_dwell(data: bytes, pos: int) -> tuple[dict, list[dict], int]:
     return dwell, targets, pos
 
 
+def _4607_text(value, width: int) -> bytes:
+    text = str(value if value is not None else "")
+    if len(text) > width or not text.isascii():
+        raise ValueError("text does not fit {} ASCII characters".format(width))
+    return text.ljust(width).encode("ascii")
+
+
+def _4607_enc_sa32(deg: float) -> bytes:
+    return struct.pack(">i", round(deg / 45.0 * (1 << 30)))
+
+
+def _4607_enc_ba32(deg: float) -> bytes:
+    return struct.pack(">I", round((deg % 360.0) / 90.0 * (1 << 30)) & 0xFFFFFFFF)
+
+
+def _4607_encode_packet(header: dict, dwell: dict, targets: list[dict]) -> bytes | None:
+    """One STANAG 4607 packet: the 32-byte header and one Dwell segment with its target reports, the reverse of `_4607_decode_packet` for those parts.
+    The dwell takes the keys `_4607_decode_dwell` produces (mandatory: revisit_index, dwell_index, dwell_time_s, sensor_lat/lon/alt, dwell area centre and
+    extents; the optional existence-mask items are not written). A target report field is written when every target has it: target_report_index, lat_deg,
+    lon_deg, height_m, radial_velocity_ms, snr_db, target_classification_code, target_class_probability_pct, radar_cross_section_dbsm. None when a value does
+    not fit (a text too long, a number out of range)."""
+    try:
+        mask = 0
+        fields = (("index", "target_report_index"), ("lat", "lat_deg"), ("lon", "lon_deg"), ("height", "height_m"), ("radial", "radial_velocity_ms"),
+                  ("snr", "snr_db"), ("classification", "target_classification_code"), ("prob", "target_class_probability_pct"), ("section", "radar_cross_section_dbsm"))
+        used = [(bit, key) for bit, key in fields if targets and all(t.get(key) is not None for t in targets)]
+        for bit, _ in used:
+            mask |= 1 << _4607_D32[bit]
+        body = bytearray(mask.to_bytes(8, "big"))
+        body += struct.pack(">hHBH", int(dwell.get("revisit_index", 0)), int(dwell["dwell_index"]), 1 if dwell.get("last_dwell_of_revisit") else 0, len(targets))
+        body += struct.pack(">I", round(float(dwell["dwell_time_s"]) * 1000))
+        body += _4607_enc_sa32(float(dwell["sensor_lat_deg"])) + _4607_enc_ba32(float(dwell["sensor_lon_deg"]))
+        body += struct.pack(">i", round(float(dwell["sensor_alt_m"]) * 100))
+        body += _4607_enc_sa32(float(dwell["dwell_area_center_lat_deg"])) + _4607_enc_ba32(float(dwell["dwell_area_center_lon_deg"]))
+        body += struct.pack(">HH", round(float(dwell["dwell_area_range_half_extent_km"]) * 128), round(float(dwell["dwell_area_angle_half_extent_deg"]) / 90.0 * (1 << 14)))
+        for target in targets:
+            for bit, key in used:
+                value = target[key]
+                if bit == "index":
+                    body += struct.pack(">H", int(value))
+                elif bit == "lat":
+                    body += _4607_enc_sa32(float(value))
+                elif bit == "lon":
+                    body += _4607_enc_ba32(float(value))
+                elif bit == "height":
+                    body += struct.pack(">h", int(round(float(value))))
+                elif bit == "radial":
+                    body += struct.pack(">h", round(float(value) * 100))
+                elif bit in ("snr", "section"):
+                    body += struct.pack(">b", int(value))
+                else:                                            # classification code, probability
+                    body += struct.pack(">B", int(value))
+        segment = bytes([_4607_DWELL_SEGMENT]) + struct.pack(">I", len(body) + 5) + bytes(body)
+        head = (_4607_text(header.get("edition", "3"), 1) + _4607_text(header.get("version", "0"), 1) + struct.pack(">I", 32 + len(segment))
+                + _4607_text(header.get("nationality", ""), 2) + bytes([int(header.get("security_classification", 0))]) + _4607_text(header.get("security_system", ""), 2)
+                + struct.pack(">H", int(header.get("security_code", 0))) + bytes([int(header.get("exercise_indicator", 0))]) + _4607_text(header.get("platform_id", ""), 10)
+                + struct.pack(">II", int(header.get("mission_id", 0)), int(header.get("job_id", 0))))
+    except (KeyError, ValueError, TypeError, OverflowError, struct.error):
+        return None
+    return head + segment
+
+
 def _4607_decode_packet(data: bytes) -> tuple[dict, list[dict]] | None:
     """Returns (packet header dict, list of NormalizedTrack-shaped dicts) or
     None if the buffer is too short to even hold a header."""
@@ -709,9 +639,23 @@ def _4607_decode_packet(data: bytes) -> tuple[dict, list[dict]] | None:
                 track = {
                     "_ts": time.time(),
                     "_src": "STANAG 4607",
-                    "uid": "stanag4607-{}-{}".format(
-                        header["job_id"], report.get("target_report_index", len(tracks))),
+                    # target_report_index is only unique WITHIN one dwell
+                    # (it resets each dwell — the base 4607 dwell segment
+                    # has no persistent per-target track ID at all, unlike
+                    # STANAG 4586's or a radar decoder's own stable IDs).
+                    # Without dwell_index in the key, two unrelated targets
+                    # in two different dwells that land on the same index
+                    # collide onto one uid — a map marker jumping between
+                    # them, same failure class as the aartos antenna-site
+                    # uid-churn bug. This does NOT correlate the same
+                    # physical target across dwells (4607 alone can't); it
+                    # only guarantees two different reports never share a
+                    # uid, which is the part that was actually broken.
+                    "uid": "stanag4607-{}-{}-{}".format(
+                        header["job_id"], dwell["dwell_index"],
+                        report.get("target_report_index", len(tracks))),
                     "job_id": header["job_id"],
+                    "dwell_index": dwell["dwell_index"],
                     "dwell_time_s": dwell["dwell_time_s"],
                     "sensor_lat_deg": dwell["sensor_lat_deg"],
                     "sensor_lon_deg": dwell["sensor_lon_deg"],
@@ -723,62 +667,27 @@ def _4607_decode_packet(data: bytes) -> tuple[dict, list[dict]] | None:
     return header, tracks
 
 
-def _4607_run(args):
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("STANAG4607 Zenoh connect failed: {} — retry in {}s".format(exc, _4607_RECONNECT_S), flush=True)
-            time.sleep(_4607_RECONNECT_S)
+class _4607_Decoder:
+    encode = staticmethod(_4607_encode_packet)
 
-    topic = args.raw_topic or "{}/raw/stanag_4607/**".format(_4607_TOPIC_ROOT)
+    def __init__(self, options: dict) -> None:
+        pass
 
-    def on_sample(sample):
-        data = sample.payload.to_bytes() if hasattr(sample.payload, "to_bytes") else bytes(sample.payload)
+    def decode(self, data: bytes, origin: str) -> list:
+        """One GMTI packet -> its target reports that carry an absolute position."""
         try:
             result = _4607_decode_packet(data)
-        except (struct.error, IndexError, ValueError) as exc:
-            print("STANAG4607 decode error: {}".format(exc), flush=True)
-            return
+        except (struct.error, IndexError, ValueError):
+            return []
         if result is None:
-            return
-        _header, tracks = result
-        for track in tracks:
-            if "lat_deg" in track and "lon_deg" in track:
-                publish_dual(session, _4607_TRACK_TOPIC, track, Stanag4607Track, wrapper_field="track")
-            if args.verbose:
-                print("STANAG4607 target job={} idx={} lat={} lon={}".format(
-                    track.get("job_id"), track.get("target_report_index"),
-                    track.get("lat_deg"), track.get("lon_deg")), flush=True)
-
-    subscriber = subscribe(session, topic, on_sample)
-    print("STANAG 4607 GMTI decoder started, subscribed to {}".format(topic), flush=True)
-    try:
-        while True:
-            time.sleep(60)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        subscriber.undeclare()
-        session.close()
-
-
-def _4607_main():
-    parser = argparse.ArgumentParser(description="STANAG 4607 GMTI decoder — Zenoh raw -> tracks")
-    parser.add_argument("--zenoh-raw", action="store_true",
-                        help="decode packets from .../raw/stanag_4607/** (default and only mode)")
-    parser.add_argument("--raw-topic", default=os.environ.get("STANAG4607_RAW_TOPIC", ""),
-                        help="override the raw packet subscription key expression")
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    _4607_run(args)
+            return []
+        return [(track, {}) for track in result[1] if "lat_deg" in track and "lon_deg" in track]
 
 
 # ============================================================================
 # STANAG 4609 — MISB KLV video metadata
 #
-# Subscribes to the raw MISB KLV packets that bridges/4609_bridge.py ingests
+# Subscribes to the raw MISB KLV packets that bridges/vendors/milspec/4609_bridge.py ingests
 # from the SRT/MPEG-TS transport, decodes a small, safe subset of common MISB
 # ST 0601 fields, and publishes positioned frames as canonical tracks
 # (SAPIENT / JSON / protobuf views). SRT/ffmpeg ingest is the bridge's job;
@@ -791,23 +700,18 @@ def _4607_main():
 # - non-positioned KLV carries no canonical track: its bytes already live on
 #   the fabric via the ingress bridge, so the decoder stays silent
 #
-# Config (compose/.env):
-#   STANAG4609_SOURCE=optional-stream-name  # ingress source tag (contact identity)
+# Config is the route's (stanag_4609.route.json): STANAG4609_SOURCE, the stream name when the raw key carries none.
 # ============================================================================
 
 import base64
-import queue  # noqa: F401 — kept for parity with historical imports; unused directly
 from datetime import datetime, timezone
 
-_4609_TOPIC_ROOT = topic_root()
-_4609_SOURCE     = os.environ.get("STANAG4609_SOURCE", "stanag_4609").strip() or "stanag_4609"
-_4609_RECONNECT_S = float(os.environ.get("STANAG4609_RECONNECT_S", "10"))
-_4609_READ_CHUNK  = int(os.environ.get("STANAG4609_READ_CHUNK", "65536"))
-_4609_MAX_KLV_BYTES = int(os.environ.get("STANAG4609_MAX_KLV_BYTES", "1048576"))
+_4609_SOURCE     = "stanag_4609"
+_4609_READ_CHUNK  = 65536
+_4609_MAX_KLV_BYTES = 1048576
 
 _4609_KLV_PREFIX = b"\x06\x0E\x2B\x34"
 _4609_ST0601_LOCAL_SET_KEY = bytes.fromhex("060e2b34020b01010e01030101000000")
-_4609_TRACK_TOPIC = "{}/air/stanag_4609/camera/unknown/uav".format(_4609_TOPIC_ROOT)
 
 
 def _4609_decode_ber(data: bytes) -> tuple[int, int]:
@@ -852,6 +756,70 @@ def _4609_encode_ber(value: int) -> bytes:
         return bytes((value,))
     raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
     return bytes((0x80 | len(raw),)) + raw
+
+
+def _4609_encode_unsigned(value: float, minimum: float, maximum: float, size: int) -> bytes:
+    """The reverse of _4609_decode_unsigned: a value in [minimum, maximum] as `size` bytes (MISB linear mapping)."""
+    if not minimum <= value <= maximum:
+        raise ValueError("value outside the range of the MISB item")
+    scale = (1 << (8 * size)) - 1
+    return round((value - minimum) / (maximum - minimum) * scale).to_bytes(size, "big")
+
+
+def _4609_encode_signed(value: float, minimum: float, maximum: float, size: int) -> bytes:
+    """The reverse of _4609_decode_signed: the most-negative code word is MISB's error indicator and is never produced."""
+    if not minimum <= value <= maximum:
+        raise ValueError("value outside the range of the MISB item")
+    max_raw = (1 << (8 * size - 1)) - 1
+    return (round((value - minimum) / (maximum - minimum) * 2 * max_raw) - max_raw).to_bytes(size, "big", signed=True)
+
+
+def _4609_st0601_checksum(packet_without_checksum_value: bytes) -> int:
+    """The ST 0601 running 16-bit checksum over the key, length and local set up to and including the checksum item's tag and length."""
+    total = 0
+    for index, byte in enumerate(packet_without_checksum_value):
+        total = (total + (byte << (8 * ((index + 1) % 2)))) & 0xFFFF
+    return total
+
+
+_4609_ST0601_FIELDS = (            # (tag, decoded key, kind, minimum, maximum)
+    (2, "timestamp_us", "u64", 0, 0),
+    (5, "platform_heading_deg", "u16", 0.0, 360.0),
+    (13, "sensor_lat_deg", "s32", -90.0, 90.0),
+    (14, "sensor_lon_deg", "s32", -180.0, 180.0),
+    (15, "sensor_alt_m", "u16", -900.0, 19_000.0),
+    (18, "sensor_relative_azimuth_deg", "u32", 0.0, 360.0),
+    (19, "sensor_relative_elevation_deg", "s32", -180.0, 180.0),
+    (23, "frame_center_lat_deg", "s32", -90.0, 90.0),
+    (24, "frame_center_lon_deg", "s32", -180.0, 180.0),
+    (25, "frame_center_alt_m", "u16", -900.0, 19_000.0),
+)
+
+
+def _4609_encode_st0601(fields: dict) -> bytes | None:
+    """One complete ST 0601 KLV packet (universal key, BER length, local set, checksum) from the keys `_4609_decode_st0601` produces; the reverse of
+    parse + decode. Tags it does not know come back from `raw_tags_hex`. None when a value is outside its MISB range or a raw tag is not hex."""
+    local = bytearray()
+    try:
+        for tag, key, kind, minimum, maximum in _4609_ST0601_FIELDS:
+            value = fields.get(key)
+            if value is None:
+                continue
+            raw = (int(value).to_bytes(8, "big") if kind == "u64" else _4609_encode_unsigned(float(value), minimum, maximum, int(kind[1:]) // 8) if kind[0] == "u"
+                   else _4609_encode_signed(float(value), minimum, maximum, int(kind[1:]) // 8))
+            local += bytes([tag]) + _4609_encode_ber(len(raw)) + raw
+        for tag, hexed in sorted((fields.get("raw_tags_hex") or {}).items(), key=lambda item: int(item[0])):
+            if int(tag) in (1,) or int(tag) >= 128:
+                continue                                         # the checksum is recomputed; multi-byte tags are not written
+            raw = bytes.fromhex(hexed)
+            local += bytes([int(tag)]) + _4609_encode_ber(len(raw)) + raw
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not local:
+        return None
+    body_len = len(local) + 4                                    # the checksum item: tag 1, length 2, two value bytes
+    head = _4609_ST0601_LOCAL_SET_KEY + _4609_encode_ber(body_len) + bytes(local) + b"\x01\x02"
+    return head + _4609_st0601_checksum(head).to_bytes(2, "big")
 
 
 def _4609_decode_ber_oid(data: bytes, pos: int) -> tuple[int, int]:
@@ -1016,12 +984,11 @@ def _4609_split_klv_packet(packet: bytes) -> tuple[bytes, bytes] | None:
     return key, packet[16 + len_size:total_len]
 
 
-def _4609_publish_packet(session, packet_index, key, value, verbose, stream_id, source):
-    """Decode one raw KLV packet; publish a track only if it carries a position.
+def _4609_track(packet_index: int, key: bytes, value: bytes, stream_id: str, source: str) -> dict | None:
+    """One raw KLV packet -> a track, only if it carries a position.
 
-    Non-positioned KLV produces no canonical output — its exact bytes already
-    live on the fabric (the ingress bridge put them there), so re-publishing
-    here would only echo into this decoder's own raw subscription.
+    Non-positioned KLV produces no canonical output: its exact bytes already
+    live on the fabric (the ingress bridge put them there).
     """
     raw_packet = key + _4609_encode_ber(len(value)) + value
     payload = {
@@ -1054,73 +1021,31 @@ def _4609_publish_packet(session, packet_index, key, value, verbose, stream_id, 
         if altitude is not None: payload["geo_alt_m"] = altitude
 
     if "lat_deg" not in payload or "lon_deg" not in payload:
-        return
-
-    # A positioned frame is a track, so it leaves on the object key in every
-    # view — SAPIENT, JSON and the per-protocol protobuf — exactly like the
-    # other decoders. The stream is the object: its identity is the ingress
-    # source tag, so successive frames update one contact instead of spawning
-    # a new key each frame.
+        return None
+    # The stream is the object: its identity is the ingress source tag, so
+    # successive frames update one contact instead of spawning a new key each frame.
     payload["uid"] = stream_id
-    obj_key = semantic_topic(_4609_TRACK_TOPIC, payload)
-    publish_dual(session, _4609_TRACK_TOPIC, payload, Stanag4609Track,
-                 wrapper_field="track")
-    # The exact KLV packet rides the /raw sibling of that same object key —
-    # it is not embedded in the protobuf, the RawEnvelope is its home.
-    publish_native(session, native_topic(obj_key), raw_packet, "stanag_4609",
-                   profile="misb-st0601")
-    if verbose:
-        print("STANAG4609 TRACK {} uid={} key={} len={}".format(
-            _4609_TRACK_TOPIC, stream_id, payload["klv_key"][:12], payload["klv_len"]), flush=True)
+    return payload
 
 
-def _4609_run(args):
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("STANAG4609 Zenoh connect failed: {} — retry in {}s".format(exc, _4609_RECONNECT_S), flush=True)
-            time.sleep(_4609_RECONNECT_S)
+class _4609_Decoder:
+    """One KLV feed. A positioned frame is a track on the object key in every view; the route also puts the exact packet on its raw sibling."""
 
-    topic = args.raw_topic or "{}/raw/stanag_4609/**".format(_4609_TOPIC_ROOT)
-    counter = {"i": 0}
+    encode = staticmethod(_4609_encode_st0601)
 
-    def on_sample(sample):
-        data = sample.payload.to_bytes() if hasattr(sample.payload, "to_bytes") else bytes(sample.payload)
+    def __init__(self, options: dict) -> None:
+        self.source = (options.get("source") or _4609_SOURCE).strip() or _4609_SOURCE
+        self.index = 0
+
+    def decode(self, data: bytes, origin: str) -> list:
         parsed = _4609_split_klv_packet(data)
         if parsed is None:
-            return
-        key, value = parsed
-        # Contact identity is the ingress source segment of the raw topic
-        # (…/raw/stanag_4609/<source>); fall back to the configured SOURCE.
-        source = str(sample.key_expr).rstrip("/").rsplit("/", 1)[-1] or _4609_SOURCE
-        _4609_publish_packet(session, counter["i"], key, value, args.verbose, source, source)
-        counter["i"] += 1
-
-    subscriber = subscribe(session, topic, on_sample)
-    print("STANAG 4609 KLV decoder started", flush=True)
-    print("  Raw   : {}".format(topic), flush=True)
-    print("  Track : {}".format(_4609_TRACK_TOPIC), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        subscriber.undeclare()
-        session.close()
-
-
-def _4609_main() -> None:
-    parser = argparse.ArgumentParser(description="STANAG 4609 KLV decoder — Zenoh raw -> tracks")
-    parser.add_argument("--zenoh-raw", action="store_true",
-                        help="decode KLV from .../raw/stanag_4609/** (default and only mode)")
-    parser.add_argument("--raw-topic", default=os.environ.get("STANAG4609_RAW_TOPIC", ""),
-                        help="override the raw KLV subscription key expression")
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    _4609_run(args)
+            return []
+        # Contact identity is the ingress source segment of the raw key; the configured source when the key carries none.
+        source = origin if origin and "/" not in origin and "*" not in origin else self.source
+        track = _4609_track(self.index, parsed[0], parsed[1], source, source)
+        self.index += 1
+        return [(track, {"event": "track"})] if track else []
 
 
 # Backward-compatible bare aliases (test_protocol_conformance.py conformance surface).
@@ -1163,23 +1088,15 @@ _encode_ber = _4609_encode_ber
 # an earlier edition (MIL-STD-6016C/D/E) verify the field offsets before
 # operational use — minor revisions moved some sub-fields.
 #
-# Zenoh topics published:
-#     air/stanag_5516/c2/friendly/aircraft/json/tracks   — J2.2 / J3.2 friend
-#     air/stanag_5516/c2/hostile/aircraft/json/tracks    — J3.2 hostile
-#     air/stanag_5516/c2/unknown/json/tracks             — J3.2 unknown
-#     sea/stanag_5516/c2/friendly/vessel/json/tracks     — J2.5 / J3.5 friend
-#     sea/stanag_5516/c2/hostile/vessel/json/tracks      — J3.5 hostile
-#     land/stanag_5516/c2/friendly/unit/json/tracks      — J3.7 friend
-#     land/stanag_5516/c2/hostile/unit/json/tracks       — J3.7 hostile
+# Output keys (stanag_5516.route.json: <root>/<domain>/stanag_5516/c2/<tail>, tail from the table below):
+#     air   friendly|hostile|neutral /aircraft, unknown        — J2.2 / J3.2
+#     sea   friendly|hostile|neutral|unknown /vessel           — J2.5 / J3.5
+#     land  friendly|hostile|neutral|unknown /unit             — J3.7
 #
-# Configuration (compose/.env):
-#     STANAG5516_PORT=3010           # JREAP-C UDP listen port (default: 3010)
-#     STANAG5516_TCP=0               # reserved; TCP requires a gateway framing ICD
+# Configuration is the route's: STANAG5516_PORT (JREAP-C UDP listen port, default 3010). TCP is not offered:
+# there is no verified JREAP-C stream framing/length ICD.
 # ============================================================================
 
-_5516_TOPIC_ROOT = topic_root()
-
-_5516_JREAP_PORT = int(os.environ.get("STANAG5516_PORT", "3010"))
 _5516_WORD_BITS  = 75
 _5516_WORD_BYTES = 10     # 75 bits padded to 80 bits (5 unused LSBs per word)
 
@@ -1203,35 +1120,15 @@ _5516_ID_AFF = {
     0b101: "friendly",   # Assumed Friend
 }
 
-# Topic templates per (domain, affiliation)
-_5516_TOPIC_MAP = {
-    ("air",  "friendly"): "{}/air/stanag_5516/c2/friendly/aircraft".format(_5516_TOPIC_ROOT),
-    ("air",  "hostile"):  "{}/air/stanag_5516/c2/hostile/aircraft".format(_5516_TOPIC_ROOT),
-    ("air",  "neutral"):  "{}/air/stanag_5516/c2/neutral/aircraft".format(_5516_TOPIC_ROOT),
-    ("air",  "unknown"):  "{}/air/stanag_5516/c2/unknown".format(_5516_TOPIC_ROOT),
-    ("sea",  "friendly"): "{}/sea/stanag_5516/c2/friendly/vessel".format(_5516_TOPIC_ROOT),
-    ("sea",  "hostile"):  "{}/sea/stanag_5516/c2/hostile/vessel".format(_5516_TOPIC_ROOT),
-    ("sea",  "neutral"):  "{}/sea/stanag_5516/c2/neutral/vessel".format(_5516_TOPIC_ROOT),
-    ("sea",  "unknown"):  "{}/sea/stanag_5516/c2/unknown/vessel".format(_5516_TOPIC_ROOT),
-    ("land", "friendly"): "{}/land/stanag_5516/c2/friendly/unit".format(_5516_TOPIC_ROOT),
-    ("land", "hostile"):  "{}/land/stanag_5516/c2/hostile/unit".format(_5516_TOPIC_ROOT),
-    ("land", "neutral"):  "{}/land/stanag_5516/c2/neutral/unit".format(_5516_TOPIC_ROOT),
-    ("land", "unknown"):  "{}/land/stanag_5516/c2/unknown/unit".format(_5516_TOPIC_ROOT),
+# Key tail per (domain, affiliation): "air unknown" has no entity segment, as it always had
+_5516_TAIL = {
+    ("air",  "friendly"): "friendly/aircraft", ("air",  "hostile"): "hostile/aircraft",
+    ("air",  "neutral"):  "neutral/aircraft",  ("air",  "unknown"): "unknown",
+    ("sea",  "friendly"): "friendly/vessel",   ("sea",  "hostile"): "hostile/vessel",
+    ("sea",  "neutral"):  "neutral/vessel",    ("sea",  "unknown"): "unknown/vessel",
+    ("land", "friendly"): "friendly/unit",     ("land", "hostile"): "hostile/unit",
+    ("land", "neutral"):  "neutral/unit",      ("land", "unknown"): "unknown/unit",
 }
-
-
-def _5516_netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(["ip", "-4", "addr", "show", iface],
-                                          stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
 
 
 class _5516_BitReader:
@@ -1449,7 +1346,7 @@ def _5516_decode_j22(words: list[bytes]) -> dict | None:
 
     lon_msb      = r.u(49, 26)
     lon_raw_u    = lon_msb                             # complete 26-bit BAM field
-    lon_raw_s    = lon_raw_u - (1 << 26) if lon_raw_u >= (1 << 25) else lon_raw_u     # 26-bit two's complement (was 1 << 25)
+    lon_raw_s    = lon_raw_u - (1 << 26) if lon_raw_u >= (1 << 25) else lon_raw_u     # 26-bit two's complement (was 1 << 25: a western PPLI came out 180 degrees off)
     lon_deg      = lon_raw_s * (360.0 / (1 << 26))
 
     alt_raw      = r.u(86, 10)
@@ -1508,6 +1405,97 @@ def _5516_decode_j37(words: list[bytes]) -> dict | None:
     return track
 
 
+# ---- Link 16 J-series ENCODER (the reverse of the decoders above, with the same field layout) ---------------------------------------------------
+# The layout is the decoder's (positions marked unclassified/approximate there): an encoder from the same table, checked by round trip through the decoders
+# (tests/test_stanag5516_encode.py). It is exactly as right as that layout is; check both against MIL-STD-6016 before exchanging real J-messages.
+
+class _5516_BitWriter:
+    """Set fields by absolute bit offset in a message of whole 75-bit words (MSB first), the writing twin of _5516_MultiWordReader."""
+
+    def __init__(self, words: int):
+        self._words = words
+        self._val = 0
+
+    def put(self, bit: int, width: int, value: int) -> None:
+        if value < 0:
+            value += 1 << width
+        if not 0 <= value < (1 << width):
+            raise ValueError("value does not fit {} bits".format(width))
+        shift = self._words * 75 - bit - width
+        if shift < 0:
+            raise ValueError("field past the end of the message")
+        self._val |= value << shift
+
+    def words(self) -> list[bytes]:
+        out = []
+        for index in range(self._words):
+            chunk = (self._val >> ((self._words - 1 - index) * 75)) & ((1 << 75) - 1)
+            out.append((chunk << 5).to_bytes(10, "big"))
+        return out
+
+
+_5516_AFF_CODE = {"friendly": 0b000, "neutral": 0b001, "hostile": 0b010, "unknown": 0b011}
+
+
+def _5516_encode_words(msg_type: str, track: dict) -> list[bytes] | None:
+    """The three 75-bit words of a J3.2 / J3.5 / J3.7 track or J2.2 / J2.5 PPLI from a track (`track_num`, `affiliation`, `lat_deg`, `lon_deg`,
+    `alt_baro_ft`, `speed_ms`, `heading_deg`); None for a value that does not fit. The label of the message type is written into the first word."""
+    label = next((key for key, name in _5516_LABEL.items() if name == msg_type), None)
+    try:
+        lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if label is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    try:
+        w = _5516_BitWriter(3)
+        w.put(2, 6, label[0]); w.put(8, 4, label[1])
+        lat_raw = round(lat / (180.0 / (1 << 24)))
+        lon_raw = round(lon / (360.0 / (1 << 26)))
+        lon_raw = max(-(1 << 25), min((1 << 25) - 1, lon_raw))
+        altitude = track.get("alt_baro_ft")
+        alt_raw = None if altitude is None else round((float(altitude) + 100_000) / 100)
+        speed = track.get("speed_ms")
+        spd_raw = 0 if speed is None else round(float(speed) / 0.514444)
+        heading = track.get("heading_deg")
+        hdg_raw = 0 if heading is None else round(float(heading) % 360 / (360.0 / 2048.0)) % 2048
+        number = int(track.get("track_num", 0))
+        if not 0 <= number < 4096:
+            return None
+        if label[0] == 3:                                            # track: identity, track number, position split over the first two words
+            w.put(17, 3, _5516_AFF_CODE.get(track.get("affiliation", "unknown"), 0b011))
+            w.put(22, 2, number >> 10); w.put(24, 10, number & 0x3FF)
+            w.put(35, 25, lat_raw)
+            lon_u = lon_raw & ((1 << 26) - 1)
+            w.put(60, 15, lon_u >> 11); w.put(75, 11, lon_u & 0x7FF)
+            if alt_raw is not None:
+                w.put(86, 11, alt_raw)
+            w.put(97, 12, spd_raw); w.put(109, 11, hdg_raw)
+        else:                                                        # PPLI: source track number, position in the first word
+            w.put(12, 12, number)
+            w.put(24, 25, lat_raw)
+            w.put(49, 26, lon_raw & ((1 << 26) - 1))
+            if alt_raw is not None:
+                w.put(86, 10, alt_raw)
+            w.put(96, 12, spd_raw); w.put(108, 11, hdg_raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return w.words()
+
+
+def _5516_encode_jreap(tracks: list[tuple[str, dict]], seq: int = 0) -> bytes | None:
+    """One JREAP-C J-series PDU (version 1, type 1, sequence number) holding the words of each (message type, track); None when any track cannot be encoded."""
+    payload = b""
+    for msg_type, track in tracks:
+        words = _5516_encode_words(msg_type, track)
+        if words is None:
+            return None
+        payload += b"".join(words)
+    if not payload or not 0 <= seq <= 0xFFFF:
+        return None
+    return bytes([0x01, 0x01]) + struct.pack(">H", seq) + payload
+
+
 # How many continuation words each message type needs (after the initial word)
 _5516_MSG_WORD_COUNT = {
     "J2.2": 3,
@@ -1534,27 +1522,27 @@ _5516_MSG_DOMAIN = {
 }
 
 
-def _5516_topic_for(track: dict, msg_type: str) -> str:
+def _5516_hints(track: dict, msg_type: str) -> dict:
+    """What the track says about where it belongs: domain and the key tail (affiliation and entity)."""
     domain = track.get("domain") or _5516_MSG_DOMAIN.get(msg_type, "land")
     aff    = track.get("affiliation", "unknown")
-    return _5516_TOPIC_MAP.get((domain, aff),
-                           "{}/land/stanag_5516/c2/unknown/unit".format(_5516_TOPIC_ROOT))
+    if (domain, aff) not in _5516_TAIL:
+        domain, aff = "land", "unknown"
+    return {"domain": domain, "tail": _5516_TAIL[(domain, aff)]}
 
 
-def _5516_process_packet(data: bytes, pub: "zenoh.Session", verbose: bool):
-    """Parse one JREAP-C UDP packet and publish any decoded tracks."""
+def _5516_decode_packet(data: bytes) -> list:
+    """One JREAP-C PDU -> [(track, hints)] for every J-series message it holds that this file reads."""
     try:
         pdu_type, seq, payload = _5516_parse_jreap_header(data)
     except ValueError:
-        return
+        return []
 
     if pdu_type != 0x01:  # not J-series data
-        return
+        return []
 
     words = _5516_extract_words(payload)
-    if not words:
-        return
-
+    out = []
     i = 0
     while i < len(words):
         r = _5516_BitReader(words[i])
@@ -1573,143 +1561,37 @@ def _5516_process_packet(data: bytes, pub: "zenoh.Session", verbose: bool):
         if decoder:
             track = decoder(words[i:i + needed])
             if track:
-                topic = _5516_topic_for(track, msg_type)
-                publish_dual(pub, topic, track, Stanag5516Track)
-                if verbose:
-                    print("PUB stanag_5516 {} aff={} lat={} lon={} alt={}ft".format(
-                        msg_type,
-                        track.get("affiliation", "?"),
-                        round(track.get("lat_deg", 0), 4),
-                        round(track.get("lon_deg", 0), 4),
-                        track.get("alt_baro_ft", "---"),
-                    ), flush=True)
+                out.append((track, _5516_hints(track, msg_type)))
 
         i += needed
+    return out
 
 
-def _5516_run_udp(port: int, session: "zenoh.Session", verbose: bool):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", port))
-    ip = _5516_netbird_ip()
-    print("Link 16 JREAP-C UDP listening on 0.0.0.0:{}".format(port), flush=True)
-    print("Tell JREAP gateway: send to {}:{}".format(ip, port), flush=True)
-    while True:
-        data, _ = sock.recvfrom(65535)
-        _5516_process_packet(data, session, verbose)
+class _5516_Decoder:
+    encode = staticmethod(_5516_encode_jreap)
 
-
-def _5516_run_zenoh_raw(raw_topic: str, verbose: bool):
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("STANAG 5516 Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-
-    def on_sample(sample):
-        try:
-            data = sample.payload.to_bytes() if hasattr(sample.payload, "to_bytes") else bytes(sample.payload)
-            _5516_process_packet(data, session, verbose)
-        except Exception as exc:
-            print("STANAG5516 raw decode error:", exc, flush=True)
-
-    subscriber = subscribe(session, raw_topic, on_sample)
-    print("STANAG5516 Zenoh raw translator subscribed to {}".format(raw_topic), flush=True)
-    try:
-        while True:
-            time.sleep(60)
-    except KeyboardInterrupt:
+    def __init__(self, options: dict) -> None:
         pass
-    finally:
-        subscriber.undeclare()
-        session.close()
 
-
-def _5516_main():
-    ap = argparse.ArgumentParser(description="Link 16 JREAP-C -> Zenoh bridge")
-    ap.add_argument("--port", type=int, default=_5516_JREAP_PORT,
-                    help="JREAP-C listen port (default: {})".format(_5516_JREAP_PORT))
-    ap.add_argument("--tcp", action="store_true",
-                    help="TCP server mode instead of UDP")
-    ap.add_argument("--verbose", "-v", action="store_true")
-    ap.add_argument("--zenoh-raw", action="store_true",
-                    help="decode bytes from .../raw/stanag_5516/** instead of opening UDP")
-    ap.add_argument("--raw-topic", default=os.environ.get("STANAG5516_RAW_TOPIC", ""))
-    args = ap.parse_args()
-
-    if args.tcp:
-        ap.error(
-            "--tcp is disabled: this bridge has no verified JREAP-C stream "
-            "framing/length ICD. Use UDP or implement the gateway's documented framing."
-        )
-
-    if args.zenoh_raw:
-        _5516_run_zenoh_raw(args.raw_topic or _5516_TOPIC_ROOT + "/raw/stanag_5516/**", args.verbose)
-        return
-
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("STANAG 5516 Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    print("Link 16 bridge started", flush=True)
-    print("  Topics:", flush=True)
-    for (dom, aff), topic in _5516_TOPIC_MAP.items():
-        print("    {} {} -> {}".format(dom, aff, topic.split(_5516_TOPIC_ROOT + "/")[1]), flush=True)
-
-    try:
-        _5516_run_udp(args.port, session, args.verbose)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        session.close()
+    def decode(self, data: bytes, origin: str) -> list:
+        return _5516_decode_packet(data)
 
 
 # ============================================================================
-# Dispatch
+# Variants: the route's `variant` option picks one
 # ============================================================================
 
-def _pop_proto_argument() -> int | None:
-    for index, argument in enumerate(sys.argv[1:], 1):
-        if argument == "--proto":
-            if index + 1 >= len(sys.argv):
-                raise SystemExit("--proto requires one of: 4586, 4607, 4609, 5516")
-            value = sys.argv[index + 1]
-            del sys.argv[index:index + 2]
-            break
-        if argument.startswith("--proto="):
-            value = argument.split("=", 1)[1]
-            del sys.argv[index]
-            break
-    else:
-        return None
-    try:
-        proto = int(value)
-    except ValueError as exc:
-        raise SystemExit("invalid STANAG protocol: {}".format(value)) from exc
-    if proto not in _PROTO_MAINS:
-        raise SystemExit("unsupported STANAG protocol: {}".format(proto))
-    return proto
-
-
-_PROTO_MAINS = {
-    4586: _4586_main,
-    4607: _4607_main,
-    4609: _4609_main,
-    5516: _5516_main,
+VARIANTS = {
+    "4586": _4586_Decoder,
+    "4607": _4607_Decoder,
+    "4609": _4609_Decoder,
+    "5516": _5516_Decoder,
 }
 
 
-def main() -> None:
-    proto = _pop_proto_argument()
-    if proto is None:
-        raise SystemExit("Set --proto {4586,4607,4609,5516}")
-    _PROTO_MAINS[proto]()
-
-
-if __name__ == "__main__":
-    main()
+def new_decoder(options: dict):
+    """The decoder (and encoder: `.encode`) of one STANAG variant; translator/engine.py calls this with the route's options."""
+    variant = str(options.get("variant", ""))
+    if variant not in VARIANTS:
+        raise ValueError("STANAG variant must be one of: {}".format(", ".join(sorted(VARIANTS))))
+    return VARIANTS[variant](options)

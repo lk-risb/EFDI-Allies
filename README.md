@@ -33,7 +33,7 @@ protocols/
     sapient/sapient_msg/   Vendored, unmodified UK Crown/Dstl BSI Flex 335
                            v2.0 schema (Apache-2.0, see LICENCE.txt) — the
                            official SAPIENT protobuf definitions.
-    stanag/stanag.py       STANAG 4586/4607/4609/5516, one file (--proto N)
+    stanag/stanag.py       STANAG 4586/4607/4609/5516, one file, one route each
     random/
       proto/                EFDI-authored .proto schemas not tied to one
                              vendor — cat.proto, aartos_json.proto,
@@ -47,7 +47,7 @@ protocols/
                              topics that carry plain JSON rather than
                              protobuf (no .proto exists for these —
                              mavlink_command, mavlink_ack, sitaware_track,
-                             intcore_track, meteolt_forecast,
+                             meteolt_forecast,
                              radar_sensor_site, aartos_tombstone,
                              dronuradaras_device_status).
     "random" is the one directory name here that isn't a real vendor —
@@ -146,9 +146,10 @@ EFDI-Edge. A protocol module is pure: `decode(data, origin)` returns `[(record, 
 key, environment variable or state path in it. Its route (input key, output key, checks, message class) is a `<protocol>.route.json` beside it, and
 `translator/` finds routes by scanning `protocols/`, so a protocol is added by adding its folder; `translator/` is not edited.
 
-Routes shipped: `aartos`, `nffi`, `ffi`, `sapient`, `generic_json`, `geojson`, `camera_sites`, `mqtt`, `cap`, `mission-route`, `sensor-health`.
+Routes shipped: `aartos`, `nffi`, `ffi`, `sapient`, `stanag4586`, `stanag4607`, `stanag4609`, `stanag5516`, `generic_json`, `geojson`, `camera_sites`, `mqtt`, `cap`, `mission-route`, `sensor-health`.
 
 ```
+export PYTHONPATH=.:control:generated       # the repo root, the control helpers, your generated protobuf bindings
 python3 -m translator.main                 # every route found under protocols/
 python3 -m translator.main nffi cap        # only these
 ```
@@ -162,15 +163,15 @@ duplicate handling on yourself with `TRANSLATOR_CHECKS`, for example `TRANSLATOR
 whose callsign matches an ICAO-keyed record seen within 180 s and 50 km; `ghost` drops an address that differs by at most 2 bits from one already seen
 with the same callsign or registration (600 s window). `echo` (a copy of your own sensors' tracks) needs your pod's own track memory, which this
 program does not have, so naming it is refused at start; an unknown name is refused too. `CAP_ACTIVE_ONLY=0` publishes CAP alerts that are no longer
-active. Stale markers are not a translator matter: each C2 layer expires its own markers (see `layers/`), and a record's lifetime is set there. `cat.py`, `stanag.py` and `fusion.py` still carry their own I/O.
+active. Stale markers are not a translator matter: each C2 layer expires its own markers (see `layers/`), and a record's lifetime is set there. `fusion.py` still carries its own I/O.
 
 ```
-python3 protocols/vendors/asterix/cat.py --category 48 --port 50048
+CAT48_PORT=50048 python3 -m translator.main cat48@udp_listen      # or cat48@zenoh: the raw key <root>/raw/asterix/cat48
 python3 -m translator.main aartos
 python3 bridges/vendors/aaronia/aartos_bridge.py
 SAPIENT_HOST=<sensor-ip> SAPIENT_PORT=7001 python3 -m translator.main sapient
-python3 protocols/vendors/stanag/stanag.py --proto 4607 --zenoh-raw
-python3 protocols/fusion.py --verbose
+python3 -m translator.main stanag4607
+python3 protocols/vendors/random/fusion.py --verbose
 python3 layers/tak_layer.py --host <tak-server-ip> --port 8089 --tls --cert cert.pem --key key.pem --ca ca.pem
 python3 layers/sitaware_layer.py --port 8088
 NFFI_LAYER_CONNECT=<sitaware-host>:<port> python3 layers/nffi_layer.py
@@ -178,8 +179,12 @@ python3 bridges/vendors/tak/tak_bridge.py --host <tak-server-ip> --port 8089 --t
 python3 bridges/vendors/sitaware/sitaware_bridge.py --discover
 ```
 
-`cat.py --category N` runs one ASTERIX category translator; see the module
-docstring for the full category list and each category's own `--help`.
+`cat<N>` is the route of one ASTERIX category (`cat.route.json` lists all 27 with their options, such as `CAT34_RADAR_LAT`/`CAT34_RADAR_LON`);
+`route@source` picks the source: `@zenoh` (the raw key), `@udp_listen`, `@tcp_listen`. `cat.py` itself is a pure codec.
+
+A radar's status (CAT-34) is one record per rotation, with the radar's own rotation period: the decoder adds no beam angle and repeats nothing.
+The moving beam and a marker that outlives a silent radar are drawn by the layers (`layers/radar_marker.py`): `tak_layer` pushes the beam
+(`TAK_RADAR_BEAM_HZ`, default 5), `sitaware_layer` draws it at the moment SitaWare fetches the feed.
 
 `aartos_bridge.py` + `aartos_json.py` split the same way `asterix_bridge.py`
 splits from `cat.py`: the bridge relays raw Aaronia AARTOS samples from an
@@ -207,6 +212,9 @@ only ever talks to `ZENOH_LOCAL_ENDPOINT`, so once the bridge has landed
 samples locally, the translator works identically regardless of how the
 vendor system itself is reached upstream (direct HTTP poll, a different
 relay chain, TLS vs plaintext — none of that is visible to this file).
+Fusion's cross-source merge (two sources reporting one target become one marker) is on by default; set `FUSION_CROSS_SOURCE=0` if you want every
+source's copy shown. A wrong merge hides a real target, so read the merge log (`--verbose`) before you rely on it.
+
 `fusion.py` correlates ASTERIX CAT-48/radar tracks with ADS-B/CAT-021 tracks
 by ICAO24, squawk+altitude, or spatial proximity, and republishes an enriched
 track that `tak_layer.py` picks up with full identity; see the module
@@ -246,7 +254,7 @@ A monoradar ASTERIX report (CAT-48) is measured from the radar, so georeferencin
 - published status and tracks lose the position, coverage, and the `range_nm`/`azimuth_deg`/`cart_x_nm`/`cart_y_nm` fields, the raw ASTERIX record is not published, and the hidden status goes out as JSON only; `tak_layer` draws no radar marker, ring or beam without a position;
 - a radar is published in full only when `${POD_STATE_DIR}/integrations/radar/visibility.json` lists it, e.g. `{"sensors": {"112-64": true}}` (SAC-SIC). A missing or unreadable file hides every radar. The parent EFDI project writes this file from its admin console; here you edit it.
 
-`protocols/vendors/asterix/radar_privacy.py` holds the rules. They apply to every monoradar category georeferenced from a site (CAT-001, 007, 010, 011, 015, 018, 048); the CAT-34 beam is only published together with the marker. AARTOS sensor sites are published with their positions on purpose. The tracks of a radar still show its coverage area on a map: this hides the exact site, not the region.
+`protocols/vendors/random/radar_privacy.py` holds the rules, applied by the translator's `radar_site` and `radar_privacy` transforms (`translator/checks.py`), not by the decoder. They apply to every monoradar category georeferenced from a site (CAT-001, 007, 010, 011, 015, 018, 048); the CAT-34 beam is only published together with the marker. AARTOS sensor sites are published with their positions on purpose. The tracks of a radar still show its coverage area on a map: this hides the exact site, not the region.
 
 ## References
 

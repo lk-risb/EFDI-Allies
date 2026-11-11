@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.org/schemas/json/dronuradaras_device_status.schema.json",
+  "$id": "urn:efdi:schema:json:dronuradaras_device_status.schema.json",
   "title": "dronuradaras.lt acoustic sensor status",
   "description": "Published BY bridges/vendors/mainline/dronuradaras_bridge.py to '{TOPIC_ROOT}/land/mainline_dronuradaras/acoustic/neutral/sensor/{sensor_id}/tracks/v1' — one record per registered acoustic sensor, republished on every device poll (online/offline) and again with a fresh last_detection_ts whenever that sensor reports a detection (recolors its own marker rather than spawning a separate icon).",
   "x-efdi-topic": "{TOPIC_ROOT}/land/mainline_dronuradaras/acoustic/neutral/sensor/{sensor_id}/tracks/v1",

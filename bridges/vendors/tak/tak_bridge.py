@@ -241,7 +241,7 @@ def publish_dual(session, topic: str, track: dict, message_class,
     key = semantic_topic(topic, track)
     try:
         from translator.fabric import publish_sapient
-        publish_sapient(session, key, track)
+        publish_sapient(session, key, track, zenoh)
     except Exception as exc:  # noqa: BLE001
         print("sapient view failed for {}: {}".format(key, exc), flush=True)
 

@@ -30,7 +30,7 @@ Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the lay
   NFFI_LAYER_PORT        TCP port to listen on, if SitaWare dials in instead
   NFFI_LAYER_BIND        address to listen on (default 127.0.0.1: set the one address SitaWare reaches, e.g. the VPN address)
   NFFI_LAYER_ALLOW       comma-separated source addresses that may connect (default: any that can reach the port)
-  NFFI_COUNTRY           3-letter country code in trackSource (default LTU)
+  NFFI_COUNTRY           3-letter country code in trackSource (no default: set your own; left out when unset)
   NFFI_LAYER_VERSION     NFFI version of the documents: 1.3 or 1.4 (default by SITAWARE_VERSION: 1.3 on 6.21, 1.4 on 6.22)
   NFFI_LAYER_FRAMING     how each document is written on the socket: ip1 (default: SitaWare's 16-byte header in front), xml (XML
                          declaration, newline after), nodecl (no declaration), length (4-byte big-endian length in front) or nul
@@ -58,7 +58,7 @@ from namespace_prefix import topic_root
 TOPIC_ROOT = topic_root()
 NFFI_VERSION = sitaware_profile.setting("NFFI_LAYER_VERSION")
 NFFI_NS = "urn:nato:fft:protocols:nffi" + ("14" if NFFI_VERSION == "1.4" else "13")
-COUNTRY = (os.environ.get("NFFI_COUNTRY") or "LTU").strip().upper()[:3]
+COUNTRY = (os.environ.get("NFFI_COUNTRY") or "").strip().upper()[:3]
 FRAMING = os.environ.get("NFFI_LAYER_FRAMING", "ip1").strip().lower()
 
 
@@ -79,7 +79,7 @@ REFRESH_S = float(os.environ.get("NFFI_LAYER_REFRESH_S", "30"))
 ECHELON_TEAM = "A"                     # team / crew: the smallest unit, one TAK user
 ROLE_FUNCTION = {"hq": "UH----", "medic": "USM---", "rto": "UUS---"}       # 2525B function ids; a role comes from the CoT __group element
 def own_force_track_system() -> str:
-    """The source system of this pod's force tracks: "EFDI-" and the pod's namespace (LTU/CISB/gateway1 -> EFDI-LTU-CISB-ZENOH-GATEWAY),
+    """The source system of this pod's force tracks: "EFDI-" and the pod's namespace (NAT/ORG/pod -> EFDI-NAT-ORG-POD),
     cut to the 30 characters the NFFI field takes and to its [A-Z0-9-] pattern. Every EFDI pod writes the product name, so only the namespace
     tells this pod's tracks from a partner pod's when SitaWare sends them back."""
     tag = re.sub(r"[^A-Z0-9]+", "-", (os.environ.get("PARTNER_NAMESPACE", "").strip("/") or topic_root()).upper()).strip("-")

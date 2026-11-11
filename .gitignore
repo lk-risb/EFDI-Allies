@@ -44,4 +44,4 @@ GEMINI.md
 .agents/
 .ai/
 .mcp.json
-.build-protobuf/
+generated/

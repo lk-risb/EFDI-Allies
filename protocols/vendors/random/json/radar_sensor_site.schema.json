@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.org/schemas/json/radar_sensor_site.schema.json",
+  "$id": "urn:efdi:schema:json:radar_sensor_site.schema.json",
   "title": "Radar/RF sensor site marker",
   "description": "Shared, loosely-typed convention for a fixed sensor site marker, deliberately not one fixed producer's schema: protocols/vendors/asterix/cat.py's CAT-34 handler and protocols/vendors/aartos/aartos_json.py's antenna_to_site() both publish this shape (with different optional fields) to '{TOPIC_ROOT}/land/*/radar/neutral/radar/**', which layers/tak_layer.py's dedicated radar-status subscriber renders generically (reading only the plain JSON view either way). A new sensor integration matching these field names renders with zero tak_layer.py changes. NOT a shared rule on the dual-view question: cat.py's CAT-34 site marker also goes through publish_dual() (SAPIENT+protobuf, same as every other CAT-34 message) — this schema documents its JSON leg. aartos_json.py's site marker is the one that deliberately skips publish_dual entirely (its own comment: 'no dual protobuf view for this one... there is no per-vendor schema for this') and is bare-JSON-only, unlike its own main per-track record which does go through publish_dual.",
   "x-efdi-topic": "{TOPIC_ROOT}/land/{sensor_id}/radar/neutral/radar/{sensor_id}/tracks/v1 (aartos), {TOPIC_ROOT}/land/{aff}/radar/neutral/radar/{id}/tracks/v1 (CAT-34)",

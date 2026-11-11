@@ -1,477 +1,26 @@
 #!/usr/bin/env python3
-"""EUROCONTROL ASTERIX protocol implementation: CAT-001/002/004/007/008/009/
-010/011/015/016/017/018/019/020/021/023/025/032/034/048/062/063/065/150/205/240/247.
+"""EUROCONTROL ASTERIX codecs: CAT-001/002/004/007/008/009/010/011/015/016/
+017/018/019/020/021/023/025/032/034/048/062/063/065/150/205/240/247.
 
-Reference mirror of EFDI's ASTERIX translator: fully self-contained, no
-dependency on EFDI's own operational plumbing (process supervision, byte
-telemetry, deployment-specific namespace/auth state). Compile cat.proto with
-your own protoc/grpc_tools setup to produce cat_pb2. Pass ``--category NN``
-to run one translator process for that category. Sections below are ordered
-by ascending CAT number for easy lookup — search for "# CAT-NNN".
+Sections below are ordered by ascending CAT number for easy lookup — search
+for "# CAT-NNN" to jump to a category. Each edition-scoped decoder (and its
+encoder) stays isolated in its own prefix-namespaced section.
+
+The file is pure: data blocks in, records out. It opens no session, socket or
+key, reads no environment variable and writes no file; translator/ does all
+I/O from the route files beside this one (cat<N>.route.json), whose `category`
+option picks the category handed to new_decoder(). A record carries only what
+the radar itself sent, plus the identity a consumer needs to key it. What a
+C2 system should additionally show (a moving beam, a marker that outlives a
+silent radar) is the layers' work; what a pod withholds (a radar's position)
+is the translator's (the `radar_site` and `radar_privacy` transforms).
 """
 
 from __future__ import annotations
 
-import os
-import sys
-
-from protocols.vendors.asterix import radar_privacy
-from protocols.vendors.random.proto.cat_pb2 import (
-    AsterixCat1Track,
-    AsterixCat2Status,
-    AsterixCat4Alert,
-    AsterixCat7Track,
-    AsterixCat8Weather,
-    AsterixCat9Weather,
-    AsterixCat10SensorStatus,
-    AsterixCat10Track,
-    AsterixCat11Track,
-    AsterixCat15Track,
-    AsterixCat16Status,
-    AsterixCat17Track,
-    AsterixCat18Track,
-    AsterixCat19Status,
-    AsterixCat20Track,
-    AsterixCat21Track,
-    AsterixCat23Status,
-    AsterixCat25Status,
-    AsterixCat32Status,
-    AsterixCat34Status,
-    AsterixCat48Track,
-    Cat62Track,
-    AsterixCat63Status,
-    AsterixCat65Status,
-    AsterixCat150Status,
-    AsterixCat205Track,
-    AsterixCat240Status,
-    AsterixCat247Status,
-)
-
-
-# ==========================================================================
-# Inlined runtime helpers (normally EFDI's protocols/protobuf_codec.py,
-# zenoh_auth.py, namespace_prefix.py, protocols/gateway.py) — kept in this
-# one file so cat.py has no dependency beyond the generated cat_pb2
-# bindings. Simplified for a reference deployment: no deployment-specific
-# credential/namespace state-file cascade, no byte telemetry. zenoh itself
-# is optional (guarded import below) — the decode/encode functions never
-# touch it; only the session lifecycle and the one Zenoh subscribe call do,
-# and those run only if you actually select --zenoh-raw. Every category
-# below calls these instead of touching zenoh directly, same separation as
-# EFDI's own protocols/gateway.py, just inlined rather than a second file.
-# ==========================================================================
-
-import json
-import socket
+import math
 import struct
-import threading
 import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-ZError = zenoh.ZError if zenoh else Exception
-
-_ORG      = os.environ.get("PARTNER_NAMESPACE", "")
-_HERE     = os.path.dirname(os.path.abspath(__file__))
-_CERT_DIR = os.environ.get("EFDI_CERT_DIR", _HERE)
-_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
-
-
-def make_config() -> "zenoh.Config":
-    conf = zenoh.Config()
-    conf.insert_json5("mode", '"client"')
-    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
-    apply_zenoh_auth(conf)
-    if _ENDPOINT.startswith("tls"):
-        conf.insert_json5("transport/link/tls", json.dumps({
-            "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
-            "connect_certificate": os.path.join(_CERT_DIR, _ORG + "-cert.pem"),
-            "connect_private_key": os.path.join(_CERT_DIR, _ORG + "-key.pem"),
-            "enable_mtls": True,
-            "verify_name_on_connect": True,
-        }))
-    return conf
-
-
-def open_session():
-    return zenoh.open(make_config())
-
-
-def subscribe(session, topic: str, callback):
-    return session.declare_subscriber(topic, callback)
-
-
-def recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def iter_frames_tcp(sock: socket.socket, stat_label: str = ""):
-    while True:
-        header = recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def iter_frames_udp(sock: socket.socket, stat_label: str = ""):
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
-
-
-def raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def process_tcp_conn(conn, addr, label, stat_label, handlers, verbose):
-    try:
-        process_stream(iter_frames_tcp(conn, stat_label), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-
-def run_inbound(port: int, use_tcp: bool, label: str, stat_label: str, handlers: dict, verbose: bool):
-    ip = netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=process_tcp_conn,
-                args=(conn, addr, label, stat_label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        process_stream(iter_frames_udp(sock, stat_label), handlers, verbose)
-
-
-def apply_zenoh_auth(config) -> None:
-    """Stub — configure your own Zenoh transport credentials here."""
-    return
-
-
-def topic_root() -> str:
-    return os.environ.get("PARTNER_NAMESPACE_PREFIX", "EFDI")
-
-
-_FORMATS = ("json", "sapient", "proto", "raw")
-_VERSION_TAIL = "tracks/v1"
-_LEGACY_TAIL = ("json", "sapient", "proto", "raw", "native", "tracks", "status",
-                "alerts", "features", "routes", "observations")
-_ID_KEYS = ("registration", "icao24", "mmsi", "uid", "callsign",
-            "track_num", "track_number", "radar_id", "object_id")
-
-
-def strip_version(topic: str) -> str:
-    parts = topic.split("/")
-    if (len(parts) >= 2 and parts[-2] == "tracks"
-            and parts[-1][:1] == "v" and parts[-1][1:].isdigit()):
-        return "/".join(parts[:-2])
-    return topic
-
-
-def view_key(topic: str, fmt: str) -> str:
-    parts = strip_version(topic).split("/")
-    if parts and parts[-1] in _FORMATS:
-        parts = parts[:-1]
-    base = "/".join(parts)
-    stem = base if fmt == "json" else base + "/" + fmt
-    return stem + "/" + _VERSION_TAIL
-
-
-def dual_topic(topic: str) -> str:
-    return view_key(topic, "proto")
-
-
-def native_topic(topic: str) -> str:
-    return view_key(topic, "raw")
-
-
-def proto_encoding(message):
-    return zenoh.Encoding.APPLICATION_PROTOBUF.with_schema(message.DESCRIPTOR.full_name)
-
-
-def asterix_data_block(category: int, record: bytes) -> bytes:
-    """Wrap one decoded ASTERIX record back into a standalone data block."""
-    total = 3 + len(record)
-    if not 0 <= category <= 255 or total > 0xFFFF:
-        raise ValueError("ASTERIX record does not fit a data block header")
-    return bytes((category,)) + struct.pack(">H", total) + bytes(record)
-
-
-def _slug(value, fallback: str = "unknown") -> str:
-    text = str(value).strip().lower() if value is not None else ""
-    out = "".join(c if (c.isalnum() or c in "._-") else "-" for c in text).strip("-")
-    return out[:64] or fallback
-
-
-def object_type(track: dict) -> str:
-    for key in ("aircraft_type", "type", "vehicle_type", "sapient_class",
-                "remote_id_ua_type", "object_class", "ship_type"):
-        value = track.get(key)
-        if isinstance(value, str) and value.strip():
-            return _slug(value)
-    return "unknown"
-
-
-def object_id(track: dict) -> str:
-    for key in _ID_KEYS:
-        value = track.get(key)
-        if value not in (None, "", 0):
-            return _slug(value)
-    return "unknown"
-
-
-def semantic_topic(prefix: str, track: dict) -> str:
-    parts = [p for p in strip_version(prefix).split("/") if p != ""]
-    while parts and parts[-1] in _LEGACY_TAIL:
-        parts.pop()
-    parts.append(object_type(track))
-    parts.append(object_id(track))
-    return "/".join(parts)
-
-
-def _assign(message, descriptor, key: str, value) -> None:
-    repeated = getattr(descriptor, "is_repeated", None)
-    if repeated is None:
-        repeated = getattr(descriptor, "label", None) == 3  # LABEL_REPEATED
-    try:
-        if repeated:
-            if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
-                return
-            getattr(message, key).extend(value)
-        else:
-            setattr(message, key, value)
-    except (TypeError, ValueError, AttributeError):
-        return
-
-
-def source_track_to_message(message_class, track: dict):
-    message = message_class()
-    fields = message.DESCRIPTOR.fields_by_name
-    for key, value in track.items():
-        name = "timestamp" if key == "_ts" else "source" if key == "_src" else key
-        if name not in fields or value is None:
-            continue
-        _assign(message, fields[name], name, value)
-    return message
-
-
-def wrapped_track_message(message_class, track: dict, affiliation: str = "unknown",
-                          wrapper_field: str = "track"):
-    from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
-
-    message = message_class()
-    getattr(message, wrapper_field).CopyFrom(
-        normalized_track_message(NormalizedTrack, track, affiliation)
-    )
-    fields = message.DESCRIPTOR.fields_by_name
-    for key, value in track.items():
-        if key == wrapper_field or key not in fields or value is None:
-            continue
-        _assign(message, fields[key], key, value)
-    return message
-
-
-_NORMALIZED_TRACK_MESSAGE_DIRECT = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
-
-
-def normalized_track_message(message_class, track: dict, affiliation: str):
-    message = message_class(
-        timestamp=float(track.get("_ts", 0.0)),
-        source=str(track.get("_src", "unknown")),
-        uid=str(next((track.get(key) for key in ("icao24", "uid", "track_num", "radar_id", "mmsi") if track.get(key)), "unknown")),
-        lat_deg=float(track["lat_deg"]),
-        lon_deg=float(track["lon_deg"]),
-        affiliation=affiliation,
-    )
-    direct = _NORMALIZED_TRACK_MESSAGE_DIRECT
-    for target, source in direct.items():
-        if source in track and track[source] is not None:
-            setattr(message, target, track[source])
-    if isinstance(track.get("on_ground"), bool):
-        message.on_ground = track["on_ground"]
-    if isinstance(track.get("emergency"), bool):
-        message.emergency = track["emergency"]
-    if "baro_alt_m" in track:
-        message.baro_alt_m = float(track["baro_alt_m"])
-    elif "alt_baro_ft" in track:
-        message.baro_alt_m = float(track["alt_baro_ft"]) * 0.3048
-    elif "alt_m" in track:
-        message.baro_alt_m = float(track["alt_m"])
-    if "geo_alt_m" in track:
-        message.geo_alt_m = float(track["geo_alt_m"])
-    elif "alt_geom_ft" in track:
-        message.geo_alt_m = float(track["alt_geom_ft"]) * 0.3048
-    if "speed_ms" not in track and "ground_speed_kts" in track:
-        message.speed_ms = float(track["ground_speed_kts"]) * 0.514444
-    if "heading_deg" not in track and "track_deg" in track:
-        message.heading_deg = float(track["track_deg"])
-    if "vertical_rate_ms" not in track and "baro_vr_fpm" in track:
-        message.vertical_rate_ms = float(track["baro_vr_fpm"]) * 0.00508
-    if "ias_kt" in track:
-        message.airspeed_ms = float(track["ias_kt"]) * 0.514444
-    for key in ("icao24", "registration", "aircraft_type", "squawk", "route", "radar_id"):
-        value = track.get(key)
-        if value not in (None, ""):
-            message.source_metadata[key] = str(value)[:256]
-    return message
-
-
-def publish_dual(session, topic: str, track: dict, message_class,
-                 wrapper_field: str = "track", json_only: bool = False) -> None:
-    key = semantic_topic(topic, track)
-    try:
-        if not json_only:
-            from translator.fabric import publish_sapient
-            publish_sapient(session, key, track)
-    except Exception as exc:  # noqa: BLE001
-        print("sapient view failed for {}: {}".format(key, exc), flush=True)
-
-    session.put(
-        view_key(key, "json"),
-        json.dumps(track, separators=(",", ":")).encode(),
-        encoding=zenoh.Encoding.APPLICATION_JSON,
-    )
-    if json_only:        # the typed views need a position, which a hidden radar does not publish
-        return
-
-    try:
-        fields = message_class.DESCRIPTOR.fields_by_name
-        if wrapper_field in fields and fields[wrapper_field].message_type is not None:
-            message = wrapped_track_message(
-                message_class, track, str(track.get("affiliation", "unknown")),
-                wrapper_field=wrapper_field,
-            )
-        else:
-            message = source_track_to_message(message_class, track)
-        payload = message.SerializeToString()
-    except Exception as exc:  # noqa: BLE001
-        print("protobuf encode failed for {}: {}".format(key, exc), flush=True)
-        return
-    session.put(dual_topic(key), payload, encoding=proto_encoding(message))
-
-
-def publish_native(session, topic: str, payload: bytes, protocol: str,
-                   profile: str = "", content_type: str = "application/octet-stream",
-                   received_timestamp: float = 0.0) -> None:
-    from protocols.vendors.random.proto.raw_envelope_pb2 import RawEnvelope
-
-    try:
-        envelope = RawEnvelope(
-            received_timestamp=received_timestamp or time.time(),
-            source=protocol,
-            protocol=protocol,
-            payload=bytes(payload),
-            content_type=content_type,
-        )
-        if profile:
-            envelope.profile = profile
-        data = envelope.SerializeToString()
-    except Exception as exc:  # noqa: BLE001
-        print("native envelope failed for {}: {}".format(topic, exc), flush=True)
-        return
-    session.put(topic, data, encoding=proto_encoding(envelope))
-
-
-def _site_shown(track: dict) -> bool:
-    """True when the admin console lists this radar (SAC/SIC) as shown on C2; see radar_privacy."""
-    return radar_privacy.show_on_c2(track.get("sac"), track.get("sic"))
-
-
-def _hide_site(track: dict) -> dict:
-    """The track without the range/azimuth/cartesian fields that, next to its latitude/longitude, give the radar's position away."""
-    return radar_privacy.public_track(track, _site_shown(track))
 
 
 def _asterix_source(track: dict) -> str:
@@ -502,32 +51,7 @@ def _asterix_source(track: dict) -> str:
 # switches to the selected table.
 # ==========================================================================
 
-import argparse
 
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-_cat1_TOPIC_ROOT = topic_root()
-
-_cat1_TOPIC_TRACK = _cat1_TOPIC_ROOT + "/air/{source}/radar/unknown/aircraft"
-_cat1_RAW_INPUT_TOPIC = "{}/raw/asterix/cat1".format(_cat1_TOPIC_ROOT)
 _cat1_CAT_001 = 1
 
 _cat1__SSR_PSR = {0: "no_detection", 1: "sole_primary", 2: "sole_secondary", 3: "combined"}
@@ -545,65 +69,6 @@ _cat1__CONF_PULSES_ABCD = ("qa4", "qa2", "qa1", "qb4", "qb2", "qb1",
 # I001/100's byte-3 confidence bits use a different pulse order.
 _cat1__CONF_PULSES_MODEC = ("qc1", "qa1", "qc2", "qa2", "qc4", "qa4",
                              "qb1", "qd1", "qb2", "qd2", "qb4", "qd4")
-
-
-def _cat1__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat1__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat1__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat1_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat1__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat1__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat1_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat1_parse_fspec(data: bytes, pos: int):
@@ -878,129 +343,6 @@ def _cat1_decode_cat001(data: bytes, site_lat=None, site_lon=None) -> dict | Non
     return msg if msg else None
 
 
-def _cat1__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat1_CAT_001:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat1__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat1__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat1__raw_frame_payload(bytes(sample.payload), _cat1_CAT_001)
-        except ValueError as exc:
-            print("CAT-1 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-1 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat1__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat1__process_stream(_cat1_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-1 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-1 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat1__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat1__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-1 Ed.1.4 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-1 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat1__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-1 Ed.1.4 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat1__process_stream(_cat1_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat1__make_handler(session, verbose_default: bool, site_lat=None, site_lon=None):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat1_decode_cat001(data, site_lat=site_lat, site_lon=site_lon)
-        if msg is None:
-            return
-        if "lat_deg" not in msg or "lon_deg" not in msg:
-            if verbose:
-                print("CAT-1 dropped (no position): CAT-001 carries only radar-local "
-                      "polar (I001/040) or cartesian (I001/042) coordinates — set "
-                      "CAT1_RADAR_LAT/LON to georeference them", flush=True)
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-1 Ed.1.4"
-        topic = _cat1_TOPIC_TRACK.format(source=_asterix_source(msg))
-        publish_dual(session, topic, _hide_site(msg), AsterixCat1Track)
-        if verbose:
-            print("PUB CAT-1 {} track={} type={}".format(
-                topic, msg.get("track_num"), "track" if msg.get("is_track") else "plot"), flush=True)
-    return _h
-
-
-def _cat1_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-001 Ed.1.4 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT1_PORT", "50001") or 50001))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT1_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT1_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT1_INPUT_TOPIC", _cat1_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat1__env_float("CAT1_RADAR_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat1__env_float("CAT1_RADAR_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT1_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat1__make_handler(session, args.verbose,
-                                   site_lat=args.site_lat or None, site_lon=args.site_lon or None)
-    try:
-        if args.zenoh_raw: _cat1__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat1__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-002 — Transmission of Monoradar Service Messages, Ed.1.2
 #
@@ -1010,10 +352,7 @@ def _cat1_main():
 # status record like CAT-019/023/063.
 # ==========================================================================
 
-_cat2_TOPIC_ROOT = topic_root()
 
-_cat2_TOPIC_SENSOR    = _cat2_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat2_RAW_INPUT_TOPIC = "{}/raw/asterix/cat2".format(_cat2_TOPIC_ROOT)
 _cat2_CAT_002 = 2
 
 _cat2__MSG_TYPES = {
@@ -1021,65 +360,6 @@ _cat2__MSG_TYPES = {
     8: "blind_zone_filtering_start", 9: "blind_zone_filtering_stop",
 }
 _cat2__PLOT_COUNT_IDENT = {1: "sole_primary", 2: "sole_ssr", 3: "combined"}
-
-
-def _cat2__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat2__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat2__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat2_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat2__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat2__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat2_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat2_parse_fspec(data: bytes, pos: int):
@@ -1178,119 +458,6 @@ def _cat2_decode_cat002(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat2__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat2_CAT_002:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat2__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat2__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat2__raw_frame_payload(bytes(sample.payload), _cat2_CAT_002)
-        except ValueError as exc:
-            print("CAT-2 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-2 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat2__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat2__process_stream(_cat2_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-2 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-2 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat2__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat2__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-2 Ed.1.2 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-2 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat2__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-2 Ed.1.2 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat2__process_stream(_cat2_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat2__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat2_decode_cat002(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-2 Ed.1.2"
-        topic = _cat2_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat2Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-2 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat2_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-002 Ed.1.2 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT2_PORT", "50002") or 50002))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT2_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT2_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT2_INPUT_TOPIC", _cat2_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT2_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat2__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat2__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat2__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-004 — Safety Net Messages, Ed.1.13
 #
@@ -1305,10 +472,7 @@ def _cat2_main():
 # could be wrong for a conflict-alert message.
 # ==========================================================================
 
-_cat4_TOPIC_ROOT = topic_root()
 
-_cat4_TOPIC_ALERT     = _cat4_TOPIC_ROOT + "/air/{source}/radar/unknown/alert"
-_cat4_RAW_INPUT_TOPIC = "{}/raw/asterix/cat4".format(_cat4_TOPIC_ROOT)
 _cat4_CAT_004 = 4
 
 _cat4__MSG_TYPES = {1: "alive_message", 17: "end_of_conflict"}
@@ -1318,65 +482,6 @@ _cat4__GATOAT = {0: "unknown", 1: "gat", 2: "oat", 3: "not_applicable"}
 _cat4__FR1FR2 = {0: "ifr", 1: "vfr", 2: "not_applicable", 3: "cvfr"}
 _cat4__RVSM = {0: "unknown", 1: "approved", 2: "exempt", 3: "not_approved"}
 _cat4__CDM = {0: "maintaining", 1: "climbing", 2: "descending", 3: "invalid"}
-
-
-def _cat4__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat4__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat4__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat4_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat4__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat4__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat4_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat4_parse_fspec(data: bytes, pos: int):
@@ -1724,134 +829,6 @@ def _cat4_decode_cat004(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat4__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat4_CAT_004:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat4__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat4__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat4__raw_frame_payload(bytes(sample.payload), _cat4_CAT_004)
-        except ValueError as exc:
-            print("CAT-4 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-4 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat4__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat4__process_stream(_cat4_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-4 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-4 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat4__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat4__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-4 Ed.1.13 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-4 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat4__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-4 Ed.1.13 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat4__process_stream(_cat4_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat4__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat4_decode_cat004(data)
-        if msg is None:
-            return
-        # The alert's own position is whichever aircraft's WGS-84 fix is
-        # present — aircraft1 (the primary/following aircraft in the
-        # conflict) takes priority, aircraft2 as fallback.
-        if "aircraft1_wgs84_lat_deg" in msg and "aircraft1_wgs84_lon_deg" in msg:
-            msg["lat_deg"] = msg["aircraft1_wgs84_lat_deg"]
-            msg["lon_deg"] = msg["aircraft1_wgs84_lon_deg"]
-        elif "aircraft2_wgs84_lat_deg" in msg and "aircraft2_wgs84_lon_deg" in msg:
-            msg["lat_deg"] = msg["aircraft2_wgs84_lat_deg"]
-            msg["lon_deg"] = msg["aircraft2_wgs84_lon_deg"]
-        if "lat_deg" not in msg or "lon_deg" not in msg:
-            if verbose:
-                print("CAT-4 dropped (no position): neither aircraft carried "
-                      "I004/170.CPW nor I004/171.CPW WGS-84 coordinates", flush=True)
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-4 Ed.1.13"
-        topic = _cat4_TOPIC_ALERT.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat4Alert, wrapper_field="alert")
-        if verbose:
-            print("PUB CAT-4 {} msg_type={} alert_id={}".format(
-                topic, msg.get("msg_type"), msg.get("alert_id")), flush=True)
-    return _h
-
-
-def _cat4_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-004 Ed.1.13 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT4_PORT", "50004") or 50004))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT4_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT4_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT4_INPUT_TOPIC", _cat4_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT4_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat4__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat4__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat4__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-007 — Transmission of Directed Interrogation Messages, Ed.1.12
 #
@@ -1868,10 +845,7 @@ def _cat4_main():
 # CAT-004). Every other item here decodes fully by name.
 # ==========================================================================
 
-_cat7_TOPIC_ROOT = topic_root()
 
-_cat7_TOPIC_TRACK     = _cat7_TOPIC_ROOT + "/air/{source}/radar/unknown/aircraft"
-_cat7_RAW_INPUT_TOPIC = "{}/raw/asterix/cat7".format(_cat7_TOPIC_ROOT)
 _cat7_CAT_007 = 7
 
 _cat7__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
@@ -1914,65 +888,6 @@ _cat7__WARNING_CODES = {
     67: "reject_unable_to_process", 68: "reject_too_many_parallel_requests",
     69: "reject_duplicate_request",
 }
-
-
-def _cat7__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat7__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat7__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat7_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat7__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat7__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat7_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat7_parse_fspec(data: bytes, pos: int):
@@ -2111,14 +1026,11 @@ def _cat7__decode_170(data: bytes, pos: int, msg: dict) -> int:
     return pos
 
 
-_CAT7__DECODE_CONF12_NAMES = ("qa4", "qa2", "qa1", "qb4", "qb2", "qb1",
-                              "qc4", "qc2", "qc1", "qd4", "qd2", "qd1")
-
-
 def _cat7__decode_conf12(data: bytes, pos: int) -> tuple[dict, int]:
     """Shared 12-bit A/B/C/D pulse-quality group (I007/060, I007/080)."""
     raw = _cat7__u16(data[pos:pos + 2]) & 0x0FFF
-    names = _CAT7__DECODE_CONF12_NAMES
+    names = ("qa4", "qa2", "qa1", "qb4", "qb2", "qb1",
+             "qc4", "qc2", "qc1", "qd4", "qd2", "qd1")
     quality = {}
     for index, name in enumerate(names):
         shift = len(names) - 1 - index
@@ -2295,15 +1207,6 @@ def _cat7__decode_450(data: bytes, pos: int) -> tuple[dict, int] | None:
     return out, pos
 
 
-_CAT7_DECODE_CAT007_DOWNLINK_ITEMS = ("140", "400", "020", "040", "070", "090", "130", "220",
-                                      "240", "250", "161", "042", "200", "170", "210", "030",
-                                      "080", "100", "110", "120", "230", "260", "055", "050",
-                                      "065", "060", "450", "085")
-_CAT7_DECODE_CAT007_UPLINK_ITEMS = ("140", "400", "040", "220", "161", "042", "200", "415", "420", "440")
-_CAT7_DECODE_CAT007_NAMES = ("qc1", "qa1", "qc2", "qa2", "qc4", "qa4", "qb1", "qd1",
-                             "qb2", "qd2", "qb4", "qd4")
-
-
 def _cat7_decode_cat007(data: bytes) -> dict | None:
     if len(data) < 1:
         return None
@@ -2326,8 +1229,11 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
         pos += 1
 
     is_uplink = msg.get("is_uplink", False)
-    downlink_items = _CAT7_DECODE_CAT007_DOWNLINK_ITEMS
-    uplink_items = _CAT7_DECODE_CAT007_UPLINK_ITEMS
+    downlink_items = ("140", "400", "020", "040", "070", "090", "130", "220",
+                        "240", "250", "161", "042", "200", "170", "210", "030",
+                        "080", "100", "110", "120", "230", "260", "055", "050",
+                        "065", "060", "450", "085")
+    uplink_items = ("140", "400", "040", "220", "161", "042", "200", "415", "420", "440")
     items = uplink_items if is_uplink else downlink_items
 
     for offset, present in enumerate(fspec[3:]):
@@ -2434,7 +1340,8 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
             msg["mode_c_validated"] = not v; msg["mode_c_garbled"] = g
             pos += 2
             raw = _cat7__u16(data[pos:pos + 2]); pos += 2
-            names = _CAT7_DECODE_CAT007_NAMES
+            names = ("qc1", "qa1", "qc2", "qa2", "qc4", "qa4", "qb1", "qd1",
+                     "qb2", "qd2", "qb4", "qd4")
             quality = {}
             for index, name in enumerate(names):
                 shift = len(names) - 1 - index
@@ -2519,137 +1426,6 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat7__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat7_CAT_007:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat7__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat7__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat7__raw_frame_payload(bytes(sample.payload), _cat7_CAT_007)
-        except ValueError as exc:
-            print("CAT-7 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-7 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat7__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat7__process_stream(_cat7_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-7 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-7 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat7__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat7__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-7 Ed.1.12 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-7 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat7__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-7 Ed.1.12 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat7__process_stream(_cat7_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat7__make_handler(session, verbose_default: bool, site_lat=None, site_lon=None):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat7_decode_cat007(data)
-        if msg is None:
-            return
-        if "rho_nm" in msg and "theta_deg" in msg and site_lat is not None and site_lon is not None:
-            lat, lon = _cat7__polar_to_wgs84(site_lat, site_lon, msg["rho_nm"], msg["theta_deg"])
-            msg.setdefault("lat_deg", round(lat, 7)); msg.setdefault("lon_deg", round(lon, 7))
-        elif "x_nm" in msg and "y_nm" in msg and site_lat is not None and site_lon is not None:
-            lat, lon = _cat7__cartesian_to_wgs84(site_lat, site_lon, msg["x_nm"] * 1852.0, msg["y_nm"] * 1852.0)
-            msg.setdefault("lat_deg", round(lat, 7)); msg.setdefault("lon_deg", round(lon, 7))
-        elif "mode5" in msg and "mode5_lat_deg" in msg["mode5"] and "mode5_lon_deg" in msg["mode5"]:
-            msg["lat_deg"] = msg["mode5"]["mode5_lat_deg"]
-            msg["lon_deg"] = msg["mode5"]["mode5_lon_deg"]
-        if "lat_deg" not in msg or "lon_deg" not in msg:
-            if verbose:
-                print("CAT-7 dropped (no position): send I007/040/042 with "
-                      "CAT7_RADAR_LAT/LON, or I007/085 Mode 5 position", flush=True)
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-7 Ed.1.12"
-        topic = _cat7_TOPIC_TRACK.format(source=_asterix_source(msg))
-        publish_dual(session, topic, _hide_site(msg), AsterixCat7Track)
-        if verbose:
-            print("PUB CAT-7 {} msg_type={} track={}".format(
-                topic, msg.get("msg_type"), msg.get("track_num")), flush=True)
-    return _h
-
-
-def _cat7_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-007 Ed.1.12 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT7_PORT", "50007") or 50007))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT7_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT7_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT7_INPUT_TOPIC", _cat7_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat7__env_float("CAT7_RADAR_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat7__env_float("CAT7_RADAR_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT7_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat7__make_handler(session, args.verbose,
-                                   site_lat=args.site_lat or None, site_lon=args.site_lon or None)
-    try:
-        if args.zenoh_raw: _cat7__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat7__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-008 — Monoradar Derived Weather Information, Ed.1.3
 #
@@ -2663,75 +1439,13 @@ def _cat7_main():
 # integers; a consumer that tracks a session's own I008/100.F can convert.
 # ==========================================================================
 
-_cat8_TOPIC_ROOT = topic_root()
 
-_cat8_TOPIC_SENSOR    = _cat8_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat8_RAW_INPUT_TOPIC = "{}/raw/asterix/cat8".format(_cat8_TOPIC_ROOT)
 _cat8_CAT_008 = 8
 
 _cat8__MSG_TYPES = {1: "polar_vector", 2: "cartesian_vector_start_length",
                      3: "contour_record", 4: "cartesian_vector_start_end",
                      254: "sop", 255: "eop"}
 _cat8__FSTLST = {0: "intermediate", 1: "last", 2: "first", 3: "first_and_only"}
-
-
-def _cat8__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat8__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat8__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat8_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat8__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat8__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat8_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat8_parse_fspec(data: bytes, pos: int):
@@ -2880,119 +1594,6 @@ def _cat8__u16_local(raw: bytes) -> int:
     return struct.unpack(">H", raw)[0]
 
 
-def _cat8__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat8_CAT_008:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat8__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat8__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat8__raw_frame_payload(bytes(sample.payload), _cat8_CAT_008)
-        except ValueError as exc:
-            print("CAT-8 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-8 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat8__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat8__process_stream(_cat8_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-8 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-8 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat8__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat8__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-8 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-8 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat8__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-8 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat8__process_stream(_cat8_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat8__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat8_decode_cat008(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-8 Ed.1.3"
-        topic = _cat8_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat8Weather, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-8 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat8_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-008 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT8_PORT", "50008") or 50008))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT8_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT8_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT8_INPUT_TOPIC", _cat8_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT8_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat8__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat8__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat8__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-009 — Composite Weather Reports, Ed.2.1
 #
@@ -3002,73 +1603,11 @@ def _cat8_main():
 # as raw pre-scale integers rather than assuming a default scaling factor.
 # ==========================================================================
 
-_cat9_TOPIC_ROOT = topic_root()
 
-_cat9_TOPIC_SENSOR    = _cat9_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat9_RAW_INPUT_TOPIC = "{}/raw/asterix/cat9".format(_cat9_TOPIC_ROOT)
 _cat9_CAT_009 = 9
 
 _cat9__MSG_TYPES = {2: "cartesian_vector", 253: "intermediate_update_step",
                      254: "start_of_picture", 255: "end_of_picture"}
-
-
-def _cat9__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat9__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat9__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat9_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat9__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat9__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat9_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat9_parse_fspec(data: bytes, pos: int):
@@ -3176,159 +1715,13 @@ def _cat9_decode_cat009(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat9__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat9_CAT_009:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat9__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat9__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat9__raw_frame_payload(bytes(sample.payload), _cat9_CAT_009)
-        except ValueError as exc:
-            print("CAT-9 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-9 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat9__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat9__process_stream(_cat9_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-9 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-9 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat9__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat9__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-9 Ed.2.1 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-9 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat9__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-9 Ed.2.1 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat9__process_stream(_cat9_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat9__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat9_decode_cat009(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-9 Ed.2.1"
-        topic = _cat9_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat9Weather, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-9 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat9_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-009 Ed.2.1 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT9_PORT", "50009") or 50009))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT9_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT9_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT9_INPUT_TOPIC", _cat9_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT9_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat9__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat9__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat9__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-010
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat10_TOPIC_ROOT = topic_root()
-
-
-
 
 # CAT-010 is airport surface movement: a surface movement radar, so `radar`.
-_cat10_TOPIC_010_AIR = _cat10_TOPIC_ROOT + "/air/{source}/radar/civ/aircraft"
 
-_cat10_TOPIC_010_GROUND = _cat10_TOPIC_ROOT + "/land/{source}/radar/unknown/vehicle"
-
-_cat10_TOPIC_010_SENSOR = _cat10_TOPIC_ROOT + "/land/{source}/radar/neutral/radar"
-_cat10_RAW_INPUT_TOPIC = "{}/raw/asterix/cat10".format(_cat10_TOPIC_ROOT)
 
 _cat10_CAT_010 = 0x0A
 
@@ -3355,62 +1748,6 @@ _cat10__CAT010_FLEETS = {
     13: "baggage", 14: "catering", 15: "aircraft_maintenance", 16: "follow_me",
 }
 
-def _cat10__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-def _cat10__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-def _cat10__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-def _cat10_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat10__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat10__recv_exact(sock, length - 3)
-        yield cat, data
-
-def _cat10_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 def _cat10_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -3453,7 +1790,10 @@ def _cat10__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -3468,7 +1808,9 @@ def _cat10__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -3484,9 +1826,40 @@ def _cat10__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
+    return out
+
+def _cat10__decode_bds30(mb: bytes) -> dict:
+    """BDS 3,0 ACAS Resolution Advisory (shared by I048/260, I062/380 sub-10, I020/250)."""
+    if len(mb) < 7:
+        return {}
+    v = int.from_bytes(mb[:7], "big")
+    def _bit(n): return (v >> (56 - n)) & 1
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
+        return {}
+    out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
+    if corrective:
+        out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
+        out["acas_ra_corrective"] = True
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
 # BDS 1,0/1,7 bit layouts: pyModeS src/pyModeS/decoder/bds/bds10.py and
@@ -3522,31 +1895,11 @@ _cat10__BDS17_CAPABILITY = (
 )
 
 def _cat10__decode_bds17(mb: bytes) -> dict:
-    """BDS 1,7 Common Usage GICB Capability Report."""
+    """BDS 1,7 Common Usage GICB Capability Report — which registers this
+    transponder actually supports for ground-initiated Comm-B extraction."""
     v = int.from_bytes(mb[:7], "big")
     return {"supported_bds": [code for i, code in enumerate(_cat10__BDS17_CAPABILITY)
                                if (v >> (56 - (i + 1))) & 1]}
-
-
-def _cat10__decode_bds30(mb: bytes) -> dict:
-    """BDS 3,0 ACAS Resolution Advisory (shared by I048/260, I062/380 sub-10, I020/250)."""
-    if len(mb) < 7:
-        return {}
-    v = int.from_bytes(mb[:7], "big")
-    def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
-        return {}
-    out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
-    if corrective:
-        out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
-        out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
-    return out
 
 def _cat10__polar_to_wgs84(radar_lat: float, radar_lon: float,
                     range_nm: float, azimuth_deg: float):
@@ -3747,158 +2100,6 @@ def _cat10_decode_cat010_record(data: bytes, pos: int, site_lat=None, site_lon=N
             return track, len(data)
     return track, pos
 
-def _cat10__make_cat010_handler(session, site, site_name):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat10_decode_cat010_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if track.get("msg_type") == "target_report":
-                if "lat_deg" not in track or "lon_deg" not in track:
-                    if verbose:
-                        print("cat10 target without map position; configure CAT10_SITE_LAT/LON for local coordinates", flush=True)
-                    continue
-                ground = track.get("target_type") == "ground_vehicle" or "vehicle_fleet" in track
-                topic = (_cat10_TOPIC_010_GROUND if ground else _cat10_TOPIC_010_AIR
-                         ).format(source=_asterix_source(track))
-                publish_dual(session, topic, _hide_site(track), AsterixCat10Track)
-                if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
-                    publish_native(session, native_topic(semantic_topic(topic, track)),
-                                   asterix_data_block(10, data[previous:pos]),
-                                   "asterix", profile="cat010")
-                if verbose:
-                    print("cat10 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
-            elif track.get("msg_type") in ("start_update_cycle", "periodic_status", "event_status"):
-                if site[0] is None or site[1] is None:
-                    continue
-                status = dict(track)
-                status.update(
-                    {
-                        "sensor_id": "CAT10-{}-{}".format(track.get("sac", 0), track.get("sic", 0)),
-                        "sensor_name": site_name or "Airport surface sensor",
-                        "sensor_type": "airport_surface_surveillance",
-                        "lat_deg": site[0],
-                        "lon_deg": site[1],
-                    }
-                )
-                shown = _site_shown(track)
-                publish_dual(
-                    session,
-                    _cat10_TOPIC_010_SENSOR.format(source=_asterix_source(track)),
-                    radar_privacy.public_status(status, shown),
-                    AsterixCat10SensorStatus,
-                    wrapper_field="sensor",
-                    json_only=not shown,
-                )
-    return _h
-
-def _cat10__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat10__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat10__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat10__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat10__process_tcp_conn(conn, addr, label, handlers, verbose):
-    try:
-        _cat10__process_stream(_cat10_iter_frames_tcp(conn), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-def _cat10__run_inbound(port: int, use_tcp: bool, label: str, handlers: dict, verbose: bool):
-    ip = _cat10__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=_cat10__process_tcp_conn,
-                args=(conn, addr, label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        _cat10__process_stream(_cat10_iter_frames_udp(sock), handlers, verbose)
-
-
-
-def _cat10_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-010 Ed.1.1 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT10_PORT", "50010") or 50010))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT10_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT10_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT10_INPUT_TOPIC", _cat10_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat10__env_float("CAT10_SITE_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat10__env_float("CAT10_SITE_LON"))
-    parser.add_argument("--site-name", default=os.environ.get("CAT10_SITE_NAME", ""))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port: parser.error("--port or CAT10_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    try:
-        print("Zenoh CAT-10 topics:", _cat10_TOPIC_010_AIR, _cat10_TOPIC_010_GROUND, _cat10_TOPIC_010_SENSOR, flush=True)
-        handler = _cat10__make_cat010_handler(session, site, args.site_name)
-        if args.zenoh_raw:
-            _cat10__run_zenoh_raw(session, args.input_topic, _cat10_CAT_010, handler, args.verbose)
-        else:
-            _cat10__run_inbound(args.port, args.tcp, "CAT-10 Ed.1.1", {_cat10_CAT_010: handler}, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
 
 decode_cat010_record = _cat10_decode_cat010_record
 
@@ -3917,11 +2118,7 @@ decode_cat010_record = _cat10_decode_cat010_record
 # same caveat as every other newly-added category this session.
 # ==========================================================================
 
-_cat11_TOPIC_ROOT = topic_root()
 
-_cat11_TOPIC_AIR    = _cat11_TOPIC_ROOT + "/air/{source}/radar/civ/aircraft"
-_cat11_TOPIC_GROUND = _cat11_TOPIC_ROOT + "/land/{source}/radar/unknown/vehicle"
-_cat11_RAW_INPUT_TOPIC = "{}/raw/asterix/cat11".format(_cat11_TOPIC_ROOT)
 _cat11_CAT_011 = 11
 
 _cat11__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
@@ -3983,65 +2180,6 @@ _cat11__ECAT = {
 _cat11__DAY = {0: "today", 1: "yesterday", 2: "tomorrow"}
 
 
-def _cat11__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat11__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat11__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat11_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat11__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat11__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat11_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
-
-
 def _cat11_parse_fspec(data: bytes, pos: int):
     bits = []
     while pos < len(data):
@@ -4088,7 +2226,10 @@ def _cat11__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -4104,7 +2245,9 @@ def _cat11__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -4121,9 +2264,41 @@ def _cat11__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
+    return out
+
+
+def _cat11__decode_bds30(mb: bytes) -> dict:
+    """BDS 3,0 ACAS Resolution Advisory."""
+    if len(mb) < 7:
+        return {}
+    v = int.from_bytes(mb[:7], "big")
+    def _bit(n): return (v >> (56 - n)) & 1
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
+        return {}
+    out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
+    if corrective:
+        out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
+        out["acas_ra_corrective"] = True
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
 
@@ -4164,27 +2339,6 @@ def _cat11__decode_bds17(mb: bytes) -> dict:
     v = int.from_bytes(mb[:7], "big")
     return {"supported_bds": [code for i, code in enumerate(_cat11__BDS17_CAPABILITY)
                                if (v >> (56 - (i + 1))) & 1]}
-
-
-def _cat11__decode_bds30(mb: bytes) -> dict:
-    """BDS 3,0 ACAS Resolution Advisory."""
-    if len(mb) < 7:
-        return {}
-    v = int.from_bytes(mb[:7], "big")
-    def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
-        return {}
-    out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
-    if corrective:
-        out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
-        out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
-    return out
 
 
 def _cat11__cartesian_to_wgs84(origin_lat: float, origin_lon: float, x_m: float, y_m: float):
@@ -4265,14 +2419,11 @@ def _cat11__decode_270(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT11__DECODE_290_NAMES = ("psr", "ssr", "mda", "mfl", "mds", "ads", "adb", "md1", "md2", "lop", "trk", "mul")
-
-
 def _cat11__decode_290(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/290 System Track Update Ages: compound, up to 2 presence bytes, LSB 0.25s."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 2)
-    names = _CAT11__DECODE_290_NAMES
+    names = ("psr", "ssr", "mda", "mfl", "mds", "ads", "adb", "md1", "md2", "lop", "trk", "mul")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         size = 2 if name == "ads" else 1
@@ -4282,14 +2433,11 @@ def _cat11__decode_290(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT11__DECODE_380_NAMES = ("mb", "adr", "comacas", "act", "ecat", "avtech")
-
-
 def _cat11__decode_380(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/380 Mode-S / ADS-B Related Data: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 1)
-    names = _CAT11__DECODE_380_NAMES
+    names = ("mb", "adr", "comacas", "act", "ecat", "avtech")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "mb":
@@ -4336,10 +2484,6 @@ def _cat11__decode_380(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT11__DECODE_390_NAMES = ("fppsid", "csn", "ifpsflightid", "flightcat", "toa", "wtc", "adep",
-                            "ades", "rwy", "cfl", "ccp", "tod", "ast", "sts")
-
-
 def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/390 Flight Plan Related Data: compound, up to 2 presence bytes.
 
@@ -4349,7 +2493,8 @@ def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     """
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 2)
-    names = _CAT11__DECODE_390_NAMES
+    names = ("fppsid", "csn", "ifpsflightid", "flightcat", "toa", "wtc", "adep",
+              "ades", "rwy", "cfl", "ccp", "tod", "ast", "sts")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "fppsid":
@@ -4424,14 +2569,11 @@ def _cat11__decode_390(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT11__DECODE_500_NAMES = ("apc", "apw", "ath", "avc", "arc", "aac")
-
-
 def _cat11__decode_500(data: bytes, pos: int) -> tuple[dict, int]:
     """I011/500 Estimated Accuracies: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat11__presence(data, pos, 1)
-    names = _CAT11__DECODE_500_NAMES
+    names = ("apc", "apw", "ath", "avc", "arc", "aac")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "apc":
@@ -4582,133 +2724,6 @@ def _cat11_decode_cat011_record(data: bytes, pos: int, site_lat=None, site_lon=N
     return track, pos
 
 
-def _cat11__make_handler(session, site, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat11_decode_cat011_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if "lat_deg" not in track or "lon_deg" not in track:
-                if verbose:
-                    print("cat11 record without map position; configure CAT11_SITE_LAT/LON for local coordinates", flush=True)
-                continue
-            ground = "vehicle_fleet" in track
-            topic = (_cat11_TOPIC_GROUND if ground else _cat11_TOPIC_AIR).format(source=_asterix_source(track))
-            publish_dual(session, topic, _hide_site(track), AsterixCat11Track)
-            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
-                publish_native(session, native_topic(semantic_topic(topic, track)),
-                               asterix_data_block(11, data[previous:pos]),
-                               "asterix", profile="cat011")
-            if verbose:
-                print("cat11 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
-    return _h
-
-
-def _cat11__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat11_CAT_011:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat11__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat11__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat11__raw_frame_payload(bytes(sample.payload), _cat11_CAT_011)
-        except ValueError as exc:
-            print("CAT-11 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-11 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat11__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat11__process_stream(_cat11_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-11 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-11 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat11__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat11__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-11 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-11 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat11__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-11 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat11__process_stream(_cat11_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat11_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-011 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT11_PORT", "50011") or 50011))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT11_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT11_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT11_INPUT_TOPIC", _cat11_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat11__env_float("CAT11_SITE_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat11__env_float("CAT11_SITE_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT11_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat11__make_handler(session, site, args.verbose)
-    try:
-        print("Zenoh CAT-11 topics:", _cat11_TOPIC_AIR, _cat11_TOPIC_GROUND, flush=True)
-        if args.zenoh_raw: _cat11__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat11__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-015 — Independent Non-Cooperative Surveillance System Target Reports,
 # Ed.1.2
@@ -4735,10 +2750,7 @@ def _cat11_main():
 # items in other categories that had to be kept raw.
 # ==========================================================================
 
-_cat15_TOPIC_ROOT = topic_root()
 
-_cat15_TOPIC_AIR      = _cat15_TOPIC_ROOT + "/air/{source}/radar/unknown/aircraft"
-_cat15_RAW_INPUT_TOPIC = "{}/raw/asterix/cat15".format(_cat15_TOPIC_ROOT)
 _cat15_CAT_015 = 15
 
 _cat15__MSG_TYPES = {
@@ -4749,65 +2761,6 @@ _cat15__MSG_TYPES = {
 _cat15__MOMU = {0: "mono_static", 1: "multi_static", 2: "other", 3: "unknown"}
 _cat15__TTAX = {0: "actual", 1: "reference", 2: "synthetic", 3: "simulated_replayed"}
 _cat15__SCD = {0: "unknown", 1: "forward", 2: "backward", 3: "static"}
-
-
-def _cat15__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat15__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat15__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat15_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat15__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat15__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat15_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat15_parse_fspec(data: bytes, pos: int):
@@ -4876,14 +2829,11 @@ def _cat15__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
-_CAT15__DECODE_270_NAMES = ("len", "wdt", "hgt", "ort")
-
-
 def _cat15__decode_270(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/270 Target Size and Orientation: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_270_NAMES
+    names = ("len", "wdt", "hgt", "ort")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if pos + 2 > len(data): return out, len(data)
@@ -4920,14 +2870,11 @@ def _cat15__decode_600(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_601_NAMES = ("gh", "rsgh", "sdgh", "ci6", "ci9", "coghhp", "coghhv", "coghha")
-
-
 def _cat15__decode_601(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/601 Geometric Height Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = _CAT15__DECODE_601_NAMES
+    names = ("gh", "rsgh", "sdgh", "ci6", "ci9", "coghhp", "coghhv", "coghha")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "gh":
@@ -4952,14 +2899,11 @@ def _cat15__decode_601(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_602_NAMES = ("hv", "rshv", "sdhv", "cohvhp")
-
-
 def _cat15__decode_602(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/602 Horizontal Velocity Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_602_NAMES
+    names = ("hv", "rshv", "sdhv", "cohvhp")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "hv":
@@ -4986,14 +2930,11 @@ def _cat15__decode_602(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_603_NAMES = ("ha", "sdha", "cohahp", "cohahv")
-
-
 def _cat15__decode_603(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/603 Horizontal Acceleration Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_603_NAMES
+    names = ("ha", "sdha", "cohahp", "cohahv")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "ha":
@@ -5022,14 +2963,11 @@ def _cat15__decode_603(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_604_NAMES = ("vv", "rsvv", "sdvv", "covvhp", "covvhv", "covvha")
-
-
 def _cat15__decode_604(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/604 Vertical Velocity Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_604_NAMES
+    names = ("vv", "rsvv", "sdvv", "covvhp", "covvhv", "covvha")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "vv":
@@ -5050,16 +2988,13 @@ def _cat15__decode_604(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_605_NAMES = ("va", "rsva", "covahp", "covahv", "covaha")
-
-
 def _cat15__decode_605(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/605 Vertical Acceleration Information (spec's own title mislabels
     this "Vertical Velocity Information" a second time — content and UAP
     position confirm it is acceleration): compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_605_NAMES
+    names = ("va", "rsva", "covahp", "covahv", "covaha")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "va":
@@ -5078,14 +3013,11 @@ def _cat15__decode_605(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_625_NAMES = ("r", "rsr", "sdr", "rr", "rsrr", "sdrr", "ra", "sdra")
-
-
 def _cat15__decode_625(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/625 Range Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = _CAT15__DECODE_625_NAMES
+    names = ("r", "rsr", "sdr", "rr", "rsrr", "sdrr", "ra", "sdra")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "r":
@@ -5118,14 +3050,11 @@ def _cat15__decode_625(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_626_NAMES = ("dv", "sddv", "da", "sdda", "codvr", "codvrr", "codvra", "codar", "codarr", "codara")
-
-
 def _cat15__decode_626(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/626 Doppler Information: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 2)
-    names = _CAT15__DECODE_626_NAMES
+    names = ("dv", "sddv", "da", "sdda", "codvr", "codvrr", "codvra", "codar", "codarr", "codara")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "dv":
@@ -5152,14 +3081,11 @@ def _cat15__decode_626(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_627_NAMES = ("az", "rsaz", "sdasz", "azr", "sdazr", "azex")
-
-
 def _cat15__decode_627(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/627 Azimuth Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_627_NAMES
+    names = ("az", "rsaz", "sdasz", "azr", "sdazr", "azex")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "az":
@@ -5185,14 +3111,11 @@ def _cat15__decode_627(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_628_NAMES = ("el", "rsel", "sdel", "er", "sder", "elex")
-
-
 def _cat15__decode_628(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/628 Elevation Information: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_628_NAMES
+    names = ("el", "rsel", "sdel", "er", "sder", "elex")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "el":
@@ -5218,14 +3141,11 @@ def _cat15__decode_628(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT15__DECODE_630_NAMES = ("dpp", "dps", "rpp", "rps")
-
-
 def _cat15__decode_630(data: bytes, pos: int) -> tuple[dict, int]:
     """I015/630 Path Quality: compound, 1 presence byte."""
     out: dict = {}
     flags, pos = _cat15__presence(data, pos, 1)
-    names = _CAT15__DECODE_630_NAMES
+    names = ("dpp", "dps", "rpp", "rps")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name in ("dpp", "dps", "rps"):
@@ -5373,133 +3293,6 @@ def _cat15_decode_cat015_record(data: bytes, pos: int, site_lat=None, site_lon=N
     return track, pos
 
 
-def _cat15__make_handler(session, site, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat15_decode_cat015_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if "lat_deg" not in track or "lon_deg" not in track:
-                if verbose:
-                    print("cat15 record without map position; configure CAT15_SITE_LAT/LON for range/azimuth georeferencing", flush=True)
-                continue
-            topic = _cat15_TOPIC_AIR.format(source=_asterix_source(track))
-            publish_dual(session, topic, _hide_site(track), AsterixCat15Track)
-            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
-                publish_native(session, native_topic(semantic_topic(topic, track)),
-                               asterix_data_block(15, data[previous:pos]),
-                               "asterix", profile="cat015")
-            if verbose:
-                print("cat15 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
-    return _h
-
-
-def _cat15__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat15_CAT_015:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat15__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat15__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat15__raw_frame_payload(bytes(sample.payload), _cat15_CAT_015)
-        except ValueError as exc:
-            print("CAT-15 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-15 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat15__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat15__process_stream(_cat15_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-15 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-15 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat15__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat15__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-15 Ed.1.2 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-15 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat15__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-15 Ed.1.2 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat15__process_stream(_cat15_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat15_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-015 Ed.1.2 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT15_PORT", "50015") or 50015))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT15_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT15_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT15_INPUT_TOPIC", _cat15_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat15__env_float("CAT15_SITE_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat15__env_float("CAT15_SITE_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT15_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat15__make_handler(session, site, args.verbose)
-    try:
-        print("Zenoh CAT-15 topics:", _cat15_TOPIC_AIR, flush=True)
-        if args.zenoh_raw: _cat15__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat15__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
-# ==========================================================================
 # ==========================================================================
 # CAT-016 — Independent Non-Cooperative Surveillance System Configuration
 # Reports, Ed.1.0
@@ -5518,72 +3311,10 @@ def _cat15_main():
 # same as CAT-015 — no field kept raw due to ambiguity.
 # ==========================================================================
 
-_cat16_TOPIC_ROOT = topic_root()
 
-_cat16_TOPIC_SENSOR    = _cat16_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat16_RAW_INPUT_TOPIC = "{}/raw/asterix/cat16".format(_cat16_TOPIC_ROOT)
 _cat16_CAT_016 = 16
 
 _cat16__MSG_TYPES = {1: "system_configuration", 2: "transmitter_receiver_configuration"}
-
-
-def _cat16__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat16__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat16__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat16_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat16__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat16__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat16_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat16_parse_fspec(data: bytes, pos: int):
@@ -5695,119 +3426,6 @@ def _cat16_decode_cat016(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat16__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat16_CAT_016:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat16__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat16__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat16__raw_frame_payload(bytes(sample.payload), _cat16_CAT_016)
-        except ValueError as exc:
-            print("CAT-16 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-16 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat16__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat16__process_stream(_cat16_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-16 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-16 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat16__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat16__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-16 Ed.1.0 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-16 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat16__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-16 Ed.1.0 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat16__process_stream(_cat16_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat16__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat16_decode_cat016(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-16 Ed.1.0"
-        topic = _cat16_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat16Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-16 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat16_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-016 Ed.1.0 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT16_PORT", "50016") or 50016))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT16_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT16_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT16_INPUT_TOPIC", _cat16_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT16_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat16__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat16__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat16__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-017 — Mode S Surveillance Coordination Function Messages, Ed.1.3
 #
@@ -5821,11 +3439,7 @@ def _cat16_main():
 # no field kept raw.
 # ==========================================================================
 
-_cat17_TOPIC_ROOT = topic_root()
 
-_cat17_TOPIC_AIR    = _cat17_TOPIC_ROOT + "/air/{source}/radar/civ/aircraft"
-_cat17_TOPIC_SENSOR = _cat17_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat17_RAW_INPUT_TOPIC = "{}/raw/asterix/cat17".format(_cat17_TOPIC_ROOT)
 _cat17_CAT_017 = 17
 
 _cat17__MSG_TYPES = {
@@ -5841,65 +3455,6 @@ _cat17__CA = {
     0: "surveillance_only", 4: "comm_ab_ground", 5: "comm_ab_airborne",
     6: "comm_ab_airborne_or_ground", 7: "dr_or_fs_set",
 }
-
-
-def _cat17__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat17__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat17__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat17_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat17__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat17__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat17_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat17_parse_fspec(data: bytes, pos: int):
@@ -5923,6 +3478,9 @@ def _cat17__skip_len_field(data: bytes, pos: int) -> int:
 def _cat17__s24(b: bytes) -> int:
     v = int.from_bytes(b, "big")
     return v - (1 << 24) if v & (1 << 23) else v
+
+
+_CAT17_POSITION_LSB_EXP = 23     # I017/045 LSB = 180 / 2**23 degrees, see the decision comment in the decoder
 
 
 def _cat17_decode_cat017_record(data: bytes, pos: int):
@@ -5960,13 +3518,12 @@ def _cat17_decode_cat017_record(data: bytes, pos: int):
             if pos + 3 > len(data): return track, len(data)
             track["tod_s"] = int.from_bytes(data[pos:pos + 3], "big") / 128.0; pos += 3
         elif frn == 7:                  # I017/045 Calculated Position WGS-84
-            # Spec text declares a +-90/+-180 semantic range, but a 24-bit
-            # signed field at this LSB tops out near +-45 deg — decoded
-            # literally as transmitted; the declared range is evidently a
-            # generic lat/lon domain annotation, not a promise this field
-            # reaches those extremes.
+            # The machine-readable spec (zoranbosnjak cat-1.3.ast) writes LSB 180/2^25 and a range of +-90 / +-180, which cannot both hold: 24 bits
+            # at 180/2^25 reach +-45 degrees only. Decision 2026-11-03: use the LSB the stated range needs, 180/2^23 (a 24-bit signed longitude then
+            # covers +-180, and it is the 24-bit scale CAT-021 I021/130 uses). NOT yet checked against the EUROCONTROL CAT-017 text or a real feed:
+            # do that before relying on CAT-017 positions (and change _CAT17_POSITION_LSB_EXP together with the encoder).
             if pos + 6 > len(data): return track, len(data)
-            scale = 180.0 / 2**25
+            scale = 180.0 / 2**_CAT17_POSITION_LSB_EXP
             track["lat_deg"] = round(_cat17__s24(data[pos:pos + 3]) * scale, 6)
             track["lon_deg"] = round(_cat17__s24(data[pos + 3:pos + 6]) * scale, 6); pos += 6
         elif frn == 8:                  # I017/070 Mode-3/A Code
@@ -6018,128 +3575,6 @@ def _cat17_decode_cat017_record(data: bytes, pos: int):
     return track, pos
 
 
-def _cat17__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat17_decode_cat017_record(data, pos)
-            if pos <= previous:
-                break
-            if "lat_deg" in track and "lon_deg" in track:
-                topic = _cat17_TOPIC_AIR.format(source=_asterix_source(track))
-                publish_dual(session, topic, track, AsterixCat17Track)
-            else:
-                topic = _cat17_TOPIC_SENSOR.format(source=_asterix_source(track))
-                publish_dual(session, topic, track, AsterixCat17Track, wrapper_field="sensor")
-            publish_native(session, native_topic(semantic_topic(topic, track)),
-                           asterix_data_block(17, data[previous:pos]),
-                           "asterix", profile="cat017")
-            if verbose:
-                print("cat17 {} -> {}".format(track.get("msg_type", "record"), topic), flush=True)
-    return _h
-
-
-def _cat17__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat17_CAT_017:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat17__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat17__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat17__raw_frame_payload(bytes(sample.payload), _cat17_CAT_017)
-        except ValueError as exc:
-            print("CAT-17 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-17 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat17__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat17__process_stream(_cat17_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-17 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-17 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat17__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat17__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-17 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-17 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat17__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-17 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat17__process_stream(_cat17_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat17_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-017 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT17_PORT", "50017") or 50017))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT17_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT17_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT17_INPUT_TOPIC", _cat17_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT17_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat17__make_handler(session, args.verbose)
-    try:
-        print("Zenoh CAT-17 topics:", _cat17_TOPIC_AIR, _cat17_TOPIC_SENSOR, flush=True)
-        if args.zenoh_raw: _cat17__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat17__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-018 — Mode S Datalink Function Messages, Ed.1.8
 #
@@ -6166,11 +3601,7 @@ def _cat17_main():
 # which is what the spec itself says it is.
 # ==========================================================================
 
-_cat18_TOPIC_ROOT = topic_root()
 
-_cat18_TOPIC_AIR    = _cat18_TOPIC_ROOT + "/air/{source}/radar/civ/aircraft"
-_cat18_TOPIC_SENSOR = _cat18_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat18_RAW_INPUT_TOPIC = "{}/raw/asterix/cat18".format(_cat18_TOPIC_ROOT)
 _cat18_CAT_018 = 18
 
 _cat18__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
@@ -6205,65 +3636,6 @@ _cat18__COM = {
 }
 
 _cat18__REPLY_DEST = {0: "data_link_only", 1: "surveillance_only", 2: "both"}
-
-
-def _cat18__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat18__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat18__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat18_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat18__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat18__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat18_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat18_parse_fspec(data: bytes, pos: int):
@@ -6303,7 +3675,10 @@ def _cat18__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -6319,7 +3694,9 @@ def _cat18__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -6336,9 +3713,16 @@ def _cat18__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
     return out
 
 
@@ -6387,18 +3771,22 @@ def _cat18__decode_bds30(mb: bytes) -> dict:
         return {}
     v = int.from_bytes(mb[:7], "big")
     def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
         return {}
     out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
     if corrective:
         out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
         out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
 
@@ -6424,10 +3812,6 @@ def _cat18__cartesian_to_wgs84(origin_lat: float, origin_lon: float, x_nm: float
     lon_scale = 111_320.0 * math.cos(math.radians(origin_lat))
     lon = origin_lon + (x_m / lon_scale if lon_scale else 0.0)
     return lat, lon
-
-
-_CAT18_DECODE_CAT018_RECORD_FLAGS = ("status", "com", "eca", "cqf", "cqf_method", "polar_position", "cartesian_position")
-_CAT18_DECODE_CAT018_RECORD_MORE = ("aircraft_id", "mode_a", "speed", "height", "heading")
 
 
 def _cat18_decode_cat018_record(data: bytes, pos: int, site_lat=None, site_lon=None):
@@ -6539,12 +3923,12 @@ def _cat18_decode_cat018_record(data: bytes, pos: int, site_lat=None, site_lon=N
         elif frn == 18:                 # I018/009 Aircraft Data Link Report Request (FX)
             if pos >= len(data): return track, len(data)
             b = data[pos]; pos += 1
-            flags = _CAT18_DECODE_CAT018_RECORD_FLAGS
+            flags = ("status", "com", "eca", "cqf", "cqf_method", "polar_position", "cartesian_position")
             requested = [name for i, name in enumerate(flags) if b & (0x80 >> i)]
             while b & 0x01:
                 if pos >= len(data): return track, len(data)
                 b = data[pos]; pos += 1
-                more = _CAT18_DECODE_CAT018_RECORD_MORE
+                more = ("aircraft_id", "mode_a", "speed", "height", "heading")
                 requested += [name for i, name in enumerate(more) if b & (0x80 >> i)]
             if requested: track["report_requested_fields"] = requested
         elif frn == 19:                 # I018/010 Transponder Communications Capability
@@ -6629,132 +4013,6 @@ def _cat18_decode_cat018_record(data: bytes, pos: int, site_lat=None, site_lon=N
     return track, pos
 
 
-def _cat18__make_handler(session, site, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat18_decode_cat018_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if "lat_deg" in track and "lon_deg" in track:
-                topic = _cat18_TOPIC_AIR.format(source=_asterix_source(track))
-                publish_dual(session, topic, _hide_site(track), AsterixCat18Track)
-            else:
-                topic = _cat18_TOPIC_SENSOR.format(source=_asterix_source(track))
-                publish_dual(session, topic, _hide_site(track), AsterixCat18Track, wrapper_field="sensor")
-            if _site_shown(track):     # the original record holds the radar-relative position, so it goes out only for a radar shown on C2
-                publish_native(session, native_topic(semantic_topic(topic, track)),
-                               asterix_data_block(18, data[previous:pos]),
-                               "asterix", profile="cat018")
-            if verbose:
-                print("cat18 {} -> {}".format(track.get("msg_type", "record"), topic), flush=True)
-    return _h
-
-
-def _cat18__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat18_CAT_018:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat18__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat18__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat18__raw_frame_payload(bytes(sample.payload), _cat18_CAT_018)
-        except ValueError as exc:
-            print("CAT-18 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-18 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat18__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat18__process_stream(_cat18_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-18 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-18 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat18__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat18__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-18 Ed.1.8 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-18 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat18__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-18 Ed.1.8 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat18__process_stream(_cat18_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat18_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-018 Ed.1.8 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT18_PORT", "50018") or 50018))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT18_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT18_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT18_INPUT_TOPIC", _cat18_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat18__env_float("CAT18_SITE_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat18__env_float("CAT18_SITE_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT18_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat18__make_handler(session, site, args.verbose)
-    try:
-        print("Zenoh CAT-18 topics:", _cat18_TOPIC_AIR, _cat18_TOPIC_SENSOR, flush=True)
-        if args.zenoh_raw: _cat18__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat18__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-019 — MLT System Status Messages, Ed.1.3
 #
@@ -6763,74 +4021,12 @@ def _cat18_main():
 # CAT-019 carries the multilateration ground station's own health/config.
 # ==========================================================================
 
-_cat19_TOPIC_ROOT = topic_root()
 
-_cat19_TOPIC_SENSOR    = _cat19_TOPIC_ROOT + "/land/{source}/mlat/neutral/sensor"
-_cat19_RAW_INPUT_TOPIC = "{}/raw/asterix/cat19".format(_cat19_TOPIC_ROOT)
 _cat19_CAT_019 = 19
 
 _cat19__MSG_TYPES = {1: "start_of_update_cycle", 2: "periodic_status", 3: "event_triggered_status"}
 _cat19__NOGO = {0: "operational", 1: "degraded", 2: "nogo", 3: "undefined"}
 _cat19__REFTR = {0: "not_present", 1: "warning", 2: "faulted", 3: "good"}
-
-
-def _cat19__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat19__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat19__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat19_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat19__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat19__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat19_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat19_parse_fspec(data: bytes, pos: int):
@@ -6849,9 +4045,6 @@ def _cat19__skip_len_field(data: bytes, pos: int) -> int:
         return len(data)
     length = data[pos]
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
-
-
-_CAT19_DECODE_CAT019_NAMES = ("reftr1", "reftr2", "reftr3", "reftr4")
 
 
 def _cat19_decode_cat019(data: bytes) -> dict | None:
@@ -6909,7 +4102,7 @@ def _cat19_decode_cat019(data: bytes) -> dict | None:
             if sensors: msg["remote_sensors"] = sensors
         elif frn == 6:                  # I019/553 Reference Transponder Detailed Status (FX)
             statuses = {}
-            names = _CAT19_DECODE_CAT019_NAMES
+            names = ("reftr1", "reftr2", "reftr3", "reftr4")
             index = 0
             while True:
                 if pos >= len(data): break
@@ -6944,214 +4137,18 @@ def _cat19_decode_cat019(data: bytes) -> dict | None:
 decode_cat019 = _cat19_decode_cat019
 
 
-def _cat19__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat19_CAT_019:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat19__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat19__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat19__raw_frame_payload(bytes(sample.payload), _cat19_CAT_019)
-        except ValueError as exc:
-            print("CAT-19 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-19 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat19__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat19__process_stream(_cat19_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-19 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-19 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat19__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat19__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-19 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-19 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat19__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-19 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat19__process_stream(_cat19_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat19__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat19_decode_cat019(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-19 Ed.1.3"
-        topic = _cat19_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat19Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-19 {} nogo={} sensors={}".format(
-                topic, msg.get("nogo"), len(msg.get("remote_sensors", []))), flush=True)
-    return _h
-
-
-def _cat19_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-019 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT19_PORT", "50019") or 50019))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT19_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT19_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT19_INPUT_TOPIC", _cat19_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT19_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat19__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat19__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat19__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-020
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat20_TOPIC_ROOT = topic_root()
-
-
-
 
 # CAT-020 is multilateration, not radar — the position is computed from time
 # differences of arrival, so it gets its own modality.
-_cat20_TOPIC_020    = _cat20_TOPIC_ROOT + "/air/{source}/mlat/civ/aircraft"
-_cat20_RAW_INPUT_TOPIC = "{}/raw/asterix/cat20".format(_cat20_TOPIC_ROOT)
 
 _cat20_CAT_020 = 0x14
 
 _cat20__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
 
-def _cat20__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-def _cat20__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-def _cat20_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat20__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat20__recv_exact(sock, length - 3)
-        yield cat, data
-
-def _cat20_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 def _cat20_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -7196,7 +4193,10 @@ def _cat20__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -7211,7 +4211,9 @@ def _cat20__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -7253,9 +4255,16 @@ def _cat20__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
     return out
 
 # BDS 1,0/1,7 bit layouts: pyModeS src/pyModeS/decoder/bds/bds10.py and
@@ -7303,22 +4312,23 @@ def _cat20__decode_bds30(mb: bytes) -> dict:
         return {}
     v = int.from_bytes(mb[:7], "big")
     def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
         return {}
     out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
     if corrective:
         out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
         out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
-
-_MSG310 = ("", "towing_aircraft", "follow_me", "runway_check", "emergency_operation", "work_in_progress")
-
 
 def _cat20_decode_cat020_record(data: bytes, pos: int):
     """Decode one EUROCONTROL CAT-020 Edition 1.11 MLAT record."""
@@ -7445,6 +4455,14 @@ def _cat20_decode_cat020_record(data: bytes, pos: int):
             b = data[pos]; pos += 1
             if b & 0x80: track["in_trouble"] = True
             msg_type = b & 0x7F
+            _MSG310 = (
+                "",
+                "towing_aircraft",
+                "follow_me",
+                "runway_check",
+                "emergency_operation",
+                "work_in_progress",
+            )
             if msg_type:
                 track["preprog_msg"] = (
                     _MSG310[msg_type]
@@ -7515,136 +4533,6 @@ def _cat20_decode_cat020_record(data: bytes, pos: int):
             break
     return track, pos
 
-def _cat20__pub(pub, track: dict, label: str, verbose: bool):
-    if "lat_deg" not in track or "lon_deg" not in track:
-        return
-    publish_dual(pub, _cat20_TOPIC_020.format(source=_asterix_source(track)),
-                 track, AsterixCat20Track)
-    if verbose:
-        ident = (track.get("icao24") or track.get("callsign") or
-                 track.get("radar_id") or track.get("track_num") or "?")
-        print("PUB {} {} lat={:.4f} lon={:.4f} sq={} alt={}".format(
-            label, ident,
-            track.get("lat_deg", 0), track.get("lon_deg", 0),
-            track.get("squawk", "----"),
-            track.get("alt_baro_ft") or track.get("alt_geom_ft") or
-            track.get("calc_alt_ft") or "---",
-        ), flush=True)
-
-def _cat20__make_cat020_handler(pub):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat20_decode_cat020_record(data, pos)
-            if pos <= previous:
-                break
-            if len(track) > 2:
-                _cat20__pub(pub, track, "cat20", verbose)
-                publish_native(pub, native_topic(semantic_topic(
-                                   _cat20_TOPIC_020.format(source=_asterix_source(track)), track)),
-                               asterix_data_block(20, data[previous:pos]),
-                               "asterix", profile="cat020")
-    return _h
-
-def _cat20__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat20__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat20__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat20__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat20__process_tcp_conn(conn, addr, label, handlers, verbose):
-    try:
-        _cat20__process_stream(_cat20_iter_frames_tcp(conn), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-def _cat20__run_inbound(port: int, use_tcp: bool, label: str, handlers: dict, verbose: bool):
-    ip = _cat20__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=_cat20__process_tcp_conn,
-                args=(conn, addr, label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        _cat20__process_stream(_cat20_iter_frames_udp(sock), handlers, verbose)
-
-
-
-def _cat20_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-020 Ed.1.11 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT20_PORT", "50020") or 50020))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT20_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT20_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT20_INPUT_TOPIC", _cat20_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port: parser.error("--port or CAT20_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat20__make_cat020_handler(session)
-    try:
-        if args.zenoh_raw: _cat20__run_zenoh_raw(session, args.input_topic, _cat20_CAT_020, handler, args.verbose)
-        else: _cat20__run_inbound(args.port, args.tcp, "CAT-20 Ed.1.11", {_cat20_CAT_020: handler}, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
 
 decode_cat020_record = _cat20_decode_cat020_record
 
@@ -7653,39 +4541,9 @@ decode_cat020_record = _cat20_decode_cat020_record
 # CAT-021
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat21_TOPIC_ROOT = topic_root()
-
-
-
 
 # CAT-021 carries ADS-B reports. The ground station relayed them; it did not
 # sense the target, so the modality is `adsb`, not `radar`.
-_cat21_TOPIC_021    = _cat21_TOPIC_ROOT + "/air/{source}/adsb/civ/aircraft"
-_cat21_RAW_INPUT_TOPIC = "{}/raw/asterix/cat21".format(_cat21_TOPIC_ROOT)
 
 _cat21_CAT_021 = 0x15
 
@@ -7698,58 +4556,16 @@ _cat21__EMITTER_CATEGORY = {
     14: "emergency vehicle", 15: "service vehicle",    16: "ground obstruction",
 }
 
-def _cat21__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
+# I021/090 NACp -> 95% horizontal Estimated Position Uncertainty, meters.
+# RTCA DO-260B Table 2-14 (Navigation Accuracy Category for Position). Codes
+# 12-15 are reserved/unused, deliberately absent rather than guessed. Cross-checked
+# against pyModeS's own table (github.com/junzis/pyModeS,
+# src/pyModeS/_uncertainty.py, dict `NACp`) rather than transcribed from memory.
+_cat21__NACP_EPU_M = {
+    0: None,   1: 18520, 2: 7408, 3: 3704, 4: 1852, 5: 926,
+    6: 556,    7: 185,   8: 93,   9: 30,   10: 10,   11: 3,
+}
 
-def _cat21__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-def _cat21_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat21__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat21__recv_exact(sock, length - 3)
-        yield cat, data
-
-def _cat21_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 def _cat21_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -7788,7 +4604,10 @@ def _cat21__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -7803,7 +4622,9 @@ def _cat21__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -7819,9 +4640,16 @@ def _cat21__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
     return out
 
 # BDS 1,0/1,7 bit layouts: pyModeS src/pyModeS/decoder/bds/bds10.py and
@@ -7869,35 +4697,24 @@ def _cat21__decode_bds30(mb: bytes) -> dict:
         return {}
     v = int.from_bytes(mb[:7], "big")
     def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
         return {}
     out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
     if corrective:
         out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
         out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
-def _cat21__pub(pub, track: dict, label: str, verbose: bool):
-    if "lat_deg" not in track or "lon_deg" not in track:
-        return
-    publish_dual(pub, _cat21_TOPIC_021.format(source=_asterix_source(track)),
-                 track, AsterixCat21Track)
-    if verbose:
-        ident = (track.get("icao24") or track.get("callsign") or
-                 track.get("radar_id") or track.get("track_num") or "?")
-        print("PUB {} {} lat={:.4f} lon={:.4f} sq={} alt={}".format(
-            label, ident,
-            track.get("lat_deg", 0), track.get("lon_deg", 0),
-            track.get("squawk", "----"),
-            track.get("alt_baro_ft") or track.get("alt_geom_ft") or
-            track.get("calc_alt_ft") or "---",
-        ), flush=True)
 
 def _cat21__skip_len_field(data: bytes, pos: int) -> int:
     if pos >= len(data):
@@ -7921,12 +4738,94 @@ def _cat21__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
-_CAT21_DECODE_CAT021_RECORD_SIZES = (2, 2, 2, 1)
-_CAT21_DECODE_CAT021_RECORD_NAMES = ("aircraft_status", "target_descriptor", "mode3a", "quality", "trajectory",
-                                     "amplitude", "geometric_height", "flight_level", "selected_altitude",
-                                     "final_altitude", "air_speed", "true_air_speed", "mag_heading", "baro_vr",
-                                     "geo_vr", "ground_vector", "track_angle_rate", "target_id", "target_status",
-                                     "met", "roll", "acas_ra", "surface_capabilities")
+# ---- CAT-021 ENCODER ------------------------------------------------------------------------------------------------------------------------
+# The reverse of _cat21_decode_cat021_record below (tests/test_cat021_encode.py round trip). Items, as FRN: 1 I021/010 SAC/SIC, 2 I021/040 target report
+# descriptor (+ first extension for on-ground / SIM / TST), 3 I021/161 track number, 7 I021/131 high-resolution position (180/2^30 deg), 11 I021/080 target address,
+# 12 I021/073 time of reception (1/128 s), 16 I021/140 geometric height (6.25 ft), 19 I021/070 Mode-3/A, 21 I021/145 flight level (25 ft), 26 I021/160 ground vector
+# (2^-14 NM/s, 360/65536 deg), 29 I021/170 target identification. None when the track has no position or an out-of-range value.
+
+def _cat21_encode_fspec(frns: list[int]) -> bytes:
+    octets = [0] * ((max(frns) + 6) // 7)
+    for frn in frns:
+        octets[(frn - 1) // 7] |= 1 << (7 - ((frn - 1) % 7))
+    for index in range(len(octets) - 1):
+        octets[index] |= 1
+    return bytes(octets)
+
+
+def _cat21_clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+def encode_cat021_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-021 Ed.2.x ADS-B target report record for a normalized track, or None when it cannot be one."""
+    try:
+        lat, lon = float(track.get("lat_deg")), float(track.get("lon_deg"))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    sac = int(track.get("sac", sac)); sic = int(track.get("sic", sic))
+    if not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    descriptor = [0x00]                                           # ATP 0 = 24-bit ICAO address, ARC 0 = 25 ft resolution
+    if track.get("on_ground") or track.get("simulated") or track.get("test_target"):
+        descriptor[0] |= 0x01                                     # FX
+        extension = (0x40 if track.get("on_ground") else 0) | (0x20 if track.get("simulated") else 0) | (0x10 if track.get("test_target") else 0)
+        descriptor.append(extension)
+    items: dict[int, bytes] = {
+        1: bytes([sac, sic]),
+        2: bytes(descriptor),
+        7: struct.pack(">ii", round(lat * (1 << 30) / 180), round(lon * (1 << 30) / 180)),
+        12: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big"),
+    }
+    number = track.get("track_num")
+    if number is not None:
+        if not 0 <= int(number) <= 0x0FFF:
+            return None
+        items[3] = int(number).to_bytes(2, "big")
+    icao = str(track.get("icao24") or "")
+    if len(icao) == 6:
+        try:
+            items[11] = bytes.fromhex(icao)
+        except ValueError:
+            return None
+    geo = track.get("alt_geom_ft", None if track.get("geo_alt_m") is None else float(track["geo_alt_m"]) / 0.3048)
+    if geo is not None:
+        items[16] = struct.pack(">h", _cat21_clamp(round(float(geo) / 6.25), -32768, 32767))
+    baro = track.get("alt_baro_ft", None if track.get("baro_alt_m") is None else float(track["baro_alt_m"]) / 0.3048)
+    if baro is not None:
+        items[21] = struct.pack(">h", _cat21_clamp(round(float(baro) / 25), -32768, 32767))
+    squawk = track.get("squawk")
+    if squawk not in (None, ""):
+        try:
+            items[19] = (int(str(squawk), 8) & 0x0FFF).to_bytes(2, "big")
+        except ValueError:
+            pass
+    speed, heading = track.get("speed_ms"), track.get("heading_deg")
+    if speed is not None and heading is not None:
+        raw_speed = _cat21_clamp(round(float(speed) / 1852 * (1 << 14)), 0, 0x7FFF)
+        items[26] = struct.pack(">HH", raw_speed, round(float(heading) % 360 / 360 * 65536) & 0xFFFF)
+    callsign = str(track.get("callsign") or "").upper()[:8].ljust(8)
+    if callsign.strip() and all(c in _cat21__CHARSET_6BIT for c in callsign):
+        bits = 0
+        for c in callsign:
+            bits = (bits << 6) | _cat21__CHARSET_6BIT.index(c)
+        items[29] = bits.to_bytes(6, "big")
+    frns = sorted(items)
+    return _cat21_encode_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def encode_cat021(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-021 data block (category 21, 2-byte length, records) of the tracks that can be encoded; b"" when none can."""
+    records = [r for r in (encode_cat021_record(t, sac, sic) for t in tracks) if r]
+    if not records:
+        return b""
+    body = b"".join(records)
+    return bytes([21]) + (len(body) + 3).to_bytes(2, "big") + body
 
 
 def _cat21_decode_cat021_record(data: bytes, pos: int):
@@ -8037,6 +4936,9 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
                 if extent == 1:
                     track["nic_baro"] = bool(b & 0x80)
                     track["sil"] = (b >> 5) & 3; track["nac_p"] = (b >> 1) & 15
+                    epu_m = _cat21__NACP_EPU_M.get(track["nac_p"])
+                    if epu_m is not None:
+                        track["position_accuracy_m"] = epu_m
                 elif extent == 2:
                     track["sil_per_sample"] = bool(b & 0x20)
                     track["sda"] = (b >> 3) & 3; track["gva"] = (b >> 1) & 3
@@ -8101,7 +5003,7 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
         elif frn == 30:                 # I021/220
             try: flags, pos = _cat21__presence(data, pos, 1)
             except ValueError: return track, len(data)
-            sizes = _CAT21_DECODE_CAT021_RECORD_SIZES
+            sizes = (2, 2, 2, 1)
             for index, size in enumerate(sizes):
                 if index < len(flags) and flags[index]:
                     if not need(size): return track, len(data)
@@ -8199,7 +5101,11 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
         elif frn == 41:                 # I021/295
             try: flags, pos = _cat21__presence(data, pos, 4)
             except ValueError: return track, len(data)
-            names = _CAT21_DECODE_CAT021_RECORD_NAMES
+            names = ("aircraft_status", "target_descriptor", "mode3a", "quality", "trajectory",
+                     "amplitude", "geometric_height", "flight_level", "selected_altitude",
+                     "final_altitude", "air_speed", "true_air_speed", "mag_heading", "baro_vr",
+                     "geo_vr", "ground_vector", "track_angle_rate", "target_id", "target_status",
+                     "met", "roll", "acas_ra", "surface_capabilities")
             for index, name in enumerate(names):
                 if index < len(flags) and flags[index]:
                     if not need(1): return track, len(data)
@@ -8213,121 +5119,6 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
     return track, pos
 
 
-def _cat21__make_cat021_handler(pub):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat21_decode_cat021_record(data, pos)
-            if pos <= previous:
-                break
-            if len(track) > 2:
-                _cat21__pub(pub, track, "cat21", verbose)
-                publish_native(pub, native_topic(semantic_topic(
-                                   _cat21_TOPIC_021.format(source=_asterix_source(track)), track)),
-                               asterix_data_block(21, data[previous:pos]),
-                               "asterix", profile="cat021")
-    return _h
-
-def _cat21__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat21__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat21__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat21__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat21__process_tcp_conn(conn, addr, label, handlers, verbose):
-    try:
-        _cat21__process_stream(_cat21_iter_frames_tcp(conn), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-def _cat21__run_inbound(port: int, use_tcp: bool, label: str, handlers: dict, verbose: bool):
-    ip = _cat21__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=_cat21__process_tcp_conn,
-                args=(conn, addr, label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        _cat21__process_stream(_cat21_iter_frames_udp(sock), handlers, verbose)
-
-
-
-def _cat21_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-021 Ed.2.7 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT21_PORT", "50021") or 50021))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT21_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT21_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT21_INPUT_TOPIC", _cat21_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port: parser.error("--port or CAT21_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat21__make_cat021_handler(session)
-    try:
-        if args.zenoh_raw: _cat21__run_zenoh_raw(session, args.input_topic, _cat21_CAT_021, handler, args.verbose)
-        else: _cat21__run_inbound(args.port, args.tcp, "CAT-21 Ed.2.7", {_cat21_CAT_021: handler}, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
 decode_cat021_record = _cat21_decode_cat021_record
 
 
@@ -8340,10 +5131,7 @@ decode_cat021_record = _cat21_decode_cat021_record
 # CAT-019 has to CAT-020, and CAT-034 has to CAT-048.
 # ==========================================================================
 
-_cat23_TOPIC_ROOT = topic_root()
 
-_cat23_TOPIC_SENSOR    = _cat23_TOPIC_ROOT + "/land/{source}/cns_atm/neutral/sensor"
-_cat23_RAW_INPUT_TOPIC = "{}/raw/asterix/cat23".format(_cat23_TOPIC_ROOT)
 _cat23_CAT_023 = 23
 
 _cat23__REPORT_TYPES = {1: "ground_station_status", 2: "service_status", 3: "service_statistics"}
@@ -8365,65 +5153,6 @@ _cat23__STAT_TYPES = {
     29: "aircraft_target_airborne_in", 30: "aircraft_target_ground_in",
     31: "ground_vehicle_target_in", 32: "tcp_2slot_in",
 }
-
-
-def _cat23__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat23__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat23__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat23_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat23__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat23__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat23_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat23_parse_fspec(data: bytes, pos: int):
@@ -8517,120 +5246,6 @@ def _cat23_decode_cat023(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat23__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat23_CAT_023:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat23__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat23__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat23__raw_frame_payload(bytes(sample.payload), _cat23_CAT_023)
-        except ValueError as exc:
-            print("CAT-23 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-23 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat23__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat23__process_stream(_cat23_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-23 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-23 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat23__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat23__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-23 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-23 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat23__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-23 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat23__process_stream(_cat23_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat23__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat23_decode_cat023(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-23 Ed.1.3"
-        topic = _cat23_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat23Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-23 {} type={} service={}".format(
-                topic, msg.get("report_type"), msg.get("service_type")), flush=True)
-    return _h
-
-
-def _cat23_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-023 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT23_PORT", "50023") or 50023))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT23_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT23_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT23_INPUT_TOPIC", _cat23_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT23_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat23__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat23__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat23__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-025 — CNS/ATM Ground System Status Reports, Ed.1.6
 #
@@ -8646,10 +5261,7 @@ def _cat23_main():
 # rather than fabricating reserved-slot names.
 # ==========================================================================
 
-_cat25_TOPIC_ROOT = topic_root()
 
-_cat25_TOPIC_SENSOR    = _cat25_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat25_RAW_INPUT_TOPIC = "{}/raw/asterix/cat25".format(_cat25_TOPIC_ROOT)
 _cat25_CAT_025 = 25
 
 _cat25__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
@@ -8671,65 +5283,6 @@ _cat25__STAT_TYPES = {
     0: "unknown_messages", 1: "too_old_messages", 2: "failed_conversions",
     3: "total_received", 4: "total_transmitted",
 }
-
-
-def _cat25__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat25__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat25__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat25_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat25__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat25__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat25_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat25_parse_fspec(data: bytes, pos: int):
@@ -8856,119 +5409,6 @@ def _cat25_decode_cat025(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat25__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat25_CAT_025:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat25__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat25__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat25__raw_frame_payload(bytes(sample.payload), _cat25_CAT_025)
-        except ValueError as exc:
-            print("CAT-25 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-25 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat25__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat25__process_stream(_cat25_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-25 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-25 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat25__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat25__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-25 Ed.1.6 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-25 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat25__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-25 Ed.1.6 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat25__process_stream(_cat25_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat25__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat25_decode_cat025(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-25 Ed.1.6"
-        topic = _cat25_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat25Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-25 {} status={}".format(topic, msg.get("overall_status")), flush=True)
-    return _h
-
-
-def _cat25_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-025 Ed.1.6 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT25_PORT", "50025") or 50025))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT25_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT25_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT25_INPUT_TOPIC", _cat25_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT25_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat25__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat25__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat25__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-032 — Miniplan Reports to an SDPS, Ed.1.2
 #
@@ -8976,7 +5416,7 @@ def _cat25_main():
 # Processing System) and an SDPS (Surveillance Data Processing System): no
 # position field exists anywhere in this category (it correlates a flight
 # plan to a track number, it isn't a surveillance report). Like CAT-002's
-# handler, publish_dual's protobuf (binary) view silently no-ops when
+# handler, the protobuf (binary) view silently no-ops when
 # lat_deg/lon_deg are absent from the dict (its own try/except around the
 # protobuf encode step) — the JSON view still publishes unconditionally, so
 # this is the same accepted behaviour as every other position-less status
@@ -8989,10 +5429,7 @@ def _cat25_main():
 # FAMILY first and selecting the matching table, not guessed.
 # ==========================================================================
 
-_cat32_TOPIC_ROOT = topic_root()
 
-_cat32_TOPIC_SENSOR    = _cat32_TOPIC_ROOT + "/air/{source}/fpps/civ/miniplan"
-_cat32_RAW_INPUT_TOPIC = "{}/raw/asterix/cat32".format(_cat32_TOPIC_ROOT)
 _cat32_CAT_032 = 32
 
 _cat32__FAMILY = {0: "invalid", 1: "fpps", 2: "suc_fdps"}
@@ -9021,65 +5458,6 @@ _cat32__TOD_TYPE = {
 _cat32__DAY = {0: "today", 1: "yesterday", 2: "tomorrow", 3: "invalid"}
 _cat32__STAND_STATUS = {0: "empty", 1: "occupied", 2: "unknown", 3: "invalid"}
 _cat32__STAND_AVAIL = {0: "available", 1: "not_available", 2: "unknown", 3: "invalid"}
-
-
-def _cat32__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat32__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat32__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat32_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat32__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat32__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat32_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat32_parse_fspec(data: bytes, pos: int):
@@ -9117,14 +5495,11 @@ def _cat32__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], i
     return present, pos
 
 
-_CAT32__DECODE_500_NAMES = ("ifi", "rvp", "rds", "tod", "ast", "sts", "sid", "star")
-
-
 def _cat32__decode_500(data: bytes, pos: int) -> tuple[dict, int]:
     """I032/500 Supplementary Flight Data: compound, up to 2 presence bytes."""
     out: dict = {}
     flags, pos = _cat32__presence(data, pos, 2)
-    names = _CAT32__DECODE_500_NAMES
+    names = ("ifi", "rvp", "rds", "tod", "ast", "sts", "sid", "star")
     for index, name in enumerate(names):
         if index >= len(flags) or not flags[index]: continue
         if name == "ifi":
@@ -9278,156 +5653,13 @@ def _cat32_decode_cat032(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat32__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat32_CAT_032:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat32__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat32__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat32__raw_frame_payload(bytes(sample.payload), _cat32_CAT_032)
-        except ValueError as exc:
-            print("CAT-32 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-32 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat32__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat32__process_stream(_cat32_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-32 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-32 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat32__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat32__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-32 Ed.1.2 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-32 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat32__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-32 Ed.1.2 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat32__process_stream(_cat32_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat32__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat32_decode_cat032(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-32 Ed.1.2"
-        topic = _cat32_TOPIC_SENSOR.format(source=_asterix_source({"sac": msg.get("server_sac", 0), "sic": msg.get("server_sic", 0)}))
-        publish_dual(session, topic, msg, AsterixCat32Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-32 {} nature={}".format(topic, msg.get("nature", msg.get("nature_raw"))), flush=True)
-    return _h
-
-
-def _cat32_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-032 Ed.1.2 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT32_PORT", "50032") or 50032))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT32_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT32_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT32_INPUT_TOPIC", _cat32_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT32_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat32__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat32__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat32__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-034
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat34_TOPIC_ROOT = topic_root()
-
-
-
 
 # The observer and the observed are both a radar here: CAT-034 reports the
 # radar's own service status, so the radar is the tracked object.
-_cat34_TOPIC_SENSOR = _cat34_TOPIC_ROOT + "/land/{source}/radar/neutral/radar"
-_cat34_RAW_INPUT_TOPIC = "{}/raw/asterix/cat34".format(_cat34_TOPIC_ROOT)
 
 _cat34_CAT_034 = 0x22
 
@@ -9440,9 +5672,6 @@ _cat34__COUNT_LABELS = {
     11: "mil_id",
 }
 
-def _cat34__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
 
 def _cat34__coverage_range_m(msg: dict, configured_range_m: float = 0.0) -> tuple[int | None, str | None]:
     """Return (range_m, source): an advertised CAT-034 range first, then an
@@ -9459,59 +5688,6 @@ def _cat34__coverage_range_m(msg: dict, configured_range_m: float = 0.0) -> tupl
     if math.isfinite(configured_range_m) and configured_range_m > 0:
         return round(configured_range_m), "configured"
     return None, None
-
-def _cat34__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-def _cat34__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-def _cat34_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat34__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat34__recv_exact(sock, length - 3)
-        yield cat, data
-
-def _cat34_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 def _cat34_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -9531,9 +5707,6 @@ def _cat34__s24(b: bytes) -> int:
     """Sign-extend a 3-byte big-endian integer."""
     raw = (b[0] << 16) | (b[1] << 8) | b[2]
     return raw - (1 << 24) if raw >= (1 << 23) else raw
-
-_CAT34__DECODE_I034_050_CHANNEL_NAMES = ("none", "a", "b", "diversity")
-
 
 def _cat34__decode_i034_050(data: bytes, pos: int) -> tuple[dict, int]:
     """I034/050 System Configuration and Status — compound."""
@@ -9559,7 +5732,7 @@ def _cat34__decode_i034_050(data: bytes, pos: int) -> tuple[dict, int]:
         out["sys_ovl_xmt"] = bool(com & 0x08)
         out["sys_msc_connected"] = not bool(com & 0x04)
         out["sys_tsv_invalid"] = bool(com & 0x02)
-    channel_names = _CAT34__DECODE_I034_050_CHANNEL_NAMES
+    channel_names = ("none", "a", "b", "diversity")
     for prefix, mask, size in (("psr", 0x10, 1), ("ssr", 0x08, 1),
                                ("mds", 0x04, 2)):
         if sf & mask:
@@ -9623,11 +5796,6 @@ def _cat34__skip_len_field(data: bytes, pos: int) -> int:
     length = data[pos]
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
 
-_FILT034 = {0: "invalid", 1: "weather", 2: "jamming", 3: "psr",
-            4: "ssr_mode_s", 5: "combined", 6: "enhanced_surveillance",
-            7: "psr_enhanced", 8: "psr_enhanced_ssr_not_aoi", 9: "all"}
-
-
 def _cat34_decode_cat034(data: bytes) -> dict | None:
     if len(data) < 1:
         return None
@@ -9678,6 +5846,9 @@ def _cat34_decode_cat034(data: bytes) -> dict | None:
             pos += 8
         elif frn == 9:                  # I034/110  Data Filter (1 byte)
             if pos + 1 > len(data): break
+            _FILT034 = {0: "invalid", 1: "weather", 2: "jamming", 3: "psr",
+                        4: "ssr_mode_s", 5: "combined", 6: "enhanced_surveillance",
+                        7: "psr_enhanced", 8: "psr_enhanced_ssr_not_aoi", 9: "all"}
             msg["data_filter"] = _FILT034.get(data[pos], "type_{}".format(data[pos]))
             pos += 1
         elif frn == 10:                 # I034/120 3D Position of Data Source (fixed 8 bytes)
@@ -9697,311 +5868,6 @@ def _cat34_decode_cat034(data: bytes) -> dict | None:
             break
     return msg if msg else None
 
-def _cat34__make_cat034_handler(pub_sensor, site, radar_name, configured_range_m=0.0):
-    # A configured site is a fallback for feeds that omit I034/120. Live
-    # positions are stored per SAC/SIC: one process may receive several radar
-    # heads, and a single mutable site would make them overwrite each other.
-    default_site = (
-        (float(site[0]), float(site[1]))
-        if site[0] is not None and site[1] is not None
-        else None
-    )
-    sites:          dict[str, tuple[float, float]] = {}
-    missing_sites:  set[str] = set()
-    _first_seen:   dict[str, float] = {}
-    _sweep:        dict[str, dict]  = {}   # key → {north_ts, rotation_s, status}
-    _sweep_lock    = threading.Lock()
-    _sweep_active: set[str]         = set()
-    _keepalive:    dict[str, dict]  = {}   # key → last full status
-    _keepalive_active: set[str]     = set()
-    _ka_lock       = threading.Lock()
-    _pos_hist:     dict[str, tuple] = {}   # key → (ts, lat, lon) for speed/course
-    _ranges:       dict[str, int] = {}     # key → last advertised/configured range
-    _range_sources: dict[str, str] = {}    # key → "advertised" | "configured"
-    KEEPALIVE_S    = 60   # republish site marker every 60 s so ATAK never loses it
-
-    def _publish_status(payload: dict):
-        """Publish a status without the radar's position unless the admin console shows this radar on C2 (radar_privacy)."""
-        show = radar_privacy.show_on_c2(payload.get("sac"), payload.get("sic"))
-        publish_dual(
-            pub_sensor,
-            _cat34_TOPIC_SENSOR.format(source=_asterix_source(payload)),
-            radar_privacy.public_status(payload, show),
-            AsterixCat34Status,
-            wrapper_field="sensor",
-            json_only=not show,
-        )
-
-    def _keepalive_thread(key: str):
-        """Republish the last known full status every KEEPALIVE_S seconds.
-        This keeps the ATAK radar site marker alive even when the radar is offline."""
-        while True:
-            time.sleep(KEEPALIVE_S)
-            with _ka_lock:
-                status = _keepalive.get(key)
-            if status is None:
-                return
-            payload = dict(status)
-            payload["_ts"] = time.time()
-            _publish_status(payload)
-
-    def _sweep_thread(key: str):
-        """Publish radar beam CoT at 5 Hz using dead-reckoned antenna azimuth."""
-        while True:
-            time.sleep(0.2)
-            with _sweep_lock:
-                s = _sweep.get(key)
-            if s is None:
-                return
-            rot = s.get("rotation_s")
-            if not rot:
-                continue
-            # Stop animating if no north marker for > 3 rotations (radar offline)
-            if time.time() - s["north_ts"] > rot * 3:
-                continue
-            if not radar_privacy.show_on_c2(s["status"].get("sac"), s["status"].get("sic")):
-                continue    # the beam is drawn around the radar marker: without the marker there is nothing to publish
-            az = (time.time() - s["north_ts"]) / rot * 360.0 % 360.0
-            payload = dict(s["status"])
-            payload["sweep_azimuth_deg"] = round(az, 1)
-            payload["_ts"] = time.time()
-            _publish_status(payload)
-
-    def _h(data: bytes, verbose: bool):
-        msg = _cat34_decode_cat034(data)
-        if not msg:
-            return
-        mtype = msg.get("msg_type", "?")
-        tod   = msg.get("tod_s")
-        rot   = msg.get("rotation_s")
-        if verbose:
-            print("CAT-034 {} tod={} rot={}s psr={} ssr={} mds={} "
-                  "cal_az={} cal_rng={}".format(
-                mtype,
-                "{:.2f}".format(tod) if tod else "-",
-                "{:.2f}".format(rot) if rot else "-",
-                msg.get("psr_status", "-"), msg.get("ssr_status", "-"),
-                msg.get("mds_status", "-"),
-                msg.get("collimation_az_deg", "-"),
-                msg.get("collimation_rng_nm", "-"),
-            ), flush=True)
-
-        if not pub_sensor:
-            return
-
-        sac = msg.get("sac", 0); sic = msg.get("sic", 0)
-        key = "{}-{}".format(sac, sic)
-        # Self-configure each radar independently from I034/120. VERA-NG and
-        # other multi-sensor feeds commonly multiplex several SAC/SIC sources.
-        if msg.get("site_lat") is not None and msg.get("site_lon") is not None:
-            sites[key] = (float(msg["site_lat"]), float(msg["site_lon"]))
-            missing_sites.discard(key)
-        active_site = sites.get(key, default_site)
-        if active_site is None:
-            if key not in missing_sites:
-                print(
-                    "CAT-034 SAC{}/SIC{} has no site position; "
-                    "send I034/120 or configure CAT34_RADAR_LAT/LON".format(sac, sic),
-                    flush=True,
-                )
-                missing_sites.add(key)
-            return
-        site_lat, site_lon = active_site
-        radar_privacy.record_site(sac, sic, site_lat, site_lon)
-
-        now = time.time()
-        range_m, range_source = _cat34__coverage_range_m(msg, configured_range_m)
-        if range_m is not None:
-            _ranges[key] = range_m
-            _range_sources[key] = range_source
-
-        if mtype == "north_marker":
-            _first_seen.setdefault(key, now)
-
-            # Compute speed and course from successive position reports (mobile platform support)
-            speed_ms = heading_deg = None
-            prev = _pos_hist.get(key)
-            if prev:
-                dt = now - prev[0]
-                if 0 < dt < 3600:
-                    dlat = (site_lat - prev[1]) * 111320.0
-                    dlon = (site_lon - prev[2]) * 111320.0 * math.cos(math.radians(site_lat))
-                    dist_m = math.hypot(dlat, dlon)
-                    speed_ms = round(dist_m / dt, 2)
-                    if dist_m > 1.0:
-                        heading_deg = round((math.degrees(math.atan2(dlon, dlat)) + 360) % 360, 1)
-            _pos_hist[key] = (now, site_lat, site_lon)
-
-            status = {
-                "_src":        "ASTERIX CAT-34 Ed.1.29",
-                "_ts":         now,
-                "sensor_type": "radar",
-                "sensor_id":   "CAT34-{}-{}".format(sac, sic),
-                "sensor_name": radar_name or "RADAR SAC{}/SIC{}".format(sac, sic),
-                "lat_deg":     site_lat,
-                "lon_deg":     site_lon,
-                "online_since": _first_seen[key],
-            }
-            if key in _ranges:
-                status["radar_range_m"] = _ranges[key]
-                if _range_sources.get(key):
-                    status["radar_range_source"] = _range_sources[key]
-            if speed_ms is not None:
-                status["speed_ms"]    = speed_ms
-            if heading_deg is not None:
-                status["heading_deg"] = heading_deg
-            for k, v in msg.items():
-                if k == "tod_s":
-                    status["radar_clock_s"] = v
-                else:
-                    status[k] = v
-
-            with _sweep_lock:
-                existing = _sweep.get(key, {})
-                _sweep[key] = {
-                    "north_ts":   now,
-                    "rotation_s": rot or existing.get("rotation_s", 4.0),
-                    "status":     status,
-                }
-                start_thread = key not in _sweep_active
-                _sweep_active.add(key)
-
-            # Update keepalive store and start keepalive thread on first north marker
-            with _ka_lock:
-                _keepalive[key] = status
-                start_ka = key not in _keepalive_active
-                _keepalive_active.add(key)
-
-            # Publish the full status update (no sweep azimuth — just the site marker)
-            _publish_status(status)
-
-            if start_thread:
-                threading.Thread(target=_sweep_thread, args=(key,),
-                                  daemon=True).start()
-            if start_ka:
-                threading.Thread(target=_keepalive_thread, args=(key,),
-                                  daemon=True).start()
-
-        elif mtype == "sector_crossing":
-            # Re-sync virtual north_ts so azimuth stays accurate between north markers
-            sector_deg = msg.get("sector_deg", 0.0)
-            with _sweep_lock:
-                s = _sweep.get(key)
-                if s and s.get("rotation_s"):
-                    s["north_ts"] = now - sector_deg / 360.0 * s["rotation_s"]
-
-    return _h
-
-def _cat34__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat34__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat34__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat34__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat34__process_tcp_conn(conn, addr, label, handlers, verbose):
-    try:
-        _cat34__process_stream(_cat34_iter_frames_tcp(conn), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-def _cat34__run_inbound(port: int, use_tcp: bool, label: str, handlers: dict, verbose: bool):
-    ip = _cat34__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=_cat34__process_tcp_conn,
-                args=(conn, addr, label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        _cat34__process_stream(_cat34_iter_frames_udp(sock), handlers, verbose)
-
-
-
-def _cat34_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-034 Ed.1.29 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT34_PORT", "50034") or 50034))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT34_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT34_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT34_INPUT_TOPIC", _cat34_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat34__env_float("CAT34_RADAR_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat34__env_float("CAT34_RADAR_LON"))
-    parser.add_argument("--site-name", default=os.environ.get("CAT34_RADAR_NAME", ""))
-    parser.add_argument(
-        "--radar-range-m",
-        type=float,
-        default=_cat34__env_float("CAT34_RADAR_RANGE_M"),
-        help="operator-confirmed fallback range; CAT-034 I034/100 takes precedence",
-    )
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port: parser.error("--port or CAT34_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat34__make_cat034_handler(
-        session, site, args.site_name or None, args.radar_range_m
-    )
-    try:
-        if args.zenoh_raw: _cat34__run_zenoh_raw(session, args.input_topic, _cat34_CAT_034, handler, args.verbose)
-        else: _cat34__run_inbound(args.port, args.tcp, "CAT-34 Ed.1.29", {_cat34_CAT_034: handler}, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
 
 decode_cat034 = _cat34_decode_cat034
 
@@ -10010,98 +5876,11 @@ decode_cat034 = _cat34_decode_cat034
 # CAT-048
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat48_TOPIC_ROOT = topic_root()
-
-
-
-
-_cat48_TOPIC_048    = _cat48_TOPIC_ROOT + "/air/{source}/radar/unknown/aircraft"
-_cat48_RAW_INPUT_TOPIC = "{}/raw/asterix/cat48".format(_cat48_TOPIC_ROOT)
 
 _cat48_CAT_048 = 0x30
 
 _cat48__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
 
-def _cat48__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-def _cat48__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-def _cat48__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-def _cat48_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat48__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat48__recv_exact(sock, length - 3)
-        yield cat, data
-
-def _cat48_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 def _cat48_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -10142,7 +5921,15 @@ def _cat48__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — reading one
+    # bit short truncated the field's true LSB, losing a factor of 2 of
+    # resolution (verified against pyModeS's bds50.py: its 90/512-scaled
+    # sign+10-bit encoding is numerically identical to this field's full 11
+    # bits reinterpreted as unsigned and scaled by 360/2048 — two's-
+    # complement wraparound of a circular quantity IS its own correctly-
+    # wrapped positive angle, mod 2**11 — so this is a precision fix, not a
+    # direction/sign bug).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -10157,7 +5944,9 @@ def _cat48__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg comment: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -10165,30 +5954,79 @@ def _cat48__decode_bds60(mb: bytes) -> dict:
     return out
 
 def _cat48__gillham_to_ft(code: int) -> int | None:
-    """Decode ASTERIX Mode-C Gillham code (u16 from I048/100 or I020/100 bytes 0-1).
+    """Decode ASTERIX I048/100's 16-bit V/G/ModeC word (the item's first 2 of
+    4 octets; the trailing 2 octets are per-pulse confidence bits QC1..QD4,
+    not needed for altitude and not read here) into a Gillham-coded Mode-C
+    altitude in feet.
 
-    Byte layout: V G C1 A1 C2 B1 D1 B2 | D2 B4 A4 x x C4 x x
+    Bit layout confirmed against CroatiaControlLtd/asterix's reference
+    asterix_cat048_1_21.xml (bit32=V, bit31=G, bits30-29=spare, bits28-17=
+    ModeC — NOT V G [pulses immediately], there are 2 spare bits between G
+    and the first pulse bit that a prior version of this function omitted,
+    shifting every extracted pulse bit by 2 positions). Within ModeC, the
+    12 pulse bits run C1 A1 C2 A2 C4 A4 B1 D1 B2 D2 B4 D4 — inferred from
+    the same XML's QC1 QA1 QC2 QA2 QC4 QA4 QB1 QD1 QB2 QD2 QB4 QD4 quality-
+    bit order (quality bits parallel their data bits 1:1 in ASTERIX) and
+    independently confirmed against pyModeS's _altcode.py Mode-S AC13 field
+    order (C1 A1 C2 A2 C4 A4 M B1 Q B2 D2 B4 D4 — the same sequence minus
+    the Mode-S-only M/Q framing bits). D1 is always spare/zero for a
+    genuine altitude reply (readsb, pyModeS, and this XML's own bit-32
+    validity check all agree) but still occupies a bit position that must
+    be consumed to keep B2/D2/B4/D4 aligned.
+
+    The Gray-to-binary fold, 500ft/100ft combination, the 500ft-group-
+    parity mirror of the 100ft count, and the raw-7-maps-to-5 remap are
+    verified against two independent, widely-deployed open-source
+    references that agree exactly: readsb's mode_ac.c
+    (internalModeAToModeC) and pyModeS's _altcode.py
+    (altcode_to_altitude). A prior version of this function had neither
+    the parity mirror nor the 7->5 remap, which (a) silently dropped every
+    otherwise-valid Gillham code whose 100ft group Gray-decoded to 7
+    instead of accepting it as 5, and (b) reported a systematically wrong
+    100ft offset (compounding into some real-world altitude errors of
+    several hundred feet) for every track whose 500ft group is odd —
+    roughly half of all Mode-C-derived altitudes.
+
     Returns altitude in feet, or None if invalid/garbled.
     """
-    v  = (code >> 15) & 1
-    g  = (code >> 14) & 1
+    v = (code >> 15) & 1
+    g = (code >> 14) & 1
     if v or g:
         return None
-    C1 = (code >> 13) & 1; A1 = (code >> 12) & 1; C2 = (code >> 11) & 1
-    B1 = (code >> 10) & 1; D1 = (code >>  9) & 1; B2 = (code >>  8) & 1
-    D2 = (code >>  7) & 1; B4 = (code >>  6) & 1; A4 = (code >>  5) & 1
-    C4 = (code >>  2) & 1
-    if D1 and D2:
+    # bits 13-12 are the 2 spare bits between G and ModeC; skip them.
+    c1 = (code >> 11) & 1
+    a1 = (code >> 10) & 1
+    c2 = (code >> 9) & 1
+    a2 = (code >> 8) & 1
+    c4 = (code >> 7) & 1
+    a4 = (code >> 6) & 1
+    b1 = (code >> 5) & 1
+    d1 = (code >> 4) & 1
+    b2 = (code >> 3) & 1
+    d2 = (code >> 2) & 1
+    b4 = (code >> 1) & 1
+    d4 = code & 1
+    if d1:
         return None
-    def _gc3(a, b, c):
-        x = a; y = x ^ b; z = y ^ c; return x * 4 + y * 2 + z
-    n_b = _gc3(B1, B2, B4)          # 500ft group (0-7)
-    n_a = A1 * 2 + A4               # A bits are binary-coded (0-3)
-    n_c = _gc3(C1, C2, C4)          # 100ft offset (1-5 valid)
-    if n_c == 0 or n_c > 5:
+
+    def _gray_fold(bits: list[int]) -> int:
+        """Reflected-Gray-code -> binary, MSB-first bit list."""
+        out = 0
+        acc = 0
+        for bit in bits:
+            acc ^= bit
+            out = (out << 1) | acc
+        return out
+
+    n_c = _gray_fold([c1, c2, c4])          # 100ft group, pre-remap
+    if n_c in (0, 5, 6):
         return None
-    n500 = n_b * 4 + (n_a if n_b % 2 else 3 - n_a)
-    return n500 * 500 + (n_c - 1) * 100 - 1200
+    if n_c == 7:
+        n_c = 5
+    n500 = _gray_fold([d2, d4, a1, a2, a4, b1, b2, b4])   # 500ft group
+    if n500 % 2:
+        n_c = 6 - n_c
+    return n500 * 500 + n_c * 100 - 1300
 
 def _cat48__decode_bds40(mb: bytes) -> dict:
     """BDS 4,0 Selected Vertical Intention."""
@@ -10199,9 +6037,16 @@ def _cat48__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
     return out
 
 # BDS 1,0/1,7 bit layouts: pyModeS src/pyModeS/decoder/bds/bds10.py and
@@ -10249,18 +6094,22 @@ def _cat48__decode_bds30(mb: bytes) -> dict:
         return {}
     v = int.from_bytes(mb[:7], "big")
     def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
         return {}
     out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
     if corrective:
         out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
         out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
 def _cat48__polar_to_wgs84(radar_lat: float, radar_lon: float,
@@ -10278,12 +6127,8 @@ def _cat48__polar_to_wgs84(radar_lat: float, radar_lon: float,
     return math.degrees(lat2), math.degrees(lon2)
 
 
-def _cat48__geolocate_from_site(
-    track: dict,
-    default_site: list[float | None],
-    sites: dict[tuple[int, int], tuple[float, float]],
-) -> bool:
-    """Add WGS-84 coordinates to a polar CAT-48 plot when a site is known."""
+def _cat48__locate(track: dict, site) -> bool:
+    """Add WGS-84 coordinates to a polar CAT-48 plot from the radar's site (lat, lon). True when the track has a position afterwards."""
     if "lat_deg" in track and "lon_deg" in track:
         return True
     try:
@@ -10291,18 +6136,13 @@ def _cat48__geolocate_from_site(
         azimuth_deg = float(track["azimuth_deg"])
     except (KeyError, TypeError, ValueError):
         return False
-    if range_nm <= 0:
+    if range_nm <= 0 or site is None or None in site:
         return False
-    sac, sic = int(track.get("sac", 0)), int(track.get("sic", 0))
-    site = sites.get((sac, sic)) or radar_privacy.site_for(sac, sic)
-    if site is None and None not in default_site:
-        site = (float(default_site[0]), float(default_site[1]))
-    if site is None:
-        return False
-    lat, lon = _cat48__polar_to_wgs84(site[0], site[1], range_nm, azimuth_deg)
+    lat, lon = _cat48__polar_to_wgs84(float(site[0]), float(site[1]), range_nm, azimuth_deg)
     track["lat_deg"] = round(lat, 6)
     track["lon_deg"] = round(lon, 6)
     return True
+
 
 def _cat48__compound_presence(data: bytes, pos: int) -> tuple[list[bool], int]:
     """Read all primary-subfield octets before any compound payload."""
@@ -10314,41 +6154,6 @@ def _cat48__compound_presence(data: bytes, pos: int) -> tuple[list[bool], int]:
         present.extend(bool(byte & (1 << shift)) for shift in range(7, 0, -1))
         if not byte & 0x01:
             return present, pos
-
-_TYP048 = ("no_detection", "psr", "ssr", "ssr_psr", "mode_s_all_call",
-           "mode_s_roll_call", "mode_s_all_call_psr", "mode_s_roll_call_psr")
-_CAT48_DECODE_CAT048_RECORD_NAMES = (
-    "ssr_runlength_deg",
-    "ssr_reply_count",
-    "ssr_amplitude_dbm",
-    "psr_runlength_deg",
-    "psr_amplitude_dbm",
-    "psr_ssr_range_diff_nm",
-    "psr_ssr_az_diff_deg",
-)
-_WE048 = {
-    1: "multipath_reply", 2: "sidelobe_reply", 3: "split_plot",
-    4: "second_time_around", 5: "angel", 6: "terrestrial_vehicle",
-    7: "fixed_psr_plot", 8: "slow_psr_target", 9: "low_quality_psr",
-    10: "phantom_ssr", 11: "mode3a_mismatch", 12: "abnormal_altitude",
-    13: "clutter", 14: "max_zero_filter_doppler", 15: "transponder_anomaly",
-    16: "duplicate_illegal_address", 17: "mode_s_error_correction",
-    18: "undecodable_altitude", 19: "bird", 20: "flock_of_birds",
-    21: "mode1_present", 22: "mode2_present", 23: "wind_turbine",
-    24: "helicopter", 25: "max_surveillance_reinterrogations",
-    26: "max_bds_reinterrogations", 27: "bds_overlay_incoherence",
-    28: "potential_bds_swap", 29: "zenithal_gap_update",
-    30: "mode_s_track_reacquired", 31: "duplicate_mode5_pair",
-    32: "wrong_df_format", 33: "mode_ac_all_call_anomaly",
-    34: "si_capability_anomaly", 35: "potential_ic_conflict",
-    36: "ic_conflict_detection_possible", 37: "duplicate_mode5_pin",
-}
-_STAT230 = (
-    "no_alert_no_spi_airborne", "no_alert_no_spi_ground",
-    "alert_no_spi_airborne", "alert_no_spi_ground",
-    "alert_spi", "no_alert_spi", "unassigned", "unknown",
-)
-
 
 def _cat48_decode_cat048_record(data: bytes, pos: int,
                          radar_lat: float | None, radar_lon: float | None):
@@ -10370,6 +6175,8 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             if pos >= len(data): return track, len(data)
             b = data[pos]; pos += 1
             typ = (b >> 5) & 0x07
+            _TYP048 = ("no_detection", "psr", "ssr", "ssr_psr", "mode_s_all_call",
+                       "mode_s_roll_call", "mode_s_all_call_psr", "mode_s_roll_call_psr")
             track["detection_type"] = _TYP048[typ]
             if b & 0x10: track["simulated"]       = True   # SIM
             if b & 0x08: track["rdp_chain"]       = True   # RDP
@@ -10423,7 +6230,15 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
                 return track, len(data)
             if any(present[7:]):
                 return track, len(data)
-            names = _CAT48_DECODE_CAT048_RECORD_NAMES
+            names = (
+                "ssr_runlength_deg",
+                "ssr_reply_count",
+                "ssr_amplitude_dbm",
+                "psr_runlength_deg",
+                "psr_amplitude_dbm",
+                "psr_ssr_range_diff_nm",
+                "psr_ssr_az_diff_deg",
+            )
             for index, name in enumerate(names):
                 if not present[index]:
                     continue
@@ -10511,6 +6326,23 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             pos += 4
         elif frn == 15:                 # I048/030  Warning/Error Conditions (FX repeating type codes)
             # Each octet: bits 7-1 = condition code (1-127), bit 0 = FX
+            _WE048 = {
+                1: "multipath_reply", 2: "sidelobe_reply", 3: "split_plot",
+                4: "second_time_around", 5: "angel", 6: "terrestrial_vehicle",
+                7: "fixed_psr_plot", 8: "slow_psr_target", 9: "low_quality_psr",
+                10: "phantom_ssr", 11: "mode3a_mismatch", 12: "abnormal_altitude",
+                13: "clutter", 14: "max_zero_filter_doppler", 15: "transponder_anomaly",
+                16: "duplicate_illegal_address", 17: "mode_s_error_correction",
+                18: "undecodable_altitude", 19: "bird", 20: "flock_of_birds",
+                21: "mode1_present", 22: "mode2_present", 23: "wind_turbine",
+                24: "helicopter", 25: "max_surveillance_reinterrogations",
+                26: "max_bds_reinterrogations", 27: "bds_overlay_incoherence",
+                28: "potential_bds_swap", 29: "zenithal_gap_update",
+                30: "mode_s_track_reacquired", 31: "duplicate_mode5_pair",
+                32: "wrong_df_format", 33: "mode_ac_all_call_anomaly",
+                34: "si_capability_anomaly", 35: "potential_ic_conflict",
+                36: "ic_conflict_detection_possible", 37: "duplicate_mode5_pin",
+            }
             codes = []
             while True:
                 if pos >= len(data): break
@@ -10569,6 +6401,11 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             com  = (b0 >> 5) & 0x07
             stat = (b0 >> 2) & 0x07
             track["com_capability"] = com
+            _STAT230 = (
+                "no_alert_no_spi_airborne", "no_alert_no_spi_ground",
+                "alert_no_spi_airborne", "alert_no_spi_ground",
+                "alert_spi", "no_alert_spi", "unassigned", "unknown",
+            )
             track["transponder_status"] = _STAT230[stat]
             if stat in (1, 3): track["on_ground"] = True
             if stat in (2, 3, 4): track["alert"] = True
@@ -10616,158 +6453,6 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             sac, sic, track.get("track_num", 0))
     return track, pos
 
-def _cat48__pub(pub, track: dict, label: str, verbose: bool, show: bool = False):
-    if "lat_deg" not in track or "lon_deg" not in track:
-        return
-    # The range and azimuth from the radar next to a latitude/longitude would give the radar's position away (radar_privacy).
-    publish_dual(pub, _cat48_TOPIC_048.format(source=_asterix_source(track)),
-                 radar_privacy.public_track(track, show), AsterixCat48Track)
-    if verbose:
-        ident = (track.get("icao24") or track.get("callsign") or
-                 track.get("radar_id") or track.get("track_num") or "?")
-        print("PUB {} {} lat={:.4f} lon={:.4f} sq={} alt={}".format(
-            label, ident,
-            track.get("lat_deg", 0), track.get("lon_deg", 0),
-            track.get("squawk", "----"),
-            track.get("alt_baro_ft") or track.get("alt_geom_ft") or
-            track.get("calc_alt_ft") or "---",
-        ), flush=True)
-
-def _cat48__make_cat048_handler(pub, site, sites=None, site_lock=None):
-    # CAT-34 and CAT-48 translators are separate processes. CAT-34 site
-    # positions therefore arrive through the semantic JSON topic and are kept
-    # by SAC/SIC here rather than relying on process-local shared memory.
-    sites = sites if sites is not None else {}
-    site_lock = site_lock or threading.Lock()
-
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat48_decode_cat048_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if len(track) > 2:
-                with site_lock:
-                    _cat48__geolocate_from_site(track, site, sites)
-                if verbose and "lat_deg" not in track:
-                    ident = track.get("icao24") or track.get("radar_id") or "PSR"
-                    print("cat48 {} no-position (awaiting CAT-34 site or set --radar-lat/--radar-lon)".format(
-                        ident), flush=True)
-                show = radar_privacy.show_on_c2(track.get("sac"), track.get("sic"))
-                _cat48__pub(pub, track, "cat48", verbose, show)
-                if show:     # the original record holds the polar position, so it is only published for a radar shown on C2
-                    publish_native(pub, native_topic(semantic_topic(
-                                       _cat48_TOPIC_048.format(source=_asterix_source(track)), track)),
-                                   asterix_data_block(48, data[previous:pos]),
-                                   "asterix", profile="cat048")
-    return _h
-
-def _cat48__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat48__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat48__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat48__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat48__process_tcp_conn(conn, addr, label, handlers, verbose):
-    try:
-        _cat48__process_stream(_cat48_iter_frames_tcp(conn), handlers, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("{} TCP protocol error from {}: {}".format(label, addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("{} TCP disconnected: {}".format(label, addr), flush=True)
-
-def _cat48__run_inbound(port: int, use_tcp: bool, label: str, handlers: dict, verbose: bool):
-    ip = _cat48__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("{} TCP server on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("{} TCP connected: {}".format(label, addr), flush=True)
-            threading.Thread(
-                target=_cat48__process_tcp_conn,
-                args=(conn, addr, label, handlers, verbose),
-                daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("{} UDP on 0.0.0.0:{}  (send to {}:{})".format(
-            label, port, ip, port), flush=True)
-        _cat48__process_stream(_cat48_iter_frames_udp(sock), handlers, verbose)
-
-
-
-def _cat48_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-048 Ed.1.32 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT48_PORT", "50048") or 50048))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT48_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT48_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT48_INPUT_TOPIC", _cat48_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat48__env_float("CAT48_RADAR_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat48__env_float("CAT48_RADAR_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port: parser.error("--port or CAT48_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    if None in site: print("INFO: set CAT48_RADAR_LAT/LON for local polar positions", flush=True)
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    sites: dict[tuple[int, int], tuple[float, float]] = {}
-    site_lock = threading.Lock()
-    handler = _cat48__make_cat048_handler(session, site, sites, site_lock)
-    try:
-        if args.zenoh_raw: _cat48__run_zenoh_raw(session, args.input_topic, _cat48_CAT_048, handler, args.verbose)
-        else: _cat48__run_inbound(args.port, args.tcp, "CAT-48 Ed.1.32", {_cat48_CAT_048: handler}, args.verbose)
-    except KeyboardInterrupt: pass
-    finally:
-        session.close()
 
 decode_cat048_record = _cat48_decode_cat048_record
 
@@ -10776,44 +6461,12 @@ decode_cat048_record = _cat48_decode_cat048_record
 # CAT-062
 # ==========================================================================
 
-import argparse
-
-import json
-
-import math
-
-import os
-
-import socket
-
-import struct
-
-import threading
-
-import time
-
-try:
-    import zenoh
-except ImportError:
-    zenoh = None
-
-
-
-
-_cat62_TOPIC_ROOT = topic_root()
-
-
-
 
 # CAT-062 is the output of a tracker that has already combined several sensors,
 # so the modality is `fused` rather than any one sensing method.
-_cat62_TOPIC_062    = _cat62_TOPIC_ROOT + "/air/{source}/fused/unknown/aircraft"
-_cat62_RAW_INPUT_TOPIC = "{}/raw/asterix/cat62".format(_cat62_TOPIC_ROOT)
 
 _cat62_CAT_062 = 0x3E
 
-_cat62_RECONNECT_DELAY_S = 5.0
-_cat62_ZENOH_RETRY_S = 5.0
 
 _cat62__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?"
 
@@ -10827,44 +6480,819 @@ _cat62__EMERGENCY_CODES = {
     6: "DOWNED AIRCRAFT",
 }
 
-def _cat62__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+# ---- CAT-020 / CAT-010 / CAT-011 ENCODERS ---------------------------------------------------------------------------------------------------------
+# The reverse of the decoders of the same categories (round trips in tests/test_cat020_encode.py, test_cat010_encode.py, test_cat011_encode.py). Shared helpers
+# first. Each encoder takes the normalized track, writes the common items (identity, time, WGS-84 position, track number, Mode-3/A, ICAO address, target
+# identification, altitude, velocity) and returns None for a track that cannot be a valid record. Items are named by FRN (1-based).
 
-def _cat62_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat62__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            # There is no sync marker in an ASTERIX byte stream.  Continuing
-            # after an impossible length would interpret payload bytes as a
-            # new header and silently corrupt every subsequent record.
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat62__recv_exact(sock, length - 3)
-        yield cat, data
+def _enc_fspec(frns: list[int]) -> bytes:
+    octets = [0] * ((max(frns) + 6) // 7)
+    for frn in frns:
+        octets[(frn - 1) // 7] |= 1 << (7 - ((frn - 1) % 7))
+    for index in range(len(octets) - 1):
+        octets[index] |= 1
+    return bytes(octets)
 
-def _cat62_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
+
+def _enc_clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+def _enc_common(track: dict, sac: int, sic: int):
+    """(lat, lon, sac, sic, time of day) of a track that can be a record, else None."""
+    try:
+        lat, lon = float(track.get("lat_deg")), float(track.get("lon_deg"))
+        sac, sic = int(track.get("sac", sac)), int(track.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180 and 0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    return lat, lon, sac, sic, (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big")
+
+
+def _enc_squawk(track: dict) -> bytes | None:
+    try:
+        return (int(str(track["squawk"]), 8) & 0x0FFF).to_bytes(2, "big") if track.get("squawk") not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def _enc_ident6(track: dict) -> bytes | None:
+    """The 6 bytes of an ICAO 6-bit aircraft identification, or None."""
+    callsign = str(track.get("callsign") or "").upper()[:8].ljust(8)
+    if not callsign.strip() or any(c not in _cat62__CHARSET_6BIT for c in callsign):
+        return None
+    bits = 0
+    for c in callsign:
+        bits = (bits << 6) | _cat62__CHARSET_6BIT.index(c)
+    return bits.to_bytes(6, "big")
+
+
+def _enc_icao(track: dict) -> bytes | None:
+    icao = str(track.get("icao24") or "")
+    try:
+        return bytes.fromhex(icao) if len(icao) == 6 else None
+    except ValueError:
+        return None
+
+
+def _enc_velocity(track: dict) -> bytes | None:
+    """I0xx/202 cartesian velocity, east then north, 0.25 m/s, from speed and heading."""
+    speed, heading = track.get("speed_ms"), track.get("heading_deg")
+    if speed is None or heading is None:
+        return None
+    radians = math.radians(float(heading))
+    return struct.pack(">hh", _enc_clamp(round(float(speed) * math.sin(radians) / 0.25), -32768, 32767),
+                       _enc_clamp(round(float(speed) * math.cos(radians) / 0.25), -32768, 32767))
+
+
+def _enc_feet(track: dict, ft_key: str, m_key: str) -> float | None:
+    if track.get(ft_key) is not None:
+        return float(track[ft_key])
+    return None if track.get(m_key) is None else float(track[m_key]) / 0.3048
+
+
+def _enc_block(category: int, records: list) -> bytes:
+    body = b"".join(r for r in records if r)
+    return bytes([category]) + (len(body) + 3).to_bytes(2, "big") + body if body else b""
+
+
+def encode_cat020_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-020 Ed.1.11 (MLAT) record. FRN 1 I020/010, 2 I020/020 (technology left unspecified), 3 I020/140 time, 4 I020/041 position (180/2^25),
+    6 I020/161 track number, 8 I020/070 Mode-3/A, 9 I020/202 velocity, 10 I020/090 flight level, 12 I020/220 ICAO address, 13 I020/245 identification,
+    15 I020/105 geometric height (6.25 ft)."""
+    common = _enc_common(track, sac, sic)
+    if common is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: b"\x00", 3: tod, 4: struct.pack(">ii", round(lat * (1 << 25) / 180), round(lon * (1 << 25) / 180))}
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0x0FFF:
+            return None
+        items[6] = int(track["track_num"]).to_bytes(2, "big")
+    items.update({n: v for n, v in ((8, _enc_squawk(track)), (9, _enc_velocity(track)), (12, _enc_icao(track))) if v})
+    ident = _enc_ident6(track)
+    if ident:
+        items[13] = b"\x00" + ident
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[10] = (_enc_clamp(round(baro / 25), -8192, 8191) & 0x3FFF).to_bytes(2, "big")
+    geo = _enc_feet(track, "alt_geom_ft", "geo_alt_m")
+    if geo is not None:
+        items[15] = struct.pack(">h", _enc_clamp(round(geo / 6.25), -32768, 32767))
+    frns = sorted(items)
+    return _enc_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def encode_cat020(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-020 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(20, [encode_cat020_record(t, sac, sic) for t in tracks])
+
+
+def encode_cat010_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-010 Ed.1.1 (surface movement) target report with a WGS-84 position. FRN 1 I010/010, 2 I010/000 (1 = target report), 3 I010/020 (sensor type
+    left unspecified), 4 I010/140 time, 5 I010/041 position (180/2^31), 9 I010/202 velocity, 10 I010/161 track number, 12 I010/060 Mode-3/A,
+    13 I010/220 target address, 14 I010/245 identification, 17 I010/090 flight level. Polar plots (I010/040) are not written: they carry the radar's range and azimuth."""
+    common = _enc_common(track, sac, sic)
+    if common is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: b"\x01", 3: b"\x00", 4: tod, 5: struct.pack(">ii", round(lat * (1 << 31) / 180), round(lon * (1 << 31) / 180))}
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0x0FFF:
+            return None
+        items[10] = int(track["track_num"]).to_bytes(2, "big")
+    items.update({n: v for n, v in ((9, _enc_velocity(track)), (12, _enc_squawk(track)), (13, _enc_icao(track))) if v})
+    ident = _enc_ident6(track)
+    if ident:
+        items[14] = b"\x00" + ident
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[17] = (_enc_clamp(round(baro / 25), -8192, 8191) & 0x3FFF).to_bytes(2, "big")
+    frns = sorted(items)
+    return _enc_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def encode_cat010(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-010 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(10, [encode_cat010_record(t, sac, sic) for t in tracks])
+
+
+def encode_cat011_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-011 Ed.1.3 (A-SMGCS) track message. FRN 1 I011/010, 2 I011/000 (1 = target report), 4 I011/140 time, 5 I011/041 position (180/2^31),
+    7 I011/202 velocity, 9 I011/060 Mode-3/A, 10 I011/245 identification, 12 I011/161 track number (15 bits), 16 I011/090 flight level (1/4 FL),
+    18 I011/092 geometric altitude (6.25 ft)."""
+    common = _enc_common(track, sac, sic)
+    if common is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: b"\x01", 4: tod, 5: struct.pack(">ii", round(lat * (1 << 31) / 180), round(lon * (1 << 31) / 180))}
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0x7FFF:
+            return None
+        items[12] = int(track["track_num"]).to_bytes(2, "big")
+    items.update({n: v for n, v in ((7, _enc_velocity(track)), (9, _enc_squawk(track))) if v})
+    ident = _enc_ident6(track)
+    if ident:
+        items[10] = b"\x00" + ident
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[16] = struct.pack(">h", _enc_clamp(round(baro / 25), -32768, 32767))
+    geo = _enc_feet(track, "alt_geom_ft", "geo_alt_m")
+    if geo is not None:
+        items[18] = struct.pack(">h", _enc_clamp(round(geo / 6.25), -32768, 32767))
+    frns = sorted(items)
+    return _enc_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def encode_cat011(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-011 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(11, [encode_cat011_record(t, sac, sic) for t in tracks])
+
+
+# ---- CAT-015 / CAT-017 / CAT-018 / CAT-205 ENCODERS -----------------------------------------------------------------------------------------------
+# Same rules as the encoders above (helpers _enc_*; round trips in tests/test_cat015_encode.py, test_cat017_encode.py, test_cat018_encode.py, test_cat205_encode.py).
+
+def _enc_assemble(items: dict) -> bytes:
+    frns = sorted(items)
+    return _enc_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def _enc_speed_word(track: dict) -> bytes | None:
+    """Ground speed in 2^-14 NM/s (unsigned 16 bit), the unit of I017/200 and I018/034."""
+    if track.get("speed_ms") is None:
+        return None
+    return _enc_clamp(round(float(track["speed_ms"]) / 1852 * (1 << 14)), 0, 0xFFFF).to_bytes(2, "big")
+
+
+def _enc_heading_word(track: dict) -> bytes | None:
+    if track.get("heading_deg") is None:
+        return None
+    return (round(float(track["heading_deg"]) % 360 / 360 * 65536) & 0xFFFF).to_bytes(2, "big")
+
+
+def encode_cat015_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-015 Ed.1.0 (INCS) record, a measurement track. FRN 1 I015/010, 2 I015/000 (2 = measurement track), 4 I015/020, 6 I015/145 time of applicability,
+    7 I015/161 track number (16 bits), 13 I015/600 (WGS-84 position, 180/2^31), 14 I015/601 (geometric height, 0.01 m), 15 I015/602 (horizontal velocity,
+    0.01 m/s east and north). The accuracy subitems are not written."""
+    common = _enc_common(track, sac, sic)
+    if common is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: bytes([2 << 1]), 4: b"\x00", 6: tod,
+                               13: b"\x80" + struct.pack(">ii", round(lat * (1 << 31) / 180), round(lon * (1 << 31) / 180))}
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0xFFFF:
+            return None
+        items[7] = int(track["track_num"]).to_bytes(2, "big")
+    height = track.get("geo_alt_m")
+    if height is None and track.get("alt_geom_ft") is not None:
+        height = float(track["alt_geom_ft"]) * 0.3048
+    if height is not None:
+        items[14] = b"\x80" + _enc_clamp(round(float(height) / 0.01), -(1 << 23), (1 << 23) - 1).to_bytes(3, "big", signed=True)
+    if track.get("speed_ms") is not None and track.get("heading_deg") is not None:
+        radians = math.radians(float(track["heading_deg"]))
+        vx = _enc_clamp(round(float(track["speed_ms"]) * math.sin(radians) / 0.01), -(1 << 19), (1 << 19) - 1)
+        vy = _enc_clamp(round(float(track["speed_ms"]) * math.cos(radians) / 0.01), -(1 << 19), (1 << 19) - 1)
+        items[15] = b"\x80" + (((vx & 0xFFFFF) << 20) | (vy & 0xFFFFF)).to_bytes(5, "big")
+    return _enc_assemble(items)
+
+
+def encode_cat015(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-015 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(15, [encode_cat015_record(t, sac, sic) for t in tracks])
+
+
+def encode_cat017_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-017 (Mode S surveillance coordination) track-data record: FRN 1 I017/010, 3 I017/000 (10 = track data), 5 I017/220 aircraft address
+    (required), 7 I017/140 time, 8 I017/045 position, 9 I017/070 Mode-3/A, 10 I017/050 flight level, 11 I017/200 polar velocity. I017/045 is written with the
+    scale our decoder reads (_CAT17_POSITION_LSB_EXP, 180/2^23 deg per bit, signed 24 bit: see the decoder comment, unverified against the EUROCONTROL text);
+    a position outside +-90 / +-180 returns None."""
+    common = _enc_common(track, sac, sic)
+    icao = _enc_icao(track)
+    if common is None or icao is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    raw_lat, raw_lon = round(lat * (1 << _CAT17_POSITION_LSB_EXP) / 180), round(lon * (1 << _CAT17_POSITION_LSB_EXP) / 180)
+    if not (-(1 << 23) <= raw_lat < (1 << 23) and -(1 << 23) <= raw_lon < (1 << 23)):
+        return None                                          # +180 degrees longitude does not fit a signed 24 bit value
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 3: b"\x0a", 5: icao, 7: tod,
+                               8: raw_lat.to_bytes(3, "big", signed=True) + raw_lon.to_bytes(3, "big", signed=True)}
+    squawk = _enc_squawk(track)
+    if squawk:
+        items[9] = squawk
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[10] = _enc_clamp(round(baro / 25), 0, 0x3FFF).to_bytes(2, "big")
+    speed, heading = _enc_speed_word(track), _enc_heading_word(track)
+    if speed and heading:
+        items[11] = speed + heading
+    return _enc_assemble(items)
+
+
+def encode_cat017(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-017 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(17, [encode_cat017_record(t, sac, sic) for t in tracks])
+
+
+def encode_cat018_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-018 (Mode S data link) aircraft report. It carries no WGS-84 position (only station-relative ones), so none is written. FRN 1 I018/036,
+    3 I018/000 (16 = aircraft report), 5 I018/005 Mode S address (required), 15 I018/002 time, 29 I018/031 identity, 30 I018/032 Mode A, 31 I018/033
+    height (1/4 FL), 32 I018/034 speed, 33 I018/035 heading."""
+    icao = _enc_icao(track)
+    try:
+        sac, sic = int(track.get("sac", sac)), int(track.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    if icao is None or not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 3: b"\x10", 5: icao, 15: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big")}
+    ident = _enc_ident6(track)
+    if ident:
+        items[29] = ident
+    squawk = _enc_squawk(track)
+    if squawk:
+        items[30] = squawk
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[31] = (_enc_clamp(round(baro / 25), -8192, 8191) & 0x3FFF).to_bytes(2, "big")
+    speed, heading = _enc_speed_word(track), _enc_heading_word(track)
+    if speed:
+        items[32] = speed
+    if heading:
+        items[33] = heading
+    return _enc_assemble(items)
+
+
+def encode_cat018(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-018 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(18, [encode_cat018_record(t, sac, sic) for t in tracks])
+
+
+def encode_cat205_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-205 Ed.1.0 (radio direction finder) system position report. FRN 1 I205/010, 3 I205/000 (1 = system position report), 4 I205/030 time,
+    5 I205/040 report number, 7 I205/050 WGS-84 position (180/2^25), 12 I205/110 estimated uncertainty (100 m per bit), 17 I205/160 track number."""
+    common = _enc_common(track, sac, sic)
+    if common is None:
+        return None
+    lat, lon, sac, sic, tod = common
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 3: b"\x01", 4: tod, 7: struct.pack(">ii", round(lat * (1 << 25) / 180), round(lon * (1 << 25) / 180))}
+    if track.get("report_number") is not None:
+        if not 0 <= int(track["report_number"]) <= 255:
+            return None
+        items[5] = bytes([int(track["report_number"])])
+    if isinstance(track.get("position_uncertainty_m"), (int, float)) and track["position_uncertainty_m"] >= 0:
+        items[12] = bytes([_enc_clamp(round(float(track["position_uncertainty_m"]) / 100), 0, 255)])
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0xFFFF:
+            return None
+        items[17] = int(track["track_num"]).to_bytes(2, "big")
+    return _enc_assemble(items)
+
+
+def encode_cat205(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-205 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(205, [encode_cat205_record(t, sac, sic) for t in tracks])
+
+
+# ---- CAT-048 / CAT-034 ENCODERS (polar radar categories) -----------------------------------------------------------------------------------------
+# A CAT-048 plot is polar (range and azimuth from the radar), so a record is written ONLY from polar values: the track's own `range_nm` / `azimuth_deg`, or,
+# when a `site` (lat, lon) is passed, computed from the track's WGS-84 position with the formula the decoder inverts. Without either, None. These bytes carry
+# the radar's geometry: do not send them to C2 (radar_privacy); the encoders exist so the format works both ways, for tests and for a radar-side consumer.
+# CAT-034 service messages are written without I034/120 (the radar's own position) on purpose, for the same reason.
+
+_CAT48_TYP = {"no_detection": 0, "psr": 1, "ssr": 2, "ssr_psr": 3, "mode_s_all_call": 4, "mode_s_roll_call": 5, "mode_s_all_call_psr": 6, "mode_s_roll_call_psr": 7}
+
+
+def _cat48_polar_from_wgs84(site_lat: float, site_lon: float, lat: float, lon: float) -> tuple[float, float]:
+    """(range in NM, azimuth in degrees) from a site to a position: the inverse of _cat48__polar_to_wgs84 (same spherical model)."""
+    radius = 6_371_000.0
+    p1, p2 = math.radians(site_lat), math.radians(lat)
+    dl = math.radians(lon - site_lon)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    distance = 2 * radius * math.asin(min(1.0, math.sqrt(a)))
+    azimuth = math.degrees(math.atan2(math.sin(dl) * math.cos(p2), math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl))) % 360
+    return distance / 1852.0, azimuth
+
+
+def encode_cat048_record(track: dict, sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes | None:
+    """One CAT-048 Ed.1.32 target report. FRN 1 I048/010, 2 I048/140 time, 3 I048/020 descriptor (`detection_type`, default psr), 4 I048/040 slant polar
+    (1/256 NM, 360/65536 deg), 5 I048/070 Mode-3/A, 6 I048/090 flight level, 8 I048/220 ICAO address, 9 I048/240 identification, 11 I048/161 track number,
+    13 I048/200 polar velocity. None when there is no polar position, or a value does not fit."""
+    try:
+        sac, sic = int(track.get("sac", sac)), int(track.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    rng, az = track.get("range_nm"), track.get("azimuth_deg")
+    if (rng is None or az is None) and site is not None and track.get("lat_deg") is not None and track.get("lon_deg") is not None:
+        try:
+            rng, az = _cat48_polar_from_wgs84(float(site[0]), float(site[1]), float(track["lat_deg"]), float(track["lon_deg"]))
+        except (TypeError, ValueError):
+            return None
+    try:
+        rng, az = float(rng), float(az)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(rng) and math.isfinite(az) and 0 <= rng < 256):
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    typ = _CAT48_TYP.get(str(track.get("detection_type") or "psr"), 1)
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big"), 3: bytes([typ << 5]),
+                               4: round(rng * 256).to_bytes(2, "big") + (round(az % 360 / 360 * 65536) & 0xFFFF).to_bytes(2, "big")}
+    squawk = _enc_squawk(track)
+    if squawk:
+        items[5] = squawk
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    if baro is not None:
+        items[6] = (_enc_clamp(round(baro / 25), -8192, 8191) & 0x3FFF).to_bytes(2, "big")
+    icao = _enc_icao(track)
+    if icao:
+        items[8] = icao
+    ident = _enc_ident6(track)
+    if ident:
+        items[9] = ident
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0x0FFF:
+            return None
+        items[11] = int(track["track_num"]).to_bytes(2, "big")
+    speed, heading = _enc_speed_word(track), _enc_heading_word(track)
+    if speed and heading:
+        items[13] = speed + heading
+    return _enc_assemble(items)
+
+
+def encode_cat048(tracks: list[dict], sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes:
+    """A CAT-048 data block of the tracks that can be encoded; b"" when none can."""
+    return _enc_block(48, [encode_cat048_record(t, sac, sic, site) for t in tracks])
+
+
+def encode_cat034(msg: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-034 Ed.1.29 service message record (no data block header: the decoder reads a record). FRN 1 I034/010, 2 I034/000 (`msg_type` name or code),
+    3 I034/030 time, 4 I034/020 sector (degrees, 360/256 per step), 5 I034/041 antenna rotation period (1/128 s). I034/120 (the radar's position) is never written."""
+    names = {v: k for k, v in _cat34__MSG_TYPES_034.items()}
+    kind = msg.get("msg_type", 1)
+    code = names.get(kind) if isinstance(kind, str) else kind
+    try:
+        sac, sic = int(msg.get("sac", sac)), int(msg.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    if code not in _cat34__MSG_TYPES_034 or not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    tod = msg.get("tod_s")
+    if tod is None:
+        tod = float(msg.get("_ts") or time.time()) % 86400
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: bytes([code]), 3: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big")}
+    if msg.get("sector_deg") is not None:
+        items[4] = bytes([round(float(msg["sector_deg"]) % 360 / 360 * 256) & 0xFF])
+    if msg.get("rotation_s") is not None:
+        items[5] = _enc_clamp(round(float(msg["rotation_s"]) * 128), 0, 0xFFFF).to_bytes(2, "big")
+    return _enc_assemble(items)
+
+
+# ---- TABLE-DRIVEN ENCODER FOR SERVICE / STATUS MESSAGE CATEGORIES -------------------------------------------------------------------------------
+# CAT 2, 4, 8, 9, 16, 19, 23, 25, 32, 63, 65, 150, 240, 247 (the categories listed in _MSG_SPECS) are messages, not tracks: a few fixed items each. The table gives, per category, the items as
+# (FRN, fields); a field is (kind, key, scale-or-map). Kinds: u8 u16 u24 s8 s16 s32 (value / scale), tod (3 bytes, 1/128 s), code (name -> number through the
+# decoder's own map), bits (one byte of bit fields [(key, shift, width, map|"bool"|None)]). An item is written when the message has at least one of its keys.
+# The decoder's own keys are the input keys, so a decoded message encodes back. Round trips: tests/test_cat_messages_encode.py. Items that carry a site's
+# position (CAT 19 I019/600, /610; CAT 16 I016/400, /405; CAT 25 I025/600, /610; CAT 34 I034/120) are left out on purpose (radar_privacy).
+
+def _enc_field(kind, key, arg, msg: dict) -> bytes | None:
+    value = msg.get(key)
+    if value is None:
+        return None
+    if kind == "code":
+        if isinstance(value, str):
+            reverse = {v: k for k, v in arg.items()}
+            if value in reverse:
+                return bytes([reverse[value]])
+            tail = value.rsplit("_", 1)[-1]
+            if tail.isdigit() and int(tail) < 256:
+                return bytes([int(tail)])
+            raise ValueError("unknown name {!r} for {}".format(value, key))
+        if not 0 <= int(value) < 256:
+            raise ValueError("{} does not fit a byte".format(key))
+        return bytes([int(value)])
+    scale = arg if isinstance(arg, (int, float)) else 1.0
+    if kind == "tod":
+        return (int(round(float(value) * 128)) & 0xFFFFFF).to_bytes(3, "big")
+    if kind == "text":                                            # fixed-width ASCII, left justified, padded with spaces
+        text = str(value)
+        if len(text) > int(arg) or not text.isascii():
+            raise ValueError("{} does not fit {} ASCII characters".format(key, arg))
+        return text.ljust(int(arg)).encode("ascii")
+    if kind == "oct12":                                           # a Mode-3/A code written as 4 octal digits, in the low 12 bits of 16
+        return (int(str(value), 8) & 0x0FFF).to_bytes(2, "big")
+    if kind == "hexrep":                                          # a repeated block: count byte, then `arg` bytes per cell, only when the cell size matches
+        cells = msg.get("video_block_cells")
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError:
+            return None
+        return bytes([cells]) + raw if isinstance(cells, int) and 0 < cells < 256 and len(raw) == cells * int(arg) else None
+    width, signed = {"u8": (1, False), "u16": (2, False), "u24": (3, False), "u32": (4, False), "s8": (1, True), "s16": (2, True), "s32": (4, True)}[kind]
+    raw = round(float(value) / scale)
+    low, high = (-(1 << (8 * width - 1)), (1 << (8 * width - 1)) - 1) if signed else (0, (1 << (8 * width)) - 1)
+    return _enc_clamp(raw, low, high).to_bytes(width, "big", signed=signed)
+
+
+def _enc_bits(fields, msg: dict) -> bytes | None:
+    if not any(msg.get(key) is not None for key, _, _, _ in fields):
+        return None
+    byte = 0
+    for key, shift, width, kind in fields:
+        value = msg.get(key)
+        if value is None:
+            continue
+        if kind == "bool":
+            number = 1 if value else 0
+        elif isinstance(kind, dict):
+            reverse = {v: k for k, v in kind.items()}
+            number = reverse.get(value, int(value) if isinstance(value, int) else 0)
+        else:
+            number = int(value)
+        byte |= (number & ((1 << width) - 1)) << shift
+    return bytes([byte])
+
+
+def _enc_message(category: int, spec: list, msg: dict, sac: int, sic: int) -> bytes | None:
+    """One message record from a table of items; None when SAC/SIC does not fit."""
+    try:
+        sac, sic = int(msg.get("sac", sac)), int(msg.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    items: dict[int, bytes] = {} if category in _MSG_WITHOUT_SACSIC else {1: bytes([sac, sic])}
+    for frn, fields in spec:
+        try:
+            parts = [_enc_bits(f[1], msg) if f[0] == "bits" else _enc_field(f[0], f[1], f[2], msg) for f in fields]
+        except (ValueError, TypeError, OverflowError):
+            return None                                          # a value that has no code or does not fit: refuse, never drop it silently
+        if all(part is None for part in parts):
+            continue
+        if any(part is None for part in parts):
+            return None                                          # a multi-field item with only some of its fields: refuse rather than write zeros
+        items[frn] = b"".join(parts)
+    return _enc_assemble(items)
+
+
+_MSG_SPECS: dict[int, tuple] = {}
+_MSG_WITHOUT_SACSIC = {32, 150}          # their first items are not a SAC/SIC: server tag (32), destination and source ids (150)
+
+
+def _enc_message_specs() -> dict:
+    """Built on first use: the maps live further down the module."""
+    if not _MSG_SPECS:
+        _MSG_SPECS.update({
+            2: ((2, [("code", "msg_type", _cat2__MSG_TYPES)]), (3, [("u8", "sector_deg", 360.0 / 256.0)]), (4, [("tod", "tod_s", 0)]),
+                (5, [("u16", "antenna_rotation_s", 1 / 128.0)]),
+                (9, [("u16", "window_rho_start_nm", 1 / 128.0), ("u16", "window_rho_end_nm", 1 / 128.0),
+                     ("u16", "window_theta_start_deg", 360.0 / 65536.0), ("u16", "window_theta_end_deg", 360.0 / 65536.0)]),
+                (10, [("s8", "range_error_nm", 1 / 128.0), ("s8", "azimuth_error_deg", 360.0 / 16384.0)])),
+            19: ((2, [("code", "msg_type", _cat19__MSG_TYPES)]), (3, [("tod", "tod_s", 0)]),
+                 (4, [("bits", [("nogo", 6, 2, _cat19__NOGO), ("overload", 5, 1, "bool"), ("time_source_invalid", 4, 1, "bool"), ("test_target_failure", 3, 1, "bool")])]),
+                 (10, [("s8", "undulation_m", 1.0)])),
+            23: ((2, [("code", "report_type", _cat23__REPORT_TYPES)]),
+                 (3, [("bits", [("service_id", 4, 4, None), ("service_type", 0, 4, _cat23__SERVICE_TYPES)])]), (4, [("tod", "tod_s", 0)]),
+                 (7, [("u8", "operational_range_nm", 1.0)]), (8, [("bits", [("service_status", 1, 3, _cat23__SERVICE_STATUS)])])),
+            63: ((2, [("u8", "service_id", 1.0)]), (3, [("tod", "tod_s", 0)]), (4, [("u8", "sensor_sac", 1.0), ("u8", "sensor_sic", 1.0)]),
+                 (6, [("s16", "time_stamping_bias_ms", 1.0)]),
+                 (7, [("s16", "ssr_range_gain", 1e-5), ("s16", "ssr_range_bias_nm", 1 / 128.0)]), (8, [("s16", "ssr_azimuth_bias_deg", 360.0 / 65536.0)]),
+                 (9, [("s16", "psr_range_gain", 1e-5), ("s16", "psr_range_bias_nm", 1 / 128.0)]), (10, [("s16", "psr_azimuth_bias_deg", 360.0 / 65536.0)]),
+                 (11, [("s16", "psr_elevation_bias_deg", 360.0 / 65536.0)])),
+            65: ((2, [("code", "msg_type", _cat65__MSG_TYPES)]), (3, [("u8", "service_id", 1.0)]), (4, [("tod", "tod_s", 0)]), (5, [("u8", "batch_number", 1.0)]),
+                 (6, [("bits", [("sdps_status", 6, 2, _cat65__NOGO), ("overload", 5, 1, "bool"), ("time_source_invalid", 4, 1, "bool"),
+                                ("processing_system", 2, 2, _cat65__PSS), ("track_renumbering_toggle", 1, 1, "bool")])]),
+                 (7, [("code", "service_status_report", _cat65__SERVICE_STATUS)])),
+            247: ((2, [("u8", "service_id", 1.0)]), (3, [("tod", "tod_s", 0)])),
+            16: ((2, [("u8", "service_id", 1.0)]), (3, [("code", "msg_type", _cat16__MSG_TYPES)]), (4, [("tod", "tod_s", 0)]),
+                 (5, [("u8", "reporting_period_s", 1.0)])),
+            25: ((2, [("bits", [("report_type_raw", 1, 7, None), ("event_driven", 0, 1, "bool")])]), (3, [("u24", "message_id", 1.0)]),
+                 (4, [("u8", "service_id", 1.0)]), (6, [("tod", "tod_s", 0)])),
+            9: ((2, [("code", "msg_type", _cat9__MSG_TYPES)]), (6, [("tod", "tod_s", 0)]), (9, [("u16", "vector_count", 1.0)])),
+            8: ((2, [("code", "msg_type", _cat8__MSG_TYPES)]), (8, [("tod", "tod_s", 0)]), (11, [("u16", "total_items", 1.0)])),
+            32: ((1, [("u8", "server_sac", 1.0), ("u8", "server_sic", 1.0)]), (2, [("u16", "user_number", 1.0)]),
+                 (3, [("u8", "sac", 1.0), ("u8", "sic", 1.0)]), (5, [("tod", "tod_s", 0)]), (6, [("u16", "track_num", 1.0)]),
+                 (8, [("oct12", "squawk", 0)]), (9, [("text", "callsign", 7)]), (10, [("u16", "plan_number", 1.0)]),
+                 (12, [("text", "departure_airport", 4)]), (13, [("text", "destination_airport", 4)]), (14, [("u16", "cleared_flight_level", 0.25)]),
+                 (15, [("u8", "control_centre", 1.0), ("u8", "control_position", 1.0)]), (16, [("text", "aircraft_type", 4)]),
+                 (17, [("code", "wake_turbulence_cat", _cat32__WTC)])),
+            150: ((1, [("u8", "dest_centre", 1.0), ("u8", "dest_workstation", 1.0)]), (2, [("u8", "source_centre", 1.0), ("u8", "source_workstation", 1.0)]),
+                  (3, [("code", "msg_type", _cat150__MSG_TYPES)]), (4, [("u16", "plan_ref_number", 1.0)]), (5, [("text", "callsign", 7)]),
+                  (6, [("text", "present_squawk", 4)]), (7, [("text", "next_squawk", 4)]), (8, [("text", "departure_airport", 4)]),
+                  (9, [("text", "destination_airport", 4)]),
+                  (10, [("bits", [("general_air_traffic", 7, 1, "bool"), ("operational_air_traffic", 6, 1, "bool"), ("complete_flight_plan", 2, 1, "bool"),
+                                  ("short_flight_plan", 1, 1, "bool")])]),
+                  (11, [("bits", [("in_hold", 6, 1, "bool"), ("rvsm_equipped", 5, 1, "bool"), ("rvsm_capable", 4, 1, "bool"), ("rvsm_exempted", 3, 1, "bool")])]),
+                  (13, [("text", "cleared_flight_level", 3)]), (19, [("text", "controller_id", 2)]), (21, [("u16", "correlated_track_num", 1.0)]),
+                  (22, [("u16", "max_plan_count", 1.0)]), (23, [("u16", "number_of_plans", 1.0)])),
+            4: ((2, [("code", "msg_type", _cat4__MSG_TYPES)]), (4, [("tod", "tod_s", 0)]), (5, [("u16", "alert_id", 1.0)]),
+                (6, [("bits", [("area_status_populated", 7, 1, "bool"), ("area_status", 4, 3, _cat4__AREA_STATUS), ("alert_status_raw", 1, 3, None)])]),
+                (8, [("u16", "track_num_1", 1.0)]), (12, [("s16", "vertical_deviation_ft", 25.0)]), (13, [("s16", "longitudinal_deviation_m", 32.0)])),
+            240: ((2, [("code", "msg_type", _cat240__MSG_TYPES)]), (3, [("u32", "sequence_number", 1.0)]),
+                  (5, [("u16", "start_azimuth_deg", 360.0 / 65536.0), ("u16", "end_azimuth_deg", 360.0 / 65536.0), ("u32", "start_range_cells", 1.0),
+                       ("u32", "cell_duration_ns", 1.0)]),
+                  (8, [("u16", "valid_octets", 1.0), ("u24", "valid_cells", 1.0)]),
+                  (9, [("hexrep", "video_block_hex", 4)]), (10, [("hexrep", "video_block_hex", 64)]), (11, [("hexrep", "video_block_hex", 256)]),
+                  (12, [("tod", "tod_s", 0)])),
+        })
+    return _MSG_SPECS
+
+
+def encode_message_record(category: int, msg: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One record of a service/status message category (see _enc_message_specs), from the keys its decoder produces; None when the category has no table
+    or a value does not fit."""
+    spec = _enc_message_specs().get(category)
+    return None if spec is None else _enc_message(category, list(spec), msg, sac, sic)
+
+
+def encode_message(category: int, msgs: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A data block of message records; b"" when none can be encoded."""
+    return _enc_block(category, [encode_message_record(category, m, sac, sic) for m in msgs])
+
+
+# ---- CAT-001 / CAT-007 ENCODERS (polar radar categories, same rule as CAT-048) --------------------------------------------------------------------
+# Written from polar values only (`range_nm`/`rho_nm` and `azimuth_deg`/`theta_deg` on the track, or computed from a `site` passed in); they carry the radar's
+# geometry, so they are not for C2 output (radar_privacy). Round trips: tests/test_cat001_cat007_encode.py.
+
+def _enc_polar(track: dict, site) -> tuple[float, float] | None:
+    rng = track.get("range_nm", track.get("rho_nm"))
+    az = track.get("azimuth_deg", track.get("theta_deg"))
+    if (rng is None or az is None) and site is not None and track.get("lat_deg") is not None and track.get("lon_deg") is not None:
+        try:
+            rng, az = _cat48_polar_from_wgs84(float(site[0]), float(site[1]), float(track["lat_deg"]), float(track["lon_deg"]))
+        except (TypeError, ValueError):
+            return None
+    try:
+        rng, az = float(rng), float(az)
+    except (TypeError, ValueError):
+        return None
+    return (rng, az) if math.isfinite(rng) and math.isfinite(az) and rng >= 0 else None
+
+
+def _enc_mode_code(track: dict) -> bytes | None:
+    """The V/G/L + 12-bit code layout of I001/070 and I007/070 (Mode-3/A, validated unless the track says otherwise)."""
+    squawk = track.get("mode3a_squawk", track.get("squawk"))
+    if squawk in (None, ""):
+        return None
+    try:
+        code = int(str(squawk), 8) & 0x0FFF
+    except ValueError:
+        return None
+    flags = (0x80 if track.get("mode3a_validated") is False else 0) | (0x40 if track.get("mode3a_garbled") else 0)
+    return bytes([flags | (code >> 8), code & 0xFF])
+
+
+def _enc_level(track: dict, key_ft: str, key_m: str) -> bytes | None:
+    ft = _enc_feet(track, key_ft, key_m)
+    if ft is None:
+        return None
+    return (_enc_clamp(round(ft / 25), -8192, 8191) & 0x3FFF).to_bytes(2, "big")
+
+
+def encode_cat001_record(track: dict, sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes | None:
+    """One CAT-001 Ed.1.4 radar plot (`is_track` false) or track (`is_track` true). FRN 1 I001/010, 2 I001/020 (`simulated`, `ssr_psr` name, antenna 1 or 2),
+    then the plot items 040 polar (1/128 NM), 070 Mode-3/A, 090 Mode-C height, or the track items 161 number, 040 polar, 200 polar velocity, 070, 090, 170 status
+    (confirmed, radar_type), in the UAP order of the decoder. None without a polar position or when a value does not fit."""
+    try:
+        sac, sic = int(track.get("sac", sac)), int(track.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    polar = _enc_polar(track, site)
+    if polar is None or not (0 <= sac <= 255 and 0 <= sic <= 255) or polar[0] * 128 > 0xFFFF:
+        return None
+    is_track = bool(track.get("is_track"))
+    reverse = {v: k for k, v in _cat1__SSR_PSR.items()}
+    descriptor = (0x80 if is_track else 0) | (0x40 if track.get("simulated") else 0) | (reverse.get(track.get("ssr_psr"), 0) << 4) | (0x08 if track.get("antenna") == 2 else 0)
+    rho, theta = round(polar[0] * 128).to_bytes(2, "big"), (round(polar[1] % 360 / 360 * 65536) & 0xFFFF).to_bytes(2, "big")
+    values: dict[str, bytes] = {"040": rho + theta}
+    if is_track:
+        if track.get("track_num") is not None:
+            if not 0 <= int(track["track_num"]) <= 0xFFFF:
+                return None
+            values["161"] = int(track["track_num"]).to_bytes(2, "big")
+        speed, heading = _enc_speed_word(track), _enc_heading_word(track)
+        if speed and heading:
+            values["200"] = speed + heading
+        values["170"] = bytes([(0x80 if track.get("confirmed") is False else 0) | (0x40 if track.get("radar_type") == "ssr_combined" else 0)])
+    mode = _enc_mode_code(track)
+    if mode:
+        values["070"] = mode
+    level = _enc_level(track, "alt_baro_ft", "baro_alt_m")
+    if level:
+        values["090"] = level
+    order = _cat1__TRACK_ITEMS if is_track else _cat1__PLOT_ITEMS
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 2: bytes([descriptor])}
+    for tag, raw in values.items():
+        items[3 + order.index(tag)] = raw
+    return _enc_assemble(items)
+
+
+def encode_cat001(tracks: list[dict], sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes:
+    """A CAT-001 data block of the records that can be encoded; b"" when none can."""
+    return _enc_block(1, [encode_cat001_record(t, sac, sic, site) for t in tracks])
+
+
+def encode_cat007_record(track: dict, sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes | None:
+    """One CAT-007 downlink target report: FRN 1 I007/010, 3 I007/410 (the message type, `msg_type` name, default the first downlink type), 4 I007/140 time,
+    7 I007/040 polar (1/256 NM), 8 I007/070 Mode-3/A, 9 I007/090 flight level, 11 I007/220 address, 12 I007/240 identification, 14 I007/161 track number.
+    None without a polar position or when a value does not fit."""
+    try:
+        sac, sic = int(track.get("sac", sac)), int(track.get("sic", sic))
+    except (TypeError, ValueError):
+        return None
+    polar = _enc_polar(track, site)
+    if polar is None or not (0 <= sac <= 255 and 0 <= sic <= 255) or polar[0] * 256 > 0xFFFF:
+        return None
+    names = {v: k for k, v in _cat7__MSG_TYPE_410.items() if k < 5}
+    code = names.get(track.get("msg_type"), names["target_report"] if not track.get("msg_type") else None)
+    if code is None:
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    items: dict[int, bytes] = {1: bytes([sac, sic]), 3: bytes([code]), 4: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big"),
+                               7: round(polar[0] * 256).to_bytes(2, "big") + (round(polar[1] % 360 / 360 * 65536) & 0xFFFF).to_bytes(2, "big")}
+    mode = _enc_mode_code(track)
+    if mode:
+        items[8] = mode
+    level = _enc_level(track, "alt_baro_ft", "baro_alt_m")
+    if level:
+        items[9] = level
+    icao, ident = _enc_icao(track), _enc_ident6(track)
+    if icao:
+        items[11] = icao
+    if ident:
+        items[12] = ident
+    if track.get("track_num") is not None:
+        if not 0 <= int(track["track_num"]) <= 0x0FFF:
+            return None
+        items[14] = int(track["track_num"]).to_bytes(2, "big")
+    return _enc_assemble(items)
+
+
+def encode_cat007(tracks: list[dict], sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes:
+    """A CAT-007 data block of the records that can be encoded; b"" when none can."""
+    return _enc_block(7, [encode_cat007_record(t, sac, sic, site) for t in tracks])
+
+
+# ---- CAT-062 ENCODER ------------------------------------------------------------------------------------------------------------------------
+# The reverse of _cat62_decode_cat62_record above, written from the same item layouts and checked by round trip: tests/test_cat062_encode.py.
+# Items written, as FRN: 1 I062/010 SAC/SIC, 4 I062/070 time (1/128 s), 5 I062/105 position (180/2^25 deg), 7 I062/185 velocity (0.25 m/s), 9 I062/060 Mode-3/A,
+# 10 I062/245 callsign (ICAO 6-bit), 12 I062/040 track number (12 bits), 13 I062/080 status (CNF, SIM, TSE, TSB, CST), 18 I062/130 geometric altitude (6.25 ft),
+# 20 I062/220 rate of climb (6.25 ft/min). Input is the normalized EFDI track; a track that cannot be a valid record (no position, no number, number above 4095,
+# SAC/SIC out of range) gives None instead of a wrong record.
+
+_CAT62_FT_PER_M = 1 / 0.3048
+
+
+def _cat62_encode_fspec(frns: list[int]) -> bytes:
+    octets = [0] * ((max(frns) + 6) // 7)
+    for frn in frns:
+        octets[(frn - 1) // 7] |= 1 << (7 - ((frn - 1) % 7))
+    for index in range(len(octets) - 1):
+        octets[index] |= 1
+    return bytes(octets)
+
+
+def _cat62_clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+def _cat62_encode_callsign(text: str) -> bytes | None:
+    text = str(text).upper()[:8].ljust(8)
+    if any(c not in _cat62__CHARSET_6BIT for c in text):
+        return None
+    bits = 0
+    for c in text:
+        bits = (bits << 6) | _cat62__CHARSET_6BIT.index(c)
+    return bits.to_bytes(6, "big")
+
+
+def _cat62_encode_status(track: dict) -> bytes:
+    octets = [0x00, 0x00, 0x00, 0x00]
+    if track.get("confirmed") is False:
+        octets[0] |= 0x02                                       # CNF: tentative track
+    if track.get("simulated"):
+        octets[1] |= 0x80                                       # SIM
+    if track.get("_delete"):
+        octets[1] |= 0x40                                       # TSE: last message for this track
+    if track.get("track_begin"):
+        octets[1] |= 0x20                                       # TSB: first message
+    if track.get("coasting"):
+        octets[3] |= 0x80                                       # CST: coasted
+    while len(octets) > 1 and octets[-1] == 0:
+        octets.pop()
+    for index in range(len(octets) - 1):
+        octets[index] |= 0x01                                   # FX
+    return bytes(octets)
+
+
+def encode_cat062_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | None:
+    """One CAT-062 record (FSPEC + items) for a track, or None when the track cannot be one."""
+    lat, lon, number = track.get("lat_deg"), track.get("lon_deg"), track.get("track_num")
+    try:
+        lat, lon, number = float(lat), float(lon), int(number)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180 and 0 <= number <= 0x0FFF):
+        return None
+    sac = int(track.get("sac", sac)); sic = int(track.get("sic", sic))
+    if not (0 <= sac <= 255 and 0 <= sic <= 255):
+        return None
+    tod = track.get("tod_s")
+    if tod is None:
+        tod = float(track.get("_ts") or time.time()) % 86400
+    items: dict[int, bytes] = {
+        1: bytes([sac, sic]),
+        4: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big"),
+        5: struct.pack(">ii", round(lat * (1 << 25) / 180), round(lon * (1 << 25) / 180)),
+        12: (number & 0x0FFF).to_bytes(2, "big"),
+        13: _cat62_encode_status(track),
+    }
+    speed, heading = track.get("speed_ms"), track.get("heading_deg")
+    if speed is not None and heading is not None:
+        radians = math.radians(float(heading))
+        vx = _cat62_clamp(round(float(speed) * math.sin(radians) / 0.25), -32768, 32767)
+        vy = _cat62_clamp(round(float(speed) * math.cos(radians) / 0.25), -32768, 32767)
+        items[7] = struct.pack(">hh", vx, vy)
+    squawk = track.get("squawk")
+    if squawk not in (None, ""):
+        try:
+            items[9] = (int(str(squawk), 8) & 0x0FFF).to_bytes(2, "big")
+        except ValueError:
+            pass
+    callsign = _cat62_encode_callsign(track["callsign"]) if track.get("callsign") else None
+    if callsign:
+        items[10] = b"\x00" + callsign                           # STI = callsign or registration not downlinked from the target
+    altitude = track.get("geo_alt_m")
+    if altitude is not None:
+        items[18] = struct.pack(">h", _cat62_clamp(round(float(altitude) * _CAT62_FT_PER_M / 6.25), -32768, 32767))
+    rate = track.get("vertical_rate_ms")
+    if rate is not None:
+        items[20] = struct.pack(">h", _cat62_clamp(round(float(rate) * _CAT62_FT_PER_M * 60 / 6.25), -32768, 32767))
+    frns = sorted(items)
+    return _cat62_encode_fspec(frns) + b"".join(items[f] for f in frns)
+
+
+def encode_cat062(tracks: list[dict], sac: int = 0, sic: int = 0) -> bytes:
+    """A CAT-062 data block (category byte, 2-byte length, records) for the tracks that can be encoded; b"" when none can."""
+    records = [r for r in (encode_cat062_record(t, sac, sic) for t in tracks) if r]
+    if not records:
+        return b""
+    body = b"".join(records)
+    return bytes([62]) + (len(body) + 3).to_bytes(2, "big") + body
+
 
 def _cat62_parse_fspec(data: bytes, pos: int):
     bits = []
@@ -10904,7 +7332,10 @@ def _cat62__decode_bds50(mb: bytes) -> dict:
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
     if _bit(1):  out["roll_deg"]         = round(_sgn(2, 11) * 45.0 / 256.0, 1)
-    if _bit(12): out["true_track_deg"]   = round(_uns(13, 22) * 360.0 / 1024.0, 1)
+    # bits 13-23 (11 bits: sign + 10-bit magnitude), not 13-22 — see
+    # _cat48__decode_bds50's identical fix for the derivation (verified
+    # against pyModeS's bds50.py).
+    if _bit(12): out["true_track_deg"]   = round(_uns(13, 23) * 360.0 / 2048.0, 2)
     if _bit(24): out["bds_gs_kt"]        = round(_uns(25, 34) * 2.0, 0)
     if _bit(35): out["track_rate_degs"]  = round(_sgn(36, 45) * 8.0 / 256.0, 2)
     if _bit(46): out["tas_kt"]           = round(_uns(47, 56) * 2.0, 0)
@@ -10919,7 +7350,9 @@ def _cat62__decode_bds60(mb: bytes) -> dict:
         w = b - a + 1; r = _uns(a, b)
         return r - (1 << w) if r >= (1 << (w - 1)) else r
     out = {}
-    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 11) * 360.0 / 1024.0, 1)
+    # See _cat48__decode_bds50's true_track_deg fix: same off-by-one-bit
+    # truncation, same fix (11 bits, 360/2048 scale).
+    if _bit(1):  out["mag_hdg_deg"]  = round(_uns(2, 12) * 360.0 / 2048.0, 2)
     if _bit(13): out["ias_kt"]       = _uns(14, 23)
     if _bit(24): out["mach"]         = round(_uns(25, 34) * 2.048 / 512.0, 3)
     if _bit(35): out["baro_vr_fpm"]  = _sgn(36, 45) * 32
@@ -10961,9 +7394,16 @@ def _cat62__decode_bds40(mb: bytes) -> dict:
     if _bit(1):  out["sel_alt_mcp_ft"]  = _uns(2, 13) * 16
     if _bit(14): out["sel_alt_fms_ft"]  = _uns(15, 26) * 16
     if _bit(27): out["baro_setting_mb"] = round(_uns(28, 39) * 0.1 + 800.0, 1)
-    if _bit(40): out["vnav_active"]     = True
-    if _bit(41): out["alt_hold"]        = True
-    if _bit(42): out["approach_mode"]   = True
+    # MCP mode bits share ONE status gate (bit 48), not three independent
+    # self-gating bits — bits 40-42 (the old positions here) are the
+    # ASTERIX/ICAO Doc 9871 reserved range (39-46, "must be zero"), so this
+    # previously read always-zero spare bits instead of the real vnav/alt-
+    # hold/approach flags at bits 49-51 (verified against pyModeS's
+    # bds40.py).
+    if _bit(48):
+        if _bit(49): out["vnav_active"]     = True
+        if _bit(50): out["alt_hold"]        = True
+        if _bit(51): out["approach_mode"]   = True
     return out
 
 # BDS 1,0/1,7 bit layouts: pyModeS src/pyModeS/decoder/bds/bds10.py and
@@ -11011,18 +7451,22 @@ def _cat62__decode_bds30(mb: bytes) -> dict:
         return {}
     v = int.from_bytes(mb[:7], "big")
     def _bit(n): return (v >> (56 - n)) & 1
-    def _uns(a, b): return (v >> (56 - b)) & ((1 << (b - a + 1)) - 1)
-    ara = _uns(5, 14)
-    if not ara:
+    # Bit positions verified against pyModeS's bds30.py: ARA[0] (any RA
+    # active) at bit 9, ARA[1] (corrective) at bit 10, ARA[2] (downward
+    # sense) at bit 11, RA-terminated at bit 27, multiple-threat at bit 28
+    # (1-indexed from the payload MSB). The previous bits 5/6/15/16 line up
+    # with none of these — a genuine active TCAS Resolution Advisory
+    # (CLIMB/DESCEND) could be missed or misreported entirely.
+    if not _bit(9):
         return {}
     out: dict = {"acas_ra_active": True, "acas_ra_hex": format(v, "014x")}
-    corrective = bool(_bit(5))
-    downward   = bool(_bit(6))
+    corrective = bool(_bit(10))
+    downward   = bool(_bit(11))
     if corrective:
         out["acas_ra_sense"]     = "DESCEND" if downward else "CLIMB"
         out["acas_ra_corrective"] = True
-    out["acas_ra_terminated"]  = bool(_bit(15))
-    out["acas_multi_threat"]   = bool(_bit(16))
+    out["acas_ra_terminated"]  = bool(_bit(27))
+    out["acas_multi_threat"]   = bool(_bit(28))
     return out
 
 def _cat62__decode_i062_380(data: bytes, pos: int) -> tuple[dict, int]:
@@ -11125,28 +7569,6 @@ def _cat62__decode_i062_380(data: bytes, pos: int) -> tuple[dict, int]:
         psf2 = data[pos]; pos += 1
     return out, pos
 
-def _cat62__pub(pub, track: dict, label: str, verbose: bool, topic: str = _cat62_TOPIC_062):
-    if "lat_deg" not in track or "lon_deg" not in track:
-        return
-    publish_dual(
-        pub,
-        # A --topic override without `{source}` formats to itself, so an
-        # operator-supplied literal topic still works unchanged.
-        topic.format(source=_asterix_source(track)),
-        track,
-        Cat62Track,
-        wrapper_field="normalized",
-    )
-    if verbose:
-        ident = (track.get("icao24") or track.get("callsign") or
-                 track.get("radar_id") or track.get("track_num") or "?")
-        print("PUB {} {} lat={:.4f} lon={:.4f} sq={} alt={}".format(
-            label, ident,
-            track.get("lat_deg", 0), track.get("lon_deg", 0),
-            track.get("squawk", "----"),
-            track.get("alt_baro_ft") or track.get("alt_geom_ft") or
-            track.get("calc_alt_ft") or "---",
-        ), flush=True)
 
 def _cat62__presence(data: bytes, pos: int, maximum: int) -> tuple[list[bool], int]:
     present: list[bool] = []
@@ -11168,14 +7590,11 @@ def _cat62__skip_len_field(data: bytes, pos: int) -> int:
     return pos + length if length >= 1 and pos + length <= len(data) else len(data)
 
 
-_CAT62__DECODE_380_ED121_FIXED = (3, 6, 2, 2, 2, 2, 2, 1, None, 2, 2, 7, 2, 2,
-                                  2, 2, 2, 2, 1, None, 1, 6, 2, 1, None, 2, 2, 2)
-
-
 def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 4)
-    fixed = _CAT62__DECODE_380_ED121_FIXED
+    fixed = (3, 6, 2, 2, 2, 2, 2, 1, None, 2, 2, 7, 2, 2,
+             2, 2, 2, 2, 1, None, 1, 6, 2, 1, None, 2, 2, 2)
     for index, size in enumerate(fixed):
         if index >= len(flags) or not flags[index]: continue
         if index == 8:                  # trajectory intent: REP + 15 octets each
@@ -11246,17 +7665,13 @@ def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT62__DECODE_390_ED121_SIZES = (2, 7, 4, 1, 4, 1, 4, 4, 3, 2, 2, None, 6, 1, 7, 7, 2, 7)
-_CAT62__DECODE_390_ED121_NAMES = (None, "flight_plan_callsign", None, None, "aircraft_type", "wake_turb_cat",
-                                  "departure_icao", "destination_icao", None, None, None, None,
-                                  "aircraft_stand", None, "sid", "star", None, "pre_emergency_callsign")
-
-
 def _cat62__decode_390_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 3)
-    sizes = _CAT62__DECODE_390_ED121_SIZES
-    names = _CAT62__DECODE_390_ED121_NAMES
+    sizes = (2, 7, 4, 1, 4, 1, 4, 4, 3, 2, 2, None, 6, 1, 7, 7, 2, 7)
+    names = (None, "flight_plan_callsign", None, None, "aircraft_type", "wake_turb_cat",
+             "departure_icao", "destination_icao", None, None, None, None,
+             "aircraft_stand", None, "sid", "star", None, "pre_emergency_callsign")
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if index == 11:                 # TOD: Time of Departure/Arrival, REP x 4 bytes
@@ -11323,13 +7738,10 @@ def _cat62__decode_390_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT62__DECODE_500_ED121_SIZES = (4, 2, 4, 1, 1, 2, 2, 1)
-
-
 def _cat62__decode_500_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 2)
-    sizes = _CAT62__DECODE_500_ED121_SIZES
+    sizes = (4, 2, 4, 1, 1, 2, 2, 1)
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if pos + size > len(data): return out, len(data)
@@ -11342,13 +7754,10 @@ def _cat62__decode_500_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos
 
 
-_CAT62__DECODE_340_ED121_SIZES = (2, 4, 2, 4, 2, 1)
-
-
 def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 1)
-    sizes = _CAT62__DECODE_340_ED121_SIZES
+    sizes = (2, 4, 2, 4, 2, 1)
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if pos + size > len(data): return out, len(data)
@@ -11360,15 +7769,6 @@ def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
         elif index == 4: out["squawk"] = "{:04o}".format(_cat62__u16(data[pos:pos + 2]) & 0x0FFF)
         pos += size
     return out, pos
-
-
-_CAT62_DECODE_CAT62_RECORD_NAMES = ("track", "psr", "ssr", "mode_s", "ads_c", "ads_b_es", "vdl4", "uat", "loop", "mlat")
-_I062_295_NAMES = (
-    "mfl", "md1", "md2", "mda", "md4", "md5", "mhg", "ias", "tas",
-    "sal", "fss", "tid", "com", "sab", "acs", "bvr", "gvr", "ran",
-    "tar", "tan", "gsp", "vun", "met", "emc", "pos", "gal", "pun",
-    "mb", "iar", "mac", "bps",
-)
 
 
 def _cat62_decode_cat62_record(data: bytes, pos: int):
@@ -11450,7 +7850,7 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
         elif frn == 13:                 # I062/290
             try: flags, pos = _cat62__presence(data, pos, 2)
             except ValueError: return track, len(data)
-            names = _CAT62_DECODE_CAT62_RECORD_NAMES
+            names = ("track", "psr", "ssr", "mode_s", "ads_c", "ads_b_es", "vdl4", "uat", "loop", "mlat")
             for index, name in enumerate(names):
                 if index < len(flags) and flags[index]:
                     size = 2 if index == 4 else 1
@@ -11467,6 +7867,12 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
         elif frn == 15:                 # I062/295, 31 one-byte age fields
             try: flags, pos = _cat62__presence(data, pos, 5)
             except ValueError: return track, len(data)
+            _I062_295_NAMES = (
+                "mfl", "md1", "md2", "mda", "md4", "md5", "mhg", "ias", "tas",
+                "sal", "fss", "tid", "com", "sab", "acs", "bvr", "gvr", "ran",
+                "tar", "tan", "gsp", "vun", "met", "emc", "pos", "gal", "pun",
+                "mb", "iar", "mac", "bps",
+            )
             ages = {}
             for index, name in enumerate(_I062_295_NAMES):
                 if index >= len(flags) or not flags[index]: continue
@@ -11533,113 +7939,8 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
     return track, pos
 
 
-def _cat62__make_cat062_handler(pub, topic: str = _cat62_TOPIC_062):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat62_decode_cat62_record(data, pos)
-            if pos <= previous:
-                break
-            if len(track) > 2:
-                _cat62__pub(pub, track, "cat62", verbose, topic)
-                publish_native(pub, native_topic(semantic_topic(
-                                   topic.format(source=_asterix_source(track)), track)),
-                               asterix_data_block(62, data[previous:pos]),
-                               "asterix", profile="cat062")
-    return _h
-
-def _cat62__process_stream(frame_iter, handlers: dict, verbose: bool):
-    for cat, data in frame_iter:
-        if cat in handlers:
-            handlers[cat](data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-def _cat62__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-def _cat62__run_zenoh_raw(session, input_topic: str, category: int, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat62__raw_frame_payload(bytes(sample.payload), category)
-        except ValueError as exc:
-            print("CAT-{} ignored invalid raw Zenoh frame: {}".format(category, exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-{} raw Zenoh input: {}".format(category, input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-def _cat62__run_cat62(host: str, port: int, udp: bool, handler, verbose: bool):
-    """CAT-062: outbound TCP connect with auto-reconnect, or inbound UDP."""
-    if udp:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-62 UDP on 0.0.0.0:{}".format(port), flush=True)
-        _cat62__process_stream(_cat62_iter_frames_udp(sock), {_cat62_CAT_062: handler}, verbose)
-        return
-    while True:
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.connect((host, port))
-            print("CAT-62 TCP connected to {}:{}".format(host, port), flush=True)
-            _cat62__process_stream(_cat62_iter_frames_tcp(sock), {_cat62_CAT_062: handler}, verbose)
-        except (EOFError, ValueError, ConnectionRefusedError, OSError) as exc:
-            print("CAT-62 error: {} — reconnecting in {}s".format(
-                exc, _cat62_RECONNECT_DELAY_S), flush=True)
-            if sock:
-                try: sock.close()
-                except Exception: pass
-        time.sleep(_cat62_RECONNECT_DELAY_S)
-
-
-
-def _cat62_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-062 Ed.1.21 -> Zenoh")
-    parser.add_argument("--host", default=os.environ.get("CAT62_HOST", ""))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT62_PORT", "50062") or 50062))
-    parser.add_argument("--udp", action="store_true", default=os.environ.get("CAT62_UDP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT62_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT62_INPUT_TOPIC", _cat62_RAW_INPUT_TOPIC))
-    parser.add_argument("--topic", default=_cat62_TOPIC_062)
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.host and not args.udp: parser.error("--host is required unless --udp or --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except ZError as exc:
-            print("CAT-62 Zenoh connect failed: {} — retry in {}s".format(exc, _cat62_ZENOH_RETRY_S), flush=True)
-            time.sleep(_cat62_ZENOH_RETRY_S)
-    handler = _cat62__make_cat062_handler(session, args.topic)
-    try:
-        if args.zenoh_raw: _cat62__run_zenoh_raw(session, args.input_topic, _cat62_CAT_062, handler, args.verbose)
-        else: _cat62__run_cat62(args.host, args.port, args.udp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
 decode_cat62_record = _cat62_decode_cat62_record
+
 
 # ==========================================================================
 # CAT-063 — Sensor Status Messages, Ed.1.7
@@ -11650,72 +7951,10 @@ decode_cat62_record = _cat62_decode_cat62_record
 # CAT-048 and CAT-019 has to CAT-020.
 # ==========================================================================
 
-_cat63_TOPIC_ROOT = topic_root()
 
-_cat63_TOPIC_SENSOR    = _cat63_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat63_RAW_INPUT_TOPIC = "{}/raw/asterix/cat63".format(_cat63_TOPIC_ROOT)
 _cat63_CAT_063 = 63
 
 _cat63__CON = {0: "operational", 1: "degraded", 2: "initialization", 3: "not_connected"}
-
-
-def _cat63__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat63__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat63__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat63_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat63__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat63__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat63_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat63_parse_fspec(data: bytes, pos: int):
@@ -11834,120 +8073,6 @@ def _cat63_decode_cat063(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat63__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat63_CAT_063:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat63__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat63__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat63__raw_frame_payload(bytes(sample.payload), _cat63_CAT_063)
-        except ValueError as exc:
-            print("CAT-63 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-63 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat63__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat63__process_stream(_cat63_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-63 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-63 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat63__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat63__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-63 Ed.1.7 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-63 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat63__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-63 Ed.1.7 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat63__process_stream(_cat63_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat63__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat63_decode_cat063(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-63 Ed.1.7"
-        topic = _cat63_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat63Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-63 {} status={} sensor={}/{}".format(
-                topic, msg.get("connection_status"), msg.get("sensor_sac"), msg.get("sensor_sic")), flush=True)
-    return _h
-
-
-def _cat63_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-063 Ed.1.7 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT63_PORT", "50063") or 50063))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT63_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT63_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT63_INPUT_TOPIC", _cat63_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT63_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat63__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat63__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat63__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-065 — SDPS Service Status Reports, Ed.1.6
 #
@@ -11958,10 +8083,7 @@ def _cat63_main():
 # (docs/references/asterix-specs/cat065/cat-1.6.ast), no field kept raw.
 # ==========================================================================
 
-_cat65_TOPIC_ROOT = topic_root()
 
-_cat65_TOPIC_SENSOR    = _cat65_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat65_RAW_INPUT_TOPIC = "{}/raw/asterix/cat65".format(_cat65_TOPIC_ROOT)
 _cat65_CAT_065 = 65
 
 _cat65__MSG_TYPES = {1: "sdps_status", 2: "end_of_batch", 3: "service_status_report"}
@@ -11980,65 +8102,6 @@ _cat65__SERVICE_STATUS = {
     14: "synchronised_on_backup_radar", 15: "synchronised_on_main_radar",
     16: "main_and_backup_radar_failed",
 }
-
-
-def _cat65__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat65__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat65__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat65_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat65__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat65__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat65_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat65_parse_fspec(data: bytes, pos: int):
@@ -12103,119 +8166,6 @@ def _cat65_decode_cat065(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat65__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat65_CAT_065:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat65__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat65__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat65__raw_frame_payload(bytes(sample.payload), _cat65_CAT_065)
-        except ValueError as exc:
-            print("CAT-65 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-65 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat65__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat65__process_stream(_cat65_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-65 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-65 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat65__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat65__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-65 Ed.1.6 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-65 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat65__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-65 Ed.1.6 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat65__process_stream(_cat65_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat65__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat65_decode_cat065(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-65 Ed.1.6"
-        topic = _cat65_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat65Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-65 {} status={}".format(topic, msg.get("sdps_status")), flush=True)
-    return _h
-
-
-def _cat65_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-065 Ed.1.6 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT65_PORT", "50065") or 50065))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT65_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT65_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT65_INPUT_TOPIC", _cat65_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT65_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat65__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat65__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat65__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-150 — MADAP Plan Server - Flight Data Message, Ed.3.0
 #
@@ -12238,10 +8188,7 @@ def _cat65_main():
 # Full spec text read directly (docs/references/asterix-specs/cat150/cat-3.0.ast).
 # ==========================================================================
 
-_cat150_TOPIC_ROOT = topic_root()
 
-_cat150_TOPIC_SENSOR    = _cat150_TOPIC_ROOT + "/air/{source}/madap/civ/flightplan"
-_cat150_RAW_INPUT_TOPIC = "{}/raw/asterix/cat150".format(_cat150_TOPIC_ROOT)
 _cat150_CAT_150 = 150
 
 _cat150__MSG_TYPES = {
@@ -12255,65 +8202,6 @@ _cat150__ROUTE_POINT_TYPE = {
     1: "point", 2: "bearing_distance", 3: "latlon_short", 4: "latlon_long",
     5: "xy_coordinate", 6: "georeference", 14: "airport",
 }
-
-
-def _cat150__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat150__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat150__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat150_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat150__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat150__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat150_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat150_parse_fspec(data: bytes, pos: int):
@@ -12507,121 +8395,6 @@ def _cat150_decode_cat150(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat150__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat150_CAT_150:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat150__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat150__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat150__raw_frame_payload(bytes(sample.payload), _cat150_CAT_150)
-        except ValueError as exc:
-            print("CAT-150 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-150 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat150__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat150__process_stream(_cat150_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-150 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-150 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat150__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat150__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-150 Ed.3.0 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-150 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat150__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-150 Ed.3.0 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat150__process_stream(_cat150_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat150__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat150_decode_cat150(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-150 Ed.3.0"
-        msg.setdefault("sac", msg.get("source_centre", 0))
-        msg.setdefault("sic", msg.get("source_workstation", 0))
-        topic = _cat150_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat150Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-150 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat150_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-150 Ed.3.0 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT150_PORT", "50150") or 50150))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT150_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT150_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT150_INPUT_TOPIC", _cat150_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT150_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat150__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat150__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat150__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-205 — Radio Direction Finder Reports, Ed.1.0
 #
@@ -12638,10 +8411,7 @@ def _cat150_main():
 # (docs/references/asterix-specs/cat205/cat-1.0.ast), no field kept raw.
 # ==========================================================================
 
-_cat205_TOPIC_ROOT = topic_root()
 
-_cat205_TOPIC_AIR      = _cat205_TOPIC_ROOT + "/air/{source}/rdf/unknown/aircraft"
-_cat205_RAW_INPUT_TOPIC = "{}/raw/asterix/cat205".format(_cat205_TOPIC_ROOT)
 _cat205_CAT_205 = 205
 
 _cat205__MSG_TYPES = {
@@ -12649,65 +8419,6 @@ _cat205__MSG_TYPES = {
     3: "conflicting_transmission_position", 4: "detection_end_report",
     5: "sensor_data_report",
 }
-
-
-def _cat205__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat205__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat205__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat205_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat205__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat205__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat205_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat205_parse_fspec(data: bytes, pos: int):
@@ -12841,131 +8552,6 @@ def _cat205_decode_cat205_record(data: bytes, pos: int, site_lat=None, site_lon=
     return track, pos
 
 
-def _cat205__make_handler(session, site, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        pos = 0
-        while pos < len(data):
-            previous = pos
-            track, pos = _cat205_decode_cat205_record(data, pos, site[0], site[1])
-            if pos <= previous:
-                break
-            if "lat_deg" not in track or "lon_deg" not in track:
-                if verbose:
-                    print("cat205 record without map position; configure CAT205_SITE_LAT/LON for cartesian-only reports", flush=True)
-                continue
-            topic = _cat205_TOPIC_AIR.format(source=_asterix_source(track))
-            publish_dual(session, topic, track, AsterixCat205Track)
-            publish_native(session, native_topic(semantic_topic(topic, track)),
-                           asterix_data_block(205, data[previous:pos]),
-                           "asterix", profile="cat205")
-            if verbose:
-                print("cat205 {} -> {}".format(track.get("track_num", "target"), topic), flush=True)
-    return _h
-
-
-def _cat205__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat205_CAT_205:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat205__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat205__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat205__raw_frame_payload(bytes(sample.payload), _cat205_CAT_205)
-        except ValueError as exc:
-            print("CAT-205 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-205 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat205__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat205__process_stream(_cat205_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-205 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-205 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat205__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat205__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-205 Ed.1.0 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-205 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat205__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-205 Ed.1.0 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat205__process_stream(_cat205_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat205_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-205 Ed.1.0 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT205_PORT", "50205") or 50205))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT205_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT205_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT205_INPUT_TOPIC", _cat205_RAW_INPUT_TOPIC))
-    parser.add_argument("--site-lat", type=float, default=_cat205__env_float("CAT205_SITE_LAT"))
-    parser.add_argument("--site-lon", type=float, default=_cat205__env_float("CAT205_SITE_LON"))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT205_PORT is required unless --zenoh-raw is selected")
-    site = [args.site_lat or None, args.site_lon or None]
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat205__make_handler(session, site, args.verbose)
-    try:
-        print("Zenoh CAT-205 topics:", _cat205_TOPIC_AIR, flush=True)
-        if args.zenoh_raw: _cat205__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat205__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-240 — Radar Video Transmission, Ed.1.3
 #
@@ -12985,10 +8571,7 @@ def _cat205_main():
 # Full spec text read directly (docs/references/asterix-specs/cat240/cat-1.3.ast).
 # ==========================================================================
 
-_cat240_TOPIC_ROOT = topic_root()
 
-_cat240_TOPIC_SENSOR    = _cat240_TOPIC_ROOT + "/land/{source}/radar/neutral/video"
-_cat240_RAW_INPUT_TOPIC = "{}/raw/asterix/cat240".format(_cat240_TOPIC_ROOT)
 _cat240_CAT_240 = 240
 
 _cat240__MSG_TYPES = {1: "video_summary", 2: "video_message"}
@@ -12997,65 +8580,6 @@ _cat240__RESOLUTION = {
     1: "monobit_1bit", 2: "low_2bit", 3: "medium_4bit",
     4: "high_8bit", 5: "very_high_16bit", 6: "ultra_high_32bit",
 }
-
-
-def _cat240__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat240__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat240__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat240_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat240__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat240__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat240_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat240_parse_fspec(data: bytes, pos: int):
@@ -13154,119 +8678,6 @@ def _cat240_decode_cat240(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat240__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat240_CAT_240:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
-
-
-def _cat240__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
-
-
-def _cat240__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat240__raw_frame_payload(bytes(sample.payload), _cat240_CAT_240)
-        except ValueError as exc:
-            print("CAT-240 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-240 raw Zenoh input: {}".format(input_topic), flush=True)
-    try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
-
-
-def _cat240__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat240__process_stream(_cat240_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-240 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-240 TCP disconnected: {}".format(addr), flush=True)
-
-
-def _cat240__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat240__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-240 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-240 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat240__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-240 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat240__process_stream(_cat240_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat240__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat240_decode_cat240(data)
-        if msg is None:
-            return
-        msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-240 Ed.1.3"
-        topic = _cat240_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat240Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-240 {} msg_type={}".format(topic, msg.get("msg_type")), flush=True)
-    return _h
-
-
-def _cat240_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-240 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT240_PORT", "50240") or 50240))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT240_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT240_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT240_INPUT_TOPIC", _cat240_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT240_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat240__make_handler(session, args.verbose)
-    try:
-        if args.zenoh_raw: _cat240__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat240__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
-
-
 # ==========================================================================
 # CAT-247 — Version Number Exchange, Ed.1.3
 #
@@ -13278,70 +8689,8 @@ def _cat240_main():
 # (docs/references/asterix-specs/cat247/cat-1.3.ast), no field kept raw.
 # ==========================================================================
 
-_cat247_TOPIC_ROOT = topic_root()
 
-_cat247_TOPIC_SENSOR    = _cat247_TOPIC_ROOT + "/land/{source}/radar/neutral/sensor"
-_cat247_RAW_INPUT_TOPIC = "{}/raw/asterix/cat247".format(_cat247_TOPIC_ROOT)
 _cat247_CAT_247 = 247
-
-
-def _cat247__env_float(key: str) -> float:
-    v = os.environ.get(key, "").strip()
-    return float(v) if v else 0.0
-
-
-def _cat247__netbird_ip() -> str:
-    for iface in ("wt0", "netbird0"):
-        try:
-            import subprocess
-            out = subprocess.check_output(
-                ["ip", "-4", "addr", "show", iface],
-                stderr=subprocess.DEVNULL, text=True)
-            for tok in out.split():
-                if "/" in tok and tok[0].isdigit():
-                    return tok.split("/")[0]
-        except Exception:
-            pass
-    return socket.gethostname()
-
-
-def _cat247__recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    remaining = n
-    while remaining > 0:
-        chunk = sock.recv(remaining)
-        if not chunk:
-            raise EOFError("connection closed")
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
-
-
-def _cat247_iter_frames_tcp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame on a TCP stream."""
-    while True:
-        header = _cat247__recv_exact(sock, 3)
-        cat    = header[0]
-        length = struct.unpack(">H", header[1:3])[0]
-        if length < 3:
-            raise ValueError("invalid ASTERIX frame length: {}".format(length))
-        data = _cat247__recv_exact(sock, length - 3)
-        yield cat, data
-
-
-def _cat247_iter_frames_udp(sock: socket.socket):
-    """Yield (category, payload_bytes) for each ASTERIX frame in UDP datagrams."""
-    while True:
-        pkt, _ = sock.recvfrom(65535)
-        offset = 0
-        while offset + 3 <= len(pkt):
-            cat    = pkt[offset]
-            length = struct.unpack(">H", pkt[offset + 1:offset + 3])[0]
-            if length < 3 or offset + length > len(pkt):
-                break
-            record = pkt[offset + 3:offset + length]
-            yield cat, record
-            offset += length
 
 
 def _cat247_parse_fspec(data: bytes, pos: int):
@@ -13402,194 +8751,320 @@ def _cat247_decode_cat247(data: bytes) -> dict | None:
     return msg if msg else None
 
 
-def _cat247__process_stream(frame_iter, handler, verbose: bool):
-    for cat, data in frame_iter:
-        if cat == _cat247_CAT_247:
-            handler(data, verbose)
-        elif verbose:
-            print("UNKNOWN cat=0x{:02x} len={}  hex={}".format(
-                cat, len(data), data[:16].hex()), flush=True)
+# ============================================================================
+# The pure API: data blocks in, (record, hints) out
+#
+# hints say what a record is about, for the route: `event` (which output),
+# `source` (the reporting sensor, SAC-SIC), `native` (the record's own bytes
+# as a standalone data block, for the raw view), and, for the translator's
+# transforms: `privacy` ("track": measured from the radar, "status": carries
+# the radar's position), `site` (a radar position this record reports),
+# `locate` (a function that places a polar plot once the site is known) and
+# `position_required` (no position, no output).
+# ============================================================================
+
+def _data_block(category: int, record: bytes) -> bytes:
+    """One record as a complete, standard-conformant data block (CAT byte, 2-byte total length, record)."""
+    return bytes([category]) + (3 + len(record)).to_bytes(2, "big") + record
 
 
-def _cat247__raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    if len(frame) < 3:
-        raise ValueError("raw ASTERIX frame is shorter than its header")
-    category = frame[0]
-    length = struct.unpack(">H", frame[1:3])[0]
-    if category != expected_category:
-        raise ValueError("expected CAT-{}, received CAT-{}".format(expected_category, category))
-    if length != len(frame):
-        raise ValueError("ASTERIX header length does not match raw publication")
-    return frame[3:]
+def split_frames(buffer: bytearray) -> list[bytes]:
+    """Take the complete data blocks off a byte stream or a datagram (several blocks may share one datagram)."""
+    frames = []
+    while len(buffer) >= 3:
+        length = int.from_bytes(buffer[1:3], "big")
+        if length < 3:
+            buffer.clear()                              # no way to resynchronise inside ASTERIX: drop what is left
+            break
+        if len(buffer) < length:
+            break
+        frames.append(bytes(buffer[:length]))
+        del buffer[:length]
+    return frames
 
 
-def _cat247__run_zenoh_raw(session, input_topic: str, handler, verbose: bool):
-    lock = threading.Lock()
-
-    def _on_sample(sample):
-        try:
-            payload = _cat247__raw_frame_payload(bytes(sample.payload), _cat247_CAT_247)
-        except ValueError as exc:
-            print("CAT-247 ignored invalid raw Zenoh frame: {}".format(exc), flush=True)
-            return
-        with lock:
-            handler(payload, verbose)
-
-    subscriber = subscribe(session, input_topic, _on_sample)
-    print("CAT-247 raw Zenoh input: {}".format(input_topic), flush=True)
+def _site_of(options: dict):
+    """The operator's fallback site (lat, lon) from the route's options, or (None, None)."""
     try:
-        while True:
-            time.sleep(1)
-    finally:
-        subscriber.undeclare()
+        lat, lon = float(options.get("site_lat") or 0) or None, float(options.get("site_lon") or 0) or None
+    except (TypeError, ValueError):
+        return None, None
+    return (lat, lon) if lat is not None and lon is not None else (None, None)
 
 
-def _cat247__process_tcp_conn(conn, addr, handler, verbose):
-    try:
-        _cat247__process_stream(_cat247_iter_frames_tcp(conn), handler, verbose)
-    except EOFError:
-        pass
-    except ValueError as exc:
-        print("CAT-247 TCP protocol error from {}: {}".format(addr, exc), flush=True)
-    finally:
-        conn.close()
-        print("CAT-247 TCP disconnected: {}".format(addr), flush=True)
+def _radar_site_affil(source: str, civil_radars: str = "") -> str:
+    """The affiliation slot of a radar site's key: neutral for a civil radar (the route's `civil_radars` option, "48-10,48-11"), friendly for
+    every other one."""
+    civil = set()
+    for item in (civil_radars or "").replace(" ", "").split(","):
+        sac, _, sic = item.partition("-")
+        if sac.isdigit() and sic.isdigit():
+            civil.add("{:03d}-{:03d}".format(int(sac), int(sic)))
+    return "neutral" if source in civil else "friendly"
 
 
-def _cat247__run_inbound(port: int, use_tcp: bool, handler, verbose: bool):
-    ip = _cat247__netbird_ip()
-    if use_tcp:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", port))
-        srv.listen(5)
-        print("CAT-247 Ed.1.3 TCP server on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        while True:
-            conn, addr = srv.accept()
-            print("CAT-247 TCP connected: {}".format(addr), flush=True)
-            threading.Thread(target=_cat247__process_tcp_conn, args=(conn, addr, handler, verbose), daemon=True).start()
-    else:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("0.0.0.0", port))
-        print("CAT-247 Ed.1.3 UDP on 0.0.0.0:{}  (send to {}:{})".format(port, ip, port), flush=True)
-        _cat247__process_stream(_cat247_iter_frames_udp(sock), handler, verbose)
-
-
-def _cat247__make_handler(session, verbose_default: bool):
-    def _h(data: bytes, verbose: bool):
-        msg = _cat247_decode_cat247(data)
+def _status(decode, label: str, event: str = "sensor", source_of=None):
+    """A category whose data block is one status/service message: stamped and handed on."""
+    def records(data: bytes, options: dict, state: dict) -> list:
+        msg = decode(data)
         if msg is None:
-            return
+            return []
         msg["_ts"] = time.time()
-        msg["_src"] = "ASTERIX CAT-247 Ed.1.3"
-        topic = _cat247_TOPIC_SENSOR.format(source=_asterix_source(msg))
-        publish_dual(session, topic, msg, AsterixCat247Status, wrapper_field="sensor")
-        if verbose:
-            print("PUB CAT-247 {} versions={}".format(topic, len(msg.get("category_versions", []))), flush=True)
-    return _h
+        msg["_src"] = label
+        return [(msg, {"event": event, "source": (source_of or _asterix_source)(msg)})]
+    return records
 
 
-def _cat247_main():
-    parser = argparse.ArgumentParser(description="ASTERIX CAT-247 Ed.1.3 -> Zenoh")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("CAT247_PORT", "50247") or 50247))
-    parser.add_argument("--tcp", action="store_true", default=os.environ.get("CAT247_TCP") == "1")
-    parser.add_argument("--zenoh-raw", action="store_true", default=os.environ.get("CAT247_ZENOH_RAW") == "1")
-    parser.add_argument("--input-topic", default=os.environ.get("CAT247_INPUT_TOPIC", _cat247_RAW_INPUT_TOPIC))
-    parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
-    if not args.zenoh_raw and not args.port:
-        parser.error("--port or CAT247_PORT is required unless --zenoh-raw is selected")
-    while True:
-        try:
-            session = open_session()
+def _cat1_records(data: bytes, options: dict, state: dict) -> list:
+    site = _site_of(options)
+    msg = _cat1_decode_cat001(data, site_lat=site[0], site_lon=site[1])
+    if msg is None or "lat_deg" not in msg or "lon_deg" not in msg:
+        return []        # CAT-001 carries only radar-local polar/cartesian coordinates: without a site there is no position
+    msg["_ts"] = time.time()
+    msg["_src"] = "ASTERIX CAT-1 Ed.1.4"
+    return [(msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track"})]
+
+
+def _cat4_records(data: bytes, options: dict, state: dict) -> list:
+    msg = _cat4_decode_cat004(data)
+    if msg is None:
+        return []
+    # The alert's own position is whichever aircraft's WGS-84 fix is present: aircraft1 (the primary/following aircraft in the
+    # conflict) takes priority, aircraft2 as fallback.
+    for aircraft in ("aircraft1", "aircraft2"):
+        if aircraft + "_wgs84_lat_deg" in msg and aircraft + "_wgs84_lon_deg" in msg:
+            msg["lat_deg"], msg["lon_deg"] = msg[aircraft + "_wgs84_lat_deg"], msg[aircraft + "_wgs84_lon_deg"]
             break
-        except Exception as exc:
-            print("ASTERIX category Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
-            time.sleep(10)
-    handler = _cat247__make_handler(session, args.verbose)
+    if "lat_deg" not in msg or "lon_deg" not in msg:
+        return []
+    msg["_ts"] = time.time()
+    msg["_src"] = "ASTERIX CAT-4 Ed.1.13"
+    return [(msg, {"event": "alert", "source": _asterix_source(msg)})]
+
+
+def _cat7_records(data: bytes, options: dict, state: dict) -> list:
+    site_lat, site_lon = _site_of(options)
+    msg = _cat7_decode_cat007(data)
+    if msg is None:
+        return []
+    if "rho_nm" in msg and "theta_deg" in msg and site_lat is not None:
+        lat, lon = _cat7__polar_to_wgs84(site_lat, site_lon, msg["rho_nm"], msg["theta_deg"])
+        msg.setdefault("lat_deg", round(lat, 7))
+        msg.setdefault("lon_deg", round(lon, 7))
+    elif "x_nm" in msg and "y_nm" in msg and site_lat is not None:
+        lat, lon = _cat7__cartesian_to_wgs84(site_lat, site_lon, msg["x_nm"] * 1852.0, msg["y_nm"] * 1852.0)
+        msg.setdefault("lat_deg", round(lat, 7))
+        msg.setdefault("lon_deg", round(lon, 7))
+    elif "mode5" in msg and "mode5_lat_deg" in msg["mode5"] and "mode5_lon_deg" in msg["mode5"]:
+        msg["lat_deg"] = msg["mode5"]["mode5_lat_deg"]
+        msg["lon_deg"] = msg["mode5"]["mode5_lon_deg"]
+    if "lat_deg" not in msg or "lon_deg" not in msg:
+        return []
+    msg["_ts"] = time.time()
+    msg["_src"] = "ASTERIX CAT-7 Ed.1.12"
+    return [(msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track"})]
+
+
+def _each_record(data: bytes, decode_record, *site):
+    """(record, its own bytes) for every record of a multi-record data block."""
+    pos = 0
+    while pos < len(data):
+        previous = pos
+        track, pos = decode_record(data, pos, *site)
+        if pos <= previous:
+            break
+        yield track, data[previous:pos]
+
+
+def _cat10_records(data: bytes, options: dict, state: dict) -> list:
+    site, out = _site_of(options), []
+    for track, raw in _each_record(data, _cat10_decode_cat010_record, *site):
+        source = _asterix_source(track)
+        if track.get("msg_type") == "target_report":
+            if "lat_deg" not in track or "lon_deg" not in track:
+                continue
+            ground = track.get("target_type") == "ground_vehicle" or "vehicle_fleet" in track
+            out.append((track, {"event": "ground" if ground else "air", "source": source, "privacy": "track", "native": _data_block(10, raw)}))
+        elif track.get("msg_type") in ("start_update_cycle", "periodic_status", "event_status"):
+            if None in site:
+                continue
+            status = dict(track)
+            status.update({
+                "sensor_id": "CAT10-{}-{}".format(track.get("sac", 0), track.get("sic", 0)),
+                "sensor_name": options.get("site_name") or "Airport surface sensor",
+                "sensor_type": "airport_surface_surveillance",
+                "lat_deg": site[0],
+                "lon_deg": site[1],
+            })
+            out.append((status, {"event": "site", "source": source, "affil": _radar_site_affil(source, options.get("civil_radars", "")), "privacy": "status"}))
+    return out
+
+
+def _cat11_records(data: bytes, options: dict, state: dict) -> list:
+    out = []
+    for track, raw in _each_record(data, _cat11_decode_cat011_record, *_site_of(options)):
+        if "lat_deg" in track and "lon_deg" in track:
+            out.append((track, {"event": "ground" if "vehicle_fleet" in track else "air", "source": _asterix_source(track),
+                                "privacy": "track", "native": _data_block(11, raw)}))
+    return out
+
+
+def _cat15_records(data: bytes, options: dict, state: dict) -> list:
+    return [(track, {"event": "track", "source": _asterix_source(track), "privacy": "track", "native": _data_block(15, raw)})
+            for track, raw in _each_record(data, _cat15_decode_cat015_record, *_site_of(options)) if "lat_deg" in track and "lon_deg" in track]
+
+
+def _cat17_records(data: bytes, options: dict, state: dict) -> list:
+    return [(track, {"event": "air" if "lat_deg" in track and "lon_deg" in track else "sensor", "source": _asterix_source(track), "native": _data_block(17, raw)})
+            for track, raw in _each_record(data, _cat17_decode_cat017_record)]
+
+
+def _cat18_records(data: bytes, options: dict, state: dict) -> list:
+    return [(track, {"event": "air" if "lat_deg" in track and "lon_deg" in track else "sensor", "source": _asterix_source(track),
+                     "privacy": "track", "native": _data_block(18, raw)})
+            for track, raw in _each_record(data, _cat18_decode_cat018_record, *_site_of(options))]
+
+
+def _positioned(category: int, decode_record):
+    """A multi-record track category with its own WGS-84 position: every record that has one, with its own bytes for the raw view."""
+    def records(data: bytes, options: dict, state: dict) -> list:
+        return [(track, {"event": "track", "source": _asterix_source(track), "native": _data_block(category, raw)})
+                for track, raw in _each_record(data, decode_record) if len(track) > 2 and "lat_deg" in track and "lon_deg" in track]
+    return records
+
+
+def _cat34_records(data: bytes, options: dict, state: dict) -> list:
+    """A radar's service messages. The site (I034/120, or the operator's fallback) is remembered per SAC/SIC: one feed may multiplex several
+    radar heads. A north marker becomes a status record: what the radar reported, with its position and the antenna rotation period, so
+    whoever draws a beam computes the angle from the marker's time and the period. Sector crossings are handed on only when the route's
+    `sector_crossings` option is 1 (they arrive many times per rotation). Nothing here is republished on a clock."""
+    msg = _cat34_decode_cat034(data)
+    if not msg:
+        return []
+    sac, sic = msg.get("sac", 0), msg.get("sic", 0)
+    key = (sac, sic)
+    sites, ranges = state.setdefault("sites", {}), state.setdefault("ranges", {})
+    if msg.get("site_lat") is not None and msg.get("site_lon") is not None:
+        sites[key] = (float(msg["site_lat"]), float(msg["site_lon"]))
+    site = sites.get(key)
+    if site is None and None not in _site_of(options):
+        site = _site_of(options)
     try:
-        if args.zenoh_raw: _cat247__run_zenoh_raw(session, args.input_topic, handler, args.verbose)
-        else: _cat247__run_inbound(args.port, args.tcp, handler, args.verbose)
-    except KeyboardInterrupt: pass
-    finally: session.close()
+        configured = float(options.get("range_m") or 0)
+    except (TypeError, ValueError):
+        configured = 0.0
+    range_m, range_source = _cat34__coverage_range_m(msg, configured)
+    if range_m is not None:
+        ranges[key] = (range_m, range_source)
+    mtype = msg.get("msg_type")
+    if mtype != "north_marker" and not (mtype == "sector_crossing" and str(options.get("sector_crossings", "")) == "1"):
+        return []
+    if site is None:
+        return []                                       # no I034/120 and no configured site: nothing to place the radar with
+    status = {
+        "_src":        "ASTERIX CAT-34 Ed.1.29",
+        "_ts":         time.time(),
+        "sensor_type": "radar",
+        "sensor_id":   "CAT34-{}-{}".format(sac, sic),
+        "sensor_name": options.get("site_name") or "RADAR SAC{}/SIC{}".format(sac, sic),
+        "lat_deg":     site[0],
+        "lon_deg":     site[1],
+    }
+    if str(options.get("passive", "")) == "1":
+        status["passive"] = True                        # a passive coherent location system (VERA-NG et al.) never transmits
+    if key in ranges:
+        status["radar_range_m"] = ranges[key][0]
+        if ranges[key][1]:
+            status["radar_range_source"] = ranges[key][1]
+    for name, value in msg.items():
+        status["radar_clock_s" if name == "tod_s" else name] = value
+    source = _asterix_source(msg)
+    return [(status, {"event": "site", "source": source, "affil": _radar_site_affil(source, options.get("civil_radars", "")),
+                      "privacy": "status", "site": (sac, sic, site[0], site[1])})]
 
-# ============================================================================
-# Unified launcher and compatibility helpers
-# ============================================================================
 
-def _pop_category_argument() -> int | None:
-    for index, argument in enumerate(sys.argv[1:], 1):
-        if argument == "--category":
-            if index + 1 >= len(sys.argv):
-                raise SystemExit("--category requires one of: 1, 2, 4, 7, 8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 23, 25, 32, 34, 48, 62, 63, 65, 150, 205, 240, 247")
-            value = sys.argv[index + 1]
-            del sys.argv[index:index + 2]
-            break
-        if argument.startswith("--category="):
-            value = argument.split("=", 1)[1]
-            del sys.argv[index]
-            break
-    else:
-        return None
-    try:
-        category = int(value)
-    except ValueError as exc:
-        raise SystemExit("invalid ASTERIX category: {}".format(value)) from exc
-    if category not in _CATEGORY_MAINS:
-        raise SystemExit("unsupported ASTERIX category: {}".format(category))
-    return category
+def _cat48_records(data: bytes, options: dict, state: dict) -> list:
+    """Monoradar plots. A plot is polar; where the route's own site option does not place it, `locate` lets the translator's `radar_site`
+    transform do so from the site CAT-34 reported. A plot nobody can place is not published."""
+    site, out = _site_of(options), []
+    for track, raw in _each_record(data, _cat48_decode_cat048_record, *site):
+        if len(track) > 2:
+            out.append((track, {"event": "track", "source": _asterix_source(track), "privacy": "track", "native": _data_block(48, raw),
+                                "locate": _cat48__locate, "default_site": site, "position_required": True}))
+    return out
 
 
-_CATEGORY_MAINS = {
-    1: _cat1_main,
-    2: _cat2_main,
-    4: _cat4_main,
-    7: _cat7_main,
-    8: _cat8_main,
-    9: _cat9_main,
-    10: _cat10_main,
-    11: _cat11_main,
-    15: _cat15_main,
-    16: _cat16_main,
-    17: _cat17_main,
-    18: _cat18_main,
-    19: _cat19_main,
-    20: _cat20_main,
-    21: _cat21_main,
-    23: _cat23_main,
-    25: _cat25_main,
-    32: _cat32_main,
-    34: _cat34_main,
-    48: _cat48_main,
-    62: _cat62_main,
-    63: _cat63_main,
-    65: _cat65_main,
-    150: _cat150_main,
-    205: _cat205_main,
-    240: _cat240_main,
-    247: _cat247_main,
+def _cat32_source(msg: dict) -> str:
+    return _asterix_source({"sac": msg.get("server_sac", 0), "sic": msg.get("server_sic", 0)})
+
+
+def _cat150_source(msg: dict) -> str:
+    msg.setdefault("sac", msg.get("source_centre", 0))
+    msg.setdefault("sic", msg.get("source_workstation", 0))
+    return _asterix_source(msg)
+
+
+CATEGORIES = {
+    1: _cat1_records,
+    2: _status(_cat2_decode_cat002, "ASTERIX CAT-2 Ed.1.2"),
+    4: _cat4_records,
+    7: _cat7_records,
+    8: _status(_cat8_decode_cat008, "ASTERIX CAT-8 Ed.1.3"),
+    9: _status(_cat9_decode_cat009, "ASTERIX CAT-9 Ed.2.1"),
+    10: _cat10_records,
+    11: _cat11_records,
+    15: _cat15_records,
+    16: _status(_cat16_decode_cat016, "ASTERIX CAT-16 Ed.1.0"),
+    17: _cat17_records,
+    18: _cat18_records,
+    19: _status(_cat19_decode_cat019, "ASTERIX CAT-19 Ed.1.3"),
+    20: _positioned(20, _cat20_decode_cat020_record),
+    21: _positioned(21, _cat21_decode_cat021_record),
+    23: _status(_cat23_decode_cat023, "ASTERIX CAT-23 Ed.1.3"),
+    25: _status(_cat25_decode_cat025, "ASTERIX CAT-25 Ed.1.6"),
+    32: _status(_cat32_decode_cat032, "ASTERIX CAT-32 Ed.1.2", source_of=_cat32_source),
+    34: _cat34_records,
+    48: _cat48_records,
+    62: _positioned(62, _cat62_decode_cat62_record),
+    63: _status(_cat63_decode_cat063, "ASTERIX CAT-63 Ed.1.7"),
+    65: _status(_cat65_decode_cat065, "ASTERIX CAT-65 Ed.1.6"),
+    150: _status(_cat150_decode_cat150, "ASTERIX CAT-150 Ed.3.0", source_of=_cat150_source),
+    205: None,                                           # set below: needs its site option
+    240: _status(_cat240_decode_cat240, "ASTERIX CAT-240 Ed.1.3"),
+    247: _status(_cat247_decode_cat247, "ASTERIX CAT-247 Ed.1.3"),
 }
 
 
-def _raw_frame_payload(frame: bytes, expected_category: int) -> bytes:
-    """Validate one complete ASTERIX frame and return its record payload."""
-    if len(frame) < 3:
-        raise ValueError("ASTERIX frame shorter than header")
-    declared = int.from_bytes(frame[1:3], "big")
-    if frame[0] != expected_category:
-        raise ValueError("unexpected ASTERIX category {}".format(frame[0]))
-    if declared != len(frame):
-        raise ValueError("ASTERIX frame length mismatch")
-    return frame[3:]
+def _cat205_records(data: bytes, options: dict, state: dict) -> list:
+    return [(track, {"event": "track", "source": _asterix_source(track), "native": _data_block(205, raw)})
+            for track, raw in _each_record(data, _cat205_decode_cat205_record, *_site_of(options)) if "lat_deg" in track and "lon_deg" in track]
 
 
-def main() -> None:
-    category = _pop_category_argument()
-    if category is None:
-        raise SystemExit("Set --category {1, 2, 4, 7, 8, 9, 10, 11, 15, 16, 17, 18, 19, 20, 21, 23, 25, 32, 34, 48, 62, 63, 65, 150, 205, 240, 247}")
-    _CATEGORY_MAINS[category]()
+CATEGORIES[205] = _cat205_records
 
 
-if __name__ == "__main__":
-    main()
+class Decoder:
+    """One category on one feed: `decode(data block, origin)` -> [(record, hints)]. A block of another category, or one whose header length
+    does not match, yields nothing (a port or key may carry several categories)."""
+
+    split_frames = staticmethod(split_frames)
+
+    def __init__(self, options: dict) -> None:
+        try:
+            self.category = int(options.get("category", ""))
+        except (TypeError, ValueError):
+            self.category = -1
+        if self.category not in CATEGORIES:
+            raise ValueError("ASTERIX category must be one of: {}".format(", ".join(str(c) for c in sorted(CATEGORIES))))
+        self.options, self.state = options, {}
+        self.records = CATEGORIES[self.category]
+
+    def decode(self, frame: bytes, origin: str) -> list:
+        if len(frame) < 3 or frame[0] != self.category or int.from_bytes(frame[1:3], "big") != len(frame):
+            return []
+        return self.records(frame[3:], self.options, self.state)
+
+
+def new_decoder(options: dict) -> Decoder:
+    """The decoder of the category the route names (its `category` option); translator/engine.py calls this."""
+    return Decoder(options)

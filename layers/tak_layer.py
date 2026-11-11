@@ -44,6 +44,8 @@ import ssl
 import struct
 import threading
 import time
+
+from layers import radar_marker
 import xml.etree.ElementTree as ET
 import zlib
 from datetime import datetime, timedelta, timezone
@@ -1929,9 +1931,47 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
     return SapientFallback(handler)
 
 
-def make_radar_status_handler(sender, verbose: bool):
+RADAR_BEAM_HZ = float(os.environ.get("TAK_RADAR_BEAM_HZ", "5") or 5)        # how often the beam entity is refreshed in TAK; no fabric traffic
+RADAR_KEEPALIVE_S = float(os.environ.get("TAK_RADAR_KEEPALIVE_S", "60") or 60)   # a silent radar's site marker is sent again this often
+_radar_markers = radar_marker.RadarMarkers()
+
+
+def _radar_beam_cot(status: dict, azimuth: float, rotation: float):
+    """The beam as its own entity (different UID), so the site marker keeps its permanent 360-degree coverage ring at the same time."""
+    beam = dict(status, sweep_azimuth_deg=azimuth, _ts=time.time())
+    beam["sensor_id"] = "BEAM-" + str(status.get("sensor_id", "RADAR"))
+    beam["sensor_name"] = (status.get("sensor_name") or "RADAR") + " BEAM"
+    return track_to_cot(beam, _RADAR_COT_TYPE, stale_s=max(rotation * 0.6, 1.0))
+
+
+def _radar_ticker(sender) -> None:
+    """What the layer adds for display, on its own clock: the rotating beam (computed from the radar's north marker and rotation period) and
+    the keepalive of a silent radar's site marker. The decoder publishes neither."""
+    period, last_keepalive = 1.0 / max(RADAR_BEAM_HZ, 0.1), 0.0
+    while True:
+        time.sleep(period)
+        try:
+            for status, azimuth, rotation in _radar_markers.beams():
+                xml = _radar_beam_cot(status, azimuth, rotation)
+                if xml:
+                    sender.send(xml)
+            if time.time() - last_keepalive >= 1.0:
+                last_keepalive = time.time()
+                for status in _radar_markers.due(RADAR_KEEPALIVE_S):
+                    xml = track_to_cot(status, _RADAR_COT_TYPE, stale_s=LAND_STALE_S * 2)
+                    if xml:
+                        sender.send(xml)
+        except Exception as exc:  # noqa: BLE001 — a display extra must never stop the layer
+            print("radar beam/keepalive error: {}".format(exc), flush=True)
+
+
+def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
     """Handler for CAT-34 radar sensor status topics.
-    Stores status for AIR stat card enrichment and forwards a CoT radar-site marker."""
+    Stores status for AIR stat card enrichment and forwards a CoT radar-site marker. With `ticker` it also starts the layer's own clock for
+    the beam and the marker keepalive."""
+    if ticker:
+        threading.Thread(target=_radar_ticker, args=(sender,), name="radar-beam", daemon=True).start()
+
     def handler(sample):
         # CAT-34 status also ships in several views; consume the flat JSON only
         # (bare-topic publishers have no view suffix — see make_handler).
@@ -1942,27 +1982,16 @@ def make_radar_status_handler(sender, verbose: bool):
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             return
         sac = track.get("sac"); sic = track.get("sic")
-        if sac is not None:
-            key = "{}-{}".format(sac, sic if sic is not None else 0)
+        track = _radar_markers.update(track)          # online_since, speed/course of a moving site; beam timing kept for the ticker
+        if sac is not None and track.get("msg_type") in (None, "north_marker"):
             with _radar_status_lock:
-                # Only update enrichment store from full status (not sweep ticks)
-                if "sweep_azimuth_deg" not in track:
-                    _radar_status[key] = track
+                _radar_status["{}-{}".format(sac, sic if sic is not None else 0)] = track
         if track.get("lat_deg") is None or track.get("lon_deg") is None:
             return   # no site marker, ring or beam: the radar's position is withheld unless it is listed in integrations/radar/visibility.json
-        if "sweep_azimuth_deg" in track:
-            if not track.get("radar_range_m"):
-                return
-            # Sweep tick: send a SEPARATE beam entity (different UID) so the site
-            # marker keeps its permanent 360° coverage ring at the same time.
-            rot = float(track.get("rotation_s") or 4.0)
-            beam_track = dict(track)
-            beam_track["sensor_id"] = "BEAM-" + str(track.get("sensor_id", "RADAR"))
-            beam_track["sensor_name"] = (track.get("sensor_name") or "RADAR") + " BEAM"
-            xml = track_to_cot(beam_track, _RADAR_COT_TYPE, stale_s=max(rot * 0.6, 1.0))
-        else:
-            # Full status: site marker with permanent 360° coverage ring
-            xml = track_to_cot(track, _RADAR_COT_TYPE, stale_s=LAND_STALE_S * 2)
+        if track.get("msg_type") not in (None, "north_marker"):
+            return   # a sector crossing only re-synchronises the beam
+        # Full status: site marker with permanent 360° coverage ring
+        xml = track_to_cot(track, _RADAR_COT_TYPE, stale_s=LAND_STALE_S * 2)
         if xml:
             sender.send(xml)
         if verbose:

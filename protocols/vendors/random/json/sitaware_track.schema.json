@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://example.org/schemas/json/sitaware_track.schema.json",
+  "$id": "urn:efdi:schema:json:sitaware_track.schema.json",
   "title": "SitaWare-ingested track",
   "description": "Published BY bridges/sitaware_bridge.py via protocols.gateway.publish_dual() to {TOPIC_ROOT}/{domain}/{entity}/c2/{aff}/{entity}/{id}/tracks/v1 (domain/aff/entity slugged from the unit's own SIDC by sidc_to_topic()), plus sibling .../proto/tracks/v1 (NormalizedTrack protobuf) and .../sapient/tracks/v1 (BSI Flex 335) views. This schema documents the JSON leg. Consumed by layers/tak_layer.py and layers/sitaware_layer.py, which only forward samples whose key ends /tracks/v1.",
   "x-efdi-topic": "{TOPIC_ROOT}/{domain}/sitaware/c2/{aff}/{entity_type}/{id}/tracks/v1",
