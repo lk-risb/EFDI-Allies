@@ -54,6 +54,8 @@ protocols/
     it holds schemas not tied to one named source, always nested under
     vendors/ rather than at the top level. Mirrors EFDI's own
     compose/protocols/vendors/random/ and compose/schemas/vendors/random/.
+protocols/vendors/tak/cot.py        CoT XML → normalized tracks (pure decoder with `sniff`, route `cot.route.json`; same file as EFDI-Core)
+protocols/vendors/sitaware/nvg.py   NVG 2.0 XML → normalized tracks and overlay shapes (pure decoder with `sniff`, route `nvg.route.json`; same file as EFDI-Core)
 layers/
   tak_layer.py             Zenoh tracks → TAK Server / ATAK CoT (egress)
   sitaware_layer.py        Zenoh tracks → SitaWare NVG 2.0.2 feed (egress)
