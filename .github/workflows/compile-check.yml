@@ -27,13 +27,32 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq protobuf-compiler
           VENDOR_ROOT="protocols/vendors/sapient"
-          # every route names its message class: the matching .proto must exist
-          while IFS= read -r msg; do
-            schema="protocols/vendors/random/proto/$(basename "${msg%%_pb2*}").proto"
-            test -f "$schema" || { echo "Missing matching schema: $schema"; exit 1; }
-          done < <(
-            python3 -c "import glob,json;[print(json.load(open(f)).get('message','').split(':')[0]) for f in glob.glob('protocols/vendors/*/*.route.json')]" | grep -v '^$'
-          )
+          # every route names its message class (module:Class): the matching .proto must exist
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          def messages(node):
+              if isinstance(node, dict):
+                  for key, value in node.items():
+                      if key == "message" and isinstance(value, str) and value:
+                          yield value
+                      else:
+                          yield from messages(value)
+              elif isinstance(node, list):
+                  for value in node:
+                      yield from messages(value)
+
+          missing = set()
+          for route_file in glob.glob("protocols/vendors/*/*.route.json"):
+              with open(route_file, encoding="utf-8") as handle:
+                  for message in messages(json.load(handle)):
+                      module = message.split(":")[0].rsplit(".", 1)[-1].removesuffix("_pb2")
+                      schema = "protocols/vendors/random/proto/{}.proto".format(module)
+                      if not os.path.exists(schema):
+                          missing.add("{} (from {})".format(schema, route_file))
+          if missing:
+              sys.exit("Missing matching schema:\n" + "\n".join(sorted(missing)))
+          PY
           mapfile -t schemas < <(
             find protocols -type f -name '*.proto' \
               -not -path "$VENDOR_ROOT/sapient_msg/*" -print | sort

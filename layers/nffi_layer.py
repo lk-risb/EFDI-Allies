@@ -31,7 +31,7 @@ Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the lay
   NFFI_LAYER_BIND        address to listen on (default 127.0.0.1: set the one address SitaWare reaches, e.g. the VPN address)
   NFFI_LAYER_ALLOW       comma-separated source addresses that may connect (default: any that can reach the port)
   NFFI_COUNTRY           3-letter country code in trackSource (no default: set your own; left out when unset)
-  NFFI_LAYER_VERSION     NFFI version of the documents: 1.3 or 1.4 (default by SITAWARE_VERSION: 1.3 on 6.21, 1.4 on 6.22)
+  NFFI_LAYER_VERSION     NFFI version of the documents: 1.3 or 1.4 (default 1.3)
   NFFI_LAYER_FRAMING     how each document is written on the socket: ip1 (default: SitaWare's 16-byte header in front), xml (XML
                          declaration, newline after), nodecl (no declaration), length (4-byte big-endian length in front) or nul
                          (a 0 byte after)
@@ -51,12 +51,11 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 import zenoh
-from layers import sitaware_profile
 from layers.tak_layer import make_config
 from namespace_prefix import topic_root
 
 TOPIC_ROOT = topic_root()
-NFFI_VERSION = sitaware_profile.setting("NFFI_LAYER_VERSION")
+NFFI_VERSION = os.environ.get("NFFI_LAYER_VERSION", "1.3").strip() or "1.3"
 NFFI_NS = "urn:nato:fft:protocols:nffi" + ("14" if NFFI_VERSION == "1.4" else "13")
 COUNTRY = (os.environ.get("NFFI_COUNTRY") or "").strip().upper()[:3]
 FRAMING = os.environ.get("NFFI_LAYER_FRAMING", "ip1").strip().lower()

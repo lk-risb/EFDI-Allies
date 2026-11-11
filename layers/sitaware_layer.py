@@ -896,7 +896,7 @@ def track_to_nvg_item(
 
 MAX_ZENOH_PAYLOAD = 1_000_000
 # A radar's site marker outlives a silent radar: the decoder sends one status per rotation and repeats nothing, so the lifetime is ours.
-RADAR_STALE_S = float(os.environ.get("SITAWARE_RADAR_STALE_S", "604800") or 604800)
+RADAR_STALE_S = radar_marker.SILENT_HOLD_S     # RADAR_SILENT_HOLD_S, 10 min by default: the same hold as the TAK layer
 _TOPIC_STALE_S = {
     "env/weather/station/**": 7200.0,
     "land/**/neutral/radar/**": RADAR_STALE_S,

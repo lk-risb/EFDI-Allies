@@ -4,3 +4,9 @@ title = "gitleaks"
 
 [extend]
 useDefault = true
+
+# "key_source_env" in a translator route file is the NAME of an environment variable that holds a Zenoh key, not a value.
+[[allowlists]]
+description = "route files name environment variables, they do not hold keys"
+paths = ['''.*\.route\.json$''']
+regexes = ['''"key_source_env":\s*"[A-Z0-9_]+"''']

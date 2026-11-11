@@ -11,10 +11,14 @@ Used by tak_layer (marker, coverage ring, beam pushed as CoT) and sitaware_layer
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 
 SILENT_ROTATIONS = 3          # no north marker for this many rotations: the beam is not drawn
+# How long a radar that stopped reporting stays on the map as a site marker. One setting for every C2 layer: TAK stops repeating the
+# marker after it, SitaWare gives the marker this lifetime. A mobile radar that went quiet is not drawn where it used to be for days.
+SILENT_HOLD_S = float(os.environ.get("RADAR_SILENT_HOLD_S", "600") or 600)
 
 
 def radar_key(status: dict) -> str:
@@ -35,6 +39,7 @@ class RadarMarkers:
         key, out = radar_key(status), dict(status)
         with self._lock:
             entry = self._radars.setdefault(key, {"first": now})
+            entry["heard"] = now
             try:
                 if float(status.get("rotation_s") or 0) > 0:
                     entry["rotation_s"] = float(status["rotation_s"])
@@ -95,7 +100,7 @@ class RadarMarkers:
         out = []
         with self._lock:
             for entry in self._radars.values():
-                if entry.get("status") and now - entry.get("sent", 0) >= every_s:
+                if entry.get("status") and now - entry.get("sent", 0) >= every_s and now - entry.get("heard", 0) <= SILENT_HOLD_S:
                     entry["sent"] = now
                     out.append(dict(entry["status"], _ts=now))
         return out

@@ -380,6 +380,7 @@ class TwinSuppressions:
 CROSS_ENABLED = os.environ.get("FUSION_CROSS_SOURCE", "1") != "0"
 CROSS_AIR_M = float(os.environ.get("FUSION_MERGE_AIR_M", "100"))
 CROSS_SURFACE_M = float(os.environ.get("FUSION_MERGE_SURFACE_M", "25"))
+CROSS_ALT_M = float(os.environ.get("FUSION_MERGE_ALT_M", "300"))               # two air tracks that both give an altitude and differ by more are two objects
 CROSS_CONFIRM_S = float(os.environ.get("FUSION_MERGE_CONFIRM_S", "10"))      # a pair must hold this long (and CROSS_CONFIRM_N reports) before it is merged
 CROSS_CONFIRM_N = int(os.environ.get("FUSION_MERGE_CONFIRM_N", "3"))
 _CROSS_CROWD = 3.0              # another track within this many gates of either copy means a formation: merge nothing
@@ -403,6 +404,18 @@ def _affiliation_of(track: dict, topic: str | None) -> str:
         if part in ("friendly", "hostile", "neutral"):
             return part
     return str(track.get("affiliation") or "").lower() if str(track.get("affiliation") or "").lower() in ("friendly", "hostile", "neutral") else ""
+
+
+def _altitude_m(track: dict):
+    """The track's altitude in metres from whatever field it carries, or None when it gives none (a 2-D radar)."""
+    for field, scale in (("alt_m", 1.0), ("alt_baro_ft", 0.3048), ("alt_3d_ft", 0.3048), ("alt_geom_ft", 0.3048)):
+        value = track.get(field)
+        if value is not None:
+            try:
+                return float(value) * scale
+            except (TypeError, ValueError):
+                continue
+    return None
 
 
 class CrossSourceIndex:
@@ -464,7 +477,7 @@ class CrossSourceIndex:
             return []
         entry = {"uid": uid, "seen": now, "lat": lat, "lon": lon, "speed": speed, "heading": heading, "dim": dim,
                  "source": _source_of(topic), "aff": _affiliation_of(track, topic), "keyed": bool(track.get("icao24")),
-                 "rank": _rank(track, topic), "cell": self._cell(dim, lat, lon)}
+                 "rank": _rank(track, topic), "cell": self._cell(dim, lat, lon), "alt": _altitude_m(track)}
         if not entry["source"]:
             return []
         with self._lock:
@@ -496,6 +509,8 @@ class CrossSourceIndex:
             return False
         if a["keyed"] and b["keyed"]:
             return False                        # two ICAO-keyed aircraft are the ICAO fusion's business
+        if a["dim"] == "air" and a.get("alt") is not None and b.get("alt") is not None and abs(a["alt"] - b["alt"]) > CROSS_ALT_M:
+            return False                        # a drone under an airliner is not the airliner: same place, different height
         la, lo = _extrapolate_pos(a["lat"], a["lon"], a["speed"], a["heading"], now - a["seen"])
         lb, ob = _extrapolate_pos(b["lat"], b["lon"], b["speed"], b["heading"], now - b["seen"])
         gate = (CROSS_AIR_M if a["dim"] == "air" else CROSS_SURFACE_M) * scale

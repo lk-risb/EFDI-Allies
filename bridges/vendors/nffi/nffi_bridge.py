@@ -36,7 +36,7 @@ CONFIGURATION (the FFI bridge reads the same names with FFI_ for NFFI_)
   NFFI_CERT, NFFI_KEY    Client cert/key for mTLS (optional even with TLS on).
   NFFI_CA                CA bundle to verify the server cert against (required if NFFI_TLS=1 and the server cert isn't from a public CA).
   NFFI_TLS_SERVER_NAME   DNS SAN expected in the server certificate; defaults to NFFI_HOST.
-  NFFI_SOURCE_ID         Segment identifying this feed under `.../raw/nffi/{source-id}` (or raw/ffi). Default: "sitaware".
+  NFFI_SOURCE_ID         Segment identifying this feed under `.../raw/nffi/{source-id}` (or raw/ffi). Default: the server host name.
   NFFI_RECONNECT_S       Seconds between reconnect attempts. Default: 10.
   NFFI_READ_CHUNK        Bytes per socket.recv() call. Default: 65536.
 """
@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import socket
 import ssl
 import time
@@ -162,7 +163,7 @@ def run(args, prefix: str = "NFFI") -> None:
         raise SystemExit("Set {}_PORT or pass --port".format(prefix))
     if args.tls and not args.ca:
         raise SystemExit("--ca / {}_CA is required when --tls is specified (unless the server cert is publicly trusted)".format(prefix))
-    source_id = os.environ.get("{}_SOURCE_ID".format(prefix), "sitaware").strip() or "sitaware"
+    source_id = re.sub(r"[^A-Za-z0-9_-]", "-", os.environ.get("{}_SOURCE_ID".format(prefix), "").strip() or host)
     reconnect_s = float(os.environ.get("{}_RECONNECT_S".format(prefix), "10"))
 
     while True:

@@ -16,14 +16,10 @@ VERSION = os.environ.get("SITAWARE_VERSION", "6.21").strip() or "6.21"
 
 PROFILES = {
     "6.21": {
-        "NFFI_LAYER_VERSION": "1.3",
-        "FFI_LAYER_SYMBOL_STANDARD": "APP-6(B)",
         "SITAWARE_TAK_INDIVIDUAL_SCHEME": "",
         "SITAWARE_TAK_USERS_NVG": "",          # blank: the NVG feed draws the TAK users unless an NFFI or FFI feed is configured
     },
     "6.22": {
-        "NFFI_LAYER_VERSION": "1.3",
-        "FFI_LAYER_SYMBOL_STANDARD": "APP-6(B)",
         "SITAWARE_TAK_INDIVIDUAL_SCHEME": "app06",      # untested guess; "2525d" is the other candidate; "app6d" drew a ? on 6.21
         "SITAWARE_TAK_USERS_NVG": "true",
     },

@@ -34,9 +34,8 @@ from datetime import datetime, timezone
 from xml.sax.saxutils import escape as xml_escape
 
 from layers import nffi_layer as nffi
-from layers import sitaware_profile
 
-SYMBOL_STANDARD = sitaware_profile.setting("FFI_LAYER_SYMBOL_STANDARD")
+SYMBOL_STANDARD = os.environ.get("FFI_LAYER_SYMBOL_STANDARD", "APP-6(B)").strip() or "APP-6(B)"
 
 
 def _individual_sidc(track: dict) -> str:
