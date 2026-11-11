@@ -242,7 +242,7 @@ def _dimension_of(topic: str | None) -> str:
 
 def _rank(track: dict, topic: str | None) -> int:
     declared = any(part in ("friendly", "hostile", "neutral") for part in str(topic or "").split("/"))
-    moving = any(track.get(key) is not None for key in ("heading_deg", "speed_mps"))
+    moving = any(track.get(key) is not None for key in ("heading_deg", "speed_ms"))
     return 2 * declared + moving
 
 
@@ -406,6 +406,16 @@ def _affiliation_of(track: dict, topic: str | None) -> str:
     return str(track.get("affiliation") or "").lower() if str(track.get("affiliation") or "").lower() in ("friendly", "hostile", "neutral") else ""
 
 
+def _identity_of(track: dict) -> dict:
+    """The identifiers a track carries besides its position, normalised: two tracks that BOTH carry one and differ are two objects."""
+    out = {}
+    for field in ("mmsi", "callsign", "registration"):
+        value = str(track.get(field) or "").strip().upper().replace(" ", "").replace("-", "")
+        if value:
+            out[field] = value
+    return out
+
+
 def _altitude_m(track: dict):
     """The track's altitude in metres from whatever field it carries, or None when it gives none (a 2-D radar)."""
     for field, scale in (("alt_m", 1.0), ("alt_baro_ft", 0.3048), ("alt_3d_ft", 0.3048), ("alt_geom_ft", 0.3048)):
@@ -477,7 +487,8 @@ class CrossSourceIndex:
             return []
         entry = {"uid": uid, "seen": now, "lat": lat, "lon": lon, "speed": speed, "heading": heading, "dim": dim,
                  "source": _source_of(topic), "aff": _affiliation_of(track, topic), "keyed": bool(track.get("icao24")),
-                 "rank": _rank(track, topic), "cell": self._cell(dim, lat, lon), "alt": _altitude_m(track)}
+                 "rank": _rank(track, topic), "cell": self._cell(dim, lat, lon), "alt": _altitude_m(track),
+                 "speed_known": track.get("speed_ms") is not None, "ident": _identity_of(track)}
         if not entry["source"]:
             return []
         with self._lock:
@@ -511,6 +522,10 @@ class CrossSourceIndex:
             return False                        # two ICAO-keyed aircraft are the ICAO fusion's business
         if a["dim"] == "air" and a.get("alt") is not None and b.get("alt") is not None and abs(a["alt"] - b["alt"]) > CROSS_ALT_M:
             return False                        # a drone under an airliner is not the airliner: same place, different height
+        if any(a["ident"][k] != b["ident"][k] for k in a["ident"] if k in b["ident"]):
+            return False                        # two different MMSI, call signs or registrations are two objects, however close
+        if a["speed_known"] and b["speed_known"] and abs(a["speed"] - b["speed"]) > max(5.0, 0.3 * max(a["speed"], b["speed"])):
+            return False                        # a hovering or parked one beside a moving one is not the moving one
         la, lo = _extrapolate_pos(a["lat"], a["lon"], a["speed"], a["heading"], now - a["seen"])
         lb, ob = _extrapolate_pos(b["lat"], b["lon"], b["speed"], b["heading"], now - b["seen"])
         gate = (CROSS_AIR_M if a["dim"] == "air" else CROSS_SURFACE_M) * scale
