@@ -6,7 +6,7 @@ EFDI-Allies is the part of EFDI that a partner can run on their own. You point y
 
 ## What you need
 
-A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with `eclipse-zenoh defusedxml protobuf` (Allies has no requirements file yet; tests add `pytest grpcio-tools`), and the C2 system you send to (TAK Server, SitaWare), if any. Everything else is configuration: the router address (`ZENOH_LOCAL_ENDPOINT`), your data namespace (`DATA_NAMESPACE_PREFIX`, `PARTNER_NAMESPACE`), your C2 address and certificates, a state directory (`POD_STATE_DIR`; without it state goes to `/tmp` and is lost on reboot). The same files run in EFDI-Core and EFDI-Edge; only the settings differ, and `translator/fabric.py` is the one file that is not byte for byte the same.
+A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with venv (`scripts/setup.sh` installs `requirements.txt` and builds the protobuf bindings; `requirements-mgrs.txt` is the optional MGRS grid and needs a C compiler; tests: `requirements-test.txt`), and the C2 system you send to (TAK Server, SitaWare), if any. Everything else is configuration: the router address (`ZENOH_LOCAL_ENDPOINT`), your data namespace (`DATA_NAMESPACE_PREFIX`, `PARTNER_NAMESPACE`), your C2 address and certificates, a state directory (`POD_STATE_DIR`; without it state goes to `/tmp` and is lost on reboot). The same files run in EFDI-Core and EFDI-Edge; only the settings differ, and `translator/fabric.py` is the one file that is not byte for byte the same.
 
 ## The pieces
 
@@ -22,10 +22,12 @@ A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with `eclipse-zenoh def
 ## Run it
 
 ```
+scripts/setup.sh                  # once: packages into .venv, protobuf bindings into generated/
+. .venv/bin/activate
 cp c2.env.example c2.env          # edit it: your router, your namespace, your C2
+scripts/run-c2.sh translator      # every route under protocols/ on one Zenoh session
+scripts/run-c2.sh translator cat48@zenoh   # one route, from one source
 scripts/run-c2.sh tak-out         # Zenoh tracks -> your TAK Server
-python3 translator/main.py        # every route under protocols/ on one Zenoh session
-python3 translator/main.py cat48@zenoh   # one route, from one source
 ```
 
 The code needs `PYTHONPATH=.:control:generated` (`scripts/run-c2.sh` sets it). Tests: `python3 -m pytest tests -q`.

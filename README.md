@@ -96,6 +96,8 @@ tied to one named source, same convention EFDI's own repo uses.
 
 ## Building
 
+`scripts/setup.sh` does all of this for you (packages into `.venv`, bindings into `generated/`); see [docs/adapting.md](docs/adapting.md). The manual commands follow.
+
 Nothing is checked in pre-generated. Compile the `.proto` files with your own
 `protoc`/`grpc_tools` setup. The sapient_msg files resolve their own internal
 `import "sapient_msg/..."` statements against `protocols/vendors/sapient` as
@@ -162,7 +164,7 @@ python3 -m translator.main nffi cap        # only these
 
 `translator/fabric.py` is the one file that differs between repos: it holds this repo's Zenoh helpers (`ZENOH_LOCAL_ENDPOINT`, `PARTNER_NAMESPACE_PREFIX`,
 mTLS through `EFDI_CERT_DIR`) and the checks a route may name (`own_force`, `cap_inactive`, `twin`, `ghost`). Sources other than a Zenoh key (`tcp_connect`, `tcp_listen`) are chosen from the route's environment, e.g. `SAPIENT_HOST`
-or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (needs `pytest defusedxml protobuf grpcio-tools eclipse-zenoh`; `tests/conftest.py` builds the protobuf bindings into `.build-protobuf/`). The tests are the same files as in EFDI-Core and EFDI-Edge.
+or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (`pip install -r requirements-test.txt`; `tests/conftest.py` builds the protobuf bindings into `generated/`). The tests are the same files as in EFDI-Core and EFDI-Edge.
 
 **What you accept is your choice.** Out of the box the translator hides nothing: a hidden real target is worse than a duplicate marker. Switch
 duplicate handling on yourself with `TRANSLATOR_CHECKS`, for example `TRANSLATOR_CHECKS=twin,ghost`: `twin` drops a record without an ICAO address
