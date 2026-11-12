@@ -4,6 +4,10 @@ This is a living document: it describes the code as it is now and is edited toge
 
 EFDI-Allies is the part of EFDI that a partner can run on their own. You point your sensors and Zenoh data at it, change what you need, and send the result to your own TAK Server or SitaWare. Nothing here needs EFDI's gateway, its admin console or its certificates. This page says where to change things and which rules to keep. How the C2 bridges connect is in [c2-bridges.md](c2-bridges.md).
 
+## What you need
+
+A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with `eclipse-zenoh defusedxml protobuf` (Allies has no requirements file yet; tests add `pytest grpcio-tools`), and the C2 system you send to (TAK Server, SitaWare), if any. Everything else is configuration: the router address (`ZENOH_LOCAL_ENDPOINT`), your data namespace (`DATA_NAMESPACE_PREFIX`, `PARTNER_NAMESPACE`), your C2 address and certificates, a state directory (`POD_STATE_DIR`; without it state goes to `/tmp` and is lost on reboot). The same files run in EFDI-Core and EFDI-Edge; only the settings differ, and `translator/fabric.py` is the one file that is not byte for byte the same.
+
 ## The pieces
 
 | Piece | Where | What it does | Change it when |

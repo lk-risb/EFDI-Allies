@@ -1,0 +1,4 @@
+# Optional: MGRS grid reference in TAK remarks (tak_layer.py skips it when absent).
+# Builds from source: needs a C compiler (build-essential / gcc).
+mgrs==1.5.0
+packaging==26.3    # mgrs imports it without declaring it

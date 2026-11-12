@@ -4,6 +4,7 @@
 #   scripts/run-c2.sh tak-in         TAK Server    -> Zenoh                     tak_bridge.py --direction in
 #   scripts/run-c2.sh sitaware-out   Zenoh tracks  -> SitaWare NVG feed         sitaware_bridge.py --direction out
 #   scripts/run-c2.sh sitaware-in    SitaWare REST -> Zenoh                     sitaware_bridge.py --direction in
+#   scripts/run-c2.sh translator     every protocol route (decoders)  -> Zenoh        translator/main.py (extra arguments pick routes, e.g. cat48@zenoh)
 #   scripts/run-c2.sh nffi-layer | ffi-layer | nffi-bridge | ffi-bridge         the NFFI/FFI force-tracking pair
 # EFDI_C2_ENV=path/to/file.env picks another settings file. Extra arguments go to the script (e.g. --verbose).
 set -euo pipefail
@@ -15,11 +16,12 @@ case "$what" in
     tak-in)        script="bridges/vendors/tak/tak_bridge.py";         args=(--direction in) ;;
     sitaware-out)  script="bridges/vendors/sitaware/sitaware_bridge.py"; args=(--direction out) ;;
     sitaware-in)   script="bridges/vendors/sitaware/sitaware_bridge.py"; args=(--direction in) ;;
+    translator)    script="translator/main.py";                       args=() ;;
     nffi-layer)    script="layers/vendors/sitaware/nffi_layer.py";     args=() ;;
     ffi-layer)     script="layers/vendors/sitaware/ffi_layer.py";      args=() ;;
     nffi-bridge)   script="bridges/vendors/nffi/nffi_bridge.py";       args=() ;;
     ffi-bridge)    script="bridges/vendors/nffi/ffi_bridge.py";        args=() ;;
-    *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 envfile="${EFDI_C2_ENV:-$here/c2.env}"
 if [[ -f "$envfile" ]]; then set -a; source "$envfile"; set +a; else echo "no settings file $envfile (copy c2.env.example): using the environment as it is" >&2; fi
