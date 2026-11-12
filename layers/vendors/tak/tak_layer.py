@@ -1487,10 +1487,10 @@ def _argb(alpha: int, rgb: int) -> int:
 
 
 # Zone fill opacity follows the level (below); the style (zone / wash / country) differs by outline.
-_FILL_ALPHA = 0x66            # 40%: red
+_FILL_ALPHA = 0xB3            # 70%: red
 # Fill opacity rises with the level: lowest (white) 20%, yellow and orange 35%, red 40%. WinTAK drew the 10-20% fills of 2026-11-11 as outlines only
 # over the pale map (the stored fillColor was right: seen in the TAK database 2026-11-12), SitaWare's renderer shows the same value stronger.
-_LEVEL_ALPHA = {"white": 0x33, "yellow": 0x59, "orange": 0x59, "red": _FILL_ALPHA}
+_LEVEL_ALPHA = {"white": 0x4D, "yellow": 0x80, "orange": 0x59, "red": _FILL_ALPHA}   # white 30%, yellow 50%, red 70% (user, 2026-11-12); orange stays 35%
 
 # track["shape_color"] -> (stroke, translucent fill) for Polygon zones.
 _SHAPE_COLORS = {
