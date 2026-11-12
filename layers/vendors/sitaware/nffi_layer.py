@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""nffi_layer.py - TAK users as an NFFI (STANAG 5527) feed for SitaWare force tracking.
+"""nffi_layer.py - TAK users as an NFFI (STANAG 5527) force-tracking feed for a C2 system that reads NFFI.
 
-SitaWare Headquarters has an "NFFI and FFI Manager" (Coalition Gateway) that can run as an NFFI client or server. Its "IP1 Client" form
-asks for a name, a destination layer and ONE port number (no host, plus a reconnect delay), so that client waits on its own port for
-the data to be sent to it: this layer connects out to it (NFFI_LAYER_CONNECT=host:port, and keeps reconnecting). The other way round is
-also built, a listening port the SitaWare manager is pointed at (NFFI_LAYER_PORT), for a profile that dials in. Whoever is connected gets
-the current tracks at once and then every update, as NFFI XML documents (NFFI_LAYER_VERSION: 1.3 by default, the version SitaWare 6.21 itself writes; namespace
-urn:nato:fft:protocols:nffi13 or nffi14, one NFFIMessage with one track each, each behind SitaWare's 16-byte IP1 header); the whole table is re-sent every NFFI_LAYER_REFRESH_S.
+The feed is written for whatever receives it: this layer connects out to a client that waits on a port (NFFI_LAYER_CONNECT=host:port, and
+keeps reconnecting) or serves a listening port a receiver dials in to (NFFI_LAYER_PORT). Whoever is connected gets the current tracks at
+once and then every update, as NFFI XML documents (NFFI_LAYER_VERSION: 1.3 by default; namespace urn:nato:fft:protocols:nffi13 or
+nffi14, one NFFIMessage with one track each, each behind a 16-byte IP1 header); the whole table is re-sent every NFFI_LAYER_REFRESH_S.
+What a particular C2 system needs (SitaWare's IP1 Client form, the tested version) is in that system's bridge
+(bridges/vendors/sitaware/sitaware_bridge.py), not here.
 
 What is sent: the friendly unit tracks of TAK clients, which tak_bridge.py publishes under <ORG>/land/tak/**/friendly/unit/** (only a
 track that reports its TAK device, platform, team or role, so a marker a user placed is not a force track; how the position was
@@ -17,24 +17,23 @@ made, GPS or typed in by hand, does not matter, only a position of exactly 0,0 i
   bearing/speed heading, speed in km/h
   unitSymbol    a 15-character APP-6 SIDC (letters, no wildcards): friendly ground unit, Team/Crew echelon, the function of the role
   unitShortName the callsign;  operStatusData/remarks  "<team> <role>"
-The feed carries live positions of the TAK users and has no login or encryption (the NFFI profiles do not ask for any here). Connecting
-out opens no port here; a listening port should be bound to the VPN address only, with the SitaWare machine in NFFI_LAYER_ALLOW.
-The version, namespace and framing were taken from what a live SitaWare 6.21 itself sends: an NFFI IP1 Classic Server with a contract
-for this host, read from its port, writes nffi13 documents, each behind a 16-byte header (04 00 00 00, the time in epoch seconds
-big-endian, 4 zero bytes, 01 00, the document length big-endian in 2 bytes). A newer SitaWare may write another version: set
-NFFI_LAYER_VERSION=1.4 and NFFI_LAYER_FRAMING to match.
+The feed carries live positions of the TAK users and has no login or encryption. Connecting out opens no port here; a listening port
+should be bound to the VPN address only, with the receiver in NFFI_LAYER_ALLOW.
+The framing (header byte 0x04, time, length) is the one NFFI IP1 servers write (docs/references/nffi/NFFI.md). Another receiver may want
+another version or framing: NFFI_LAYER_VERSION=1.4 and NFFI_LAYER_FRAMING.
 
 Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the layer does not start without one):
-  NFFI_LAYER_CONNECT     host:port of SitaWare's NFFI client to connect out to (comma-separated for several)
+  NFFI_LAYER_CONNECT     host:port of the NFFI client to connect out to (comma-separated for several)
   NFFI_LAYER_RECONNECT_S seconds between connection attempts (default 10)
-  NFFI_LAYER_PORT        TCP port to listen on, if SitaWare dials in instead
-  NFFI_LAYER_BIND        address to listen on (default 127.0.0.1: set the one address SitaWare reaches, e.g. the VPN address)
+  NFFI_LAYER_PORT        TCP port to listen on, if the receiver dials in instead
+  NFFI_LAYER_BIND        address to listen on (default 127.0.0.1: set the one address the receiver reaches, e.g. the VPN address)
   NFFI_LAYER_ALLOW       comma-separated source addresses that may connect (default: any that can reach the port)
-  NFFI_COUNTRY           3-letter country code in trackSource (no default: set your own; left out when unset)
+  NFFI_COUNTRY           3-letter country code in trackSource (default XXX: set it)
   NFFI_LAYER_VERSION     NFFI version of the documents: 1.3 or 1.4 (default 1.3)
   NFFI_LAYER_FRAMING     how each document is written on the socket: ip1 (default: SitaWare's 16-byte header in front), xml (XML
                          declaration, newline after), nodecl (no declaration), length (4-byte big-endian length in front) or nul
                          (a 0 byte after)
+  NFFI_LAYER_C2          name of the C2 system that receives this feed, for the console's push counters (default sitaware)
   NFFI_LAYER_STALE_S     drop a track this long after its last report (default 600)
   NFFI_LAYER_REFRESH_S   re-send every track this often (default 30)
 """
@@ -45,19 +44,22 @@ import os
 import re
 import signal
 import socket
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-import zenoh
-from layers.tak_layer import make_config
 from namespace_prefix import topic_root
+from protocols.vendors.random import fusion, ground_unit
+from protocols.vendors.random.data_stats import record_out
+from protocols.vendors.random.gateway import open_session, subscribe
 
 TOPIC_ROOT = topic_root()
 NFFI_VERSION = os.environ.get("NFFI_LAYER_VERSION", "1.3").strip() or "1.3"
+C2_NAME = (os.environ.get("NFFI_LAYER_C2", "sitaware").strip().lower() or "sitaware")   # which C2 card counts this feed (api/downstream.py)
 NFFI_NS = "urn:nato:fft:protocols:nffi" + ("14" if NFFI_VERSION == "1.4" else "13")
-COUNTRY = (os.environ.get("NFFI_COUNTRY") or "").strip().upper()[:3]
+COUNTRY = (os.environ.get("NFFI_COUNTRY") or "XXX").strip().upper()[:3]
 FRAMING = os.environ.get("NFFI_LAYER_FRAMING", "ip1").strip().lower()
 
 
@@ -75,17 +77,7 @@ HEADER_SUBSYSTEM = _header_number("NFFI_LAYER_HEADER_SUBSYSTEM", 256)  # header 
 HEADER_COUNTRY = _header_number("NFFI_LAYER_HEADER_COUNTRY", 1024)     # header bytes 10-11, ISO 3166 numeric
 STALE_S = float(os.environ.get("NFFI_LAYER_STALE_S", "600"))
 REFRESH_S = float(os.environ.get("NFFI_LAYER_REFRESH_S", "30"))
-ECHELON_TEAM = "A"                     # team / crew: the smallest unit, one TAK user
-ROLE_FUNCTION = {"hq": "UH----", "medic": "USM---", "rto": "UUS---"}       # 2525B function ids; a role comes from the CoT __group element
-def own_force_track_system() -> str:
-    """The source system of this pod's force tracks: "EFDI-" and the pod's namespace (NAT/ORG/pod -> EFDI-NAT-ORG-POD),
-    cut to the 30 characters the NFFI field takes and to its [A-Z0-9-] pattern. Every EFDI pod writes the product name, so only the namespace
-    tells this pod's tracks from a partner pod's when SitaWare sends them back."""
-    tag = re.sub(r"[^A-Z0-9]+", "-", (os.environ.get("PARTNER_NAMESPACE", "").strip("/") or topic_root()).upper()).strip("-")
-    return ("EFDI-" + tag).rstrip("-")[:30] if tag else "EFDI"
-
-
-SYSTEM = own_force_track_system()
+SYSTEM = fusion.own_force_track_system()       # "EFDI-" and this pod's namespace: fusion drops our own tracks that come back by it
 SUBSYSTEM = "TAK"
 TOPIC = "{}/land/tak/**".format(TOPIC_ROOT)
 _SECURITY = {"secPolicyName": "0", "secClassification": "UNCLASSIFIED", "secCategory": "0"}     # as SitaWare writes them
@@ -106,15 +98,9 @@ def _sub(parent, name, text=None, **attrs):
 def unit_symbol(track: dict) -> str:
     """A 15-character APP-6 SIDC without wildcards (the schema allows [A-Z0-9-]): friendly ground unit, Team/Crew, function of the role.
     The field cannot hold the numeric APP-6D "dismounted individual" symbol, so a user with no role is infantry, the letter-code
-    counterpart of the APP-6D infantry individual (see docs/references/nffi/NFFI.md)."""
-    function = ROLE_FUNCTION.get(str(track.get("tak_role") or "").strip().lower().replace(" ", "")) or "UCI---"
-    return "SFGP{}-{}---".format(function, ECHELON_TEAM)
-
-
-def is_tak_client(track: dict) -> bool:
-    """A TAK client's own position, as opposed to a marker a user placed: only a client reports its device or platform (takv, contact) or
-    its team and role (__group), which tak_bridge.py keeps as tak_device, tak_platform, tak_team and tak_role."""
-    return any(track.get(key) for key in ("tak_platform", "tak_device", "tak_team", "tak_role"))
+    counterpart of the APP-6D infantry individual (see docs/references/symbology/SYMBOLOGY.md)."""
+    function = ground_unit.tak_function(track.get("cot_type"), track.get("tak_role")) or "UCI---"
+    return "SFGP{}-{}---".format(function, ground_unit.ECHELON_TEAM)
 
 
 def track_message(track: dict, now: float | None = None) -> bytes | None:
@@ -125,7 +111,7 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
         return None
     if not (-90 <= lat <= 90 and -180 < lon <= 180) or (lat == 0.0 and lon == 0.0):
         return None
-    if not is_tak_client(track):
+    if not ground_unit.is_tak_client(track):
         return None
     uid = _clean(track.get("uid"), r"A-Za-z0-9.,:*\-", 60)
     if not uid:
@@ -203,6 +189,7 @@ class NffiFeed:
         self._tracks: dict = {}                 # uid -> (time last reported, message)
         self._clients: list = []
         self._lock = threading.Lock()
+        self.gate = None                        # callable -> bool; False = another gateway feeds this SitaWare now (feed_lease.py)
 
     def update(self, track: dict, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -225,11 +212,14 @@ class NffiFeed:
             return [message for _, message in self._tracks.values()]
 
     def _send(self, data: bytes) -> None:
+        if self.gate is not None and not self.gate():
+            return                              # the table is kept; refresh() sends it all once this gateway becomes the feeder
         with self._lock:
             clients = list(self._clients)
         for client in clients:
             try:
                 client.sendall(data)
+                record_out("egress-c2-{}-push-{}".format(C2_NAME, os.path.basename(sys.argv[0]).removesuffix(".py")), len(data))
             except OSError:
                 self._drop(client)
 
@@ -245,6 +235,8 @@ class NffiFeed:
     def add_client(self, client) -> None:
         with self._lock:
             self._clients.append(client)
+        if self.gate is not None and not self.gate():
+            return
         for message in self.messages():
             try:
                 client.sendall(message)
@@ -257,7 +249,7 @@ class NffiFeed:
             self._send(message)
 
     def connect_out(self, host: str, port: int, stop: threading.Event, retry_s: float = 10.0):
-        """Keep a connection to host:port (SitaWare's NFFI client): send the table when it is made and then every update."""
+        """Keep a connection to host:port (an NFFI client): send the table when it is made and then every update."""
         def loop():
             while not stop.is_set():
                 try:
@@ -312,12 +304,12 @@ class NffiFeed:
         return server
 
 
-def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", description: str = "TAK users -> NFFI feed for SitaWare force tracking") -> None:
+def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", description: str = "TAK users -> NFFI force-tracking feed") -> None:
     """The layer's main loop; ffi_layer.py calls it with its own env prefix, message builder and label."""
     env = lambda name, default="": os.environ.get("{}_{}".format(prefix, name), default)
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--connect", action="append", default=[h for h in env("CONNECT").replace(" ", "").split(",") if h],
-                        help="host:port of SitaWare's client to connect out to (repeatable)")
+                        help="host:port of the client to connect out to (repeatable)")
     parser.add_argument("--port", type=int, default=int(env("PORT") or 0))
     parser.add_argument("--bind", default=env("BIND", "127.0.0.1"))
     args = parser.parse_args()
@@ -328,7 +320,7 @@ def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", descripti
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     while True:
         try:
-            session = zenoh.open(make_config())
+            session = open_session()
             break
         except Exception as exc:
             print("{} layer Zenoh connect failed: {} - retry in 10s".format(label, exc), flush=True)
@@ -342,7 +334,10 @@ def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", descripti
         if isinstance(track, dict) and "/friendly/" in str(sample.key_expr):
             feed.update(track)
 
-    subscription = session.declare_subscriber(TOPIC, on_sample)     # kept so it stays declared
+    from protocols.vendors.random.feed_lease import FeedLease, target_id
+    _targets = [(t.rpartition(":")[0], t.rpartition(":")[2]) for t in args.connect] or [("listen", args.port)]
+    feed.gate = FeedLease(session, TOPIC_ROOT, target_id(label.lower(), _targets), TOPIC_ROOT.rsplit("/", 1)[-1]).start().holding
+    subscribe(session, TOPIC, on_sample)
     retry_s = float(env("RECONNECT_S", "10"))
     for target in args.connect:
         host, _, port = target.rpartition(":")

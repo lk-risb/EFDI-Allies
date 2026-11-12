@@ -1,6 +1,6 @@
 # TAK / CoT sources
 
-`../../layers/tak_layer.py` (Zenoh → CoT XML → TAK Server/ATAK) is an
+`../../../layers/vendors/tak/tak_layer.py` (Zenoh → CoT XML → TAK Server/ATAK) is an
 egress translator, not a decoder of an inbound wire format the way
 `cat.py`/`flex335.py`/`stanag.py` are — the risk profile here is "does the
 *symbology and schema* match what the standard actually defines," not "did

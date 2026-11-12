@@ -1,6 +1,6 @@
 # SitaWare / NVG sources
 
-`../../layers/sitaware_layer.py` (Zenoh → NVG 2.0.2 XML → SitaWare HQ) is
+`../../../layers/vendors/sitaware/sitaware_layer.py` (Zenoh → NVG 2.0.2 XML → SitaWare HQ) is
 an egress translator, not a decoder of an inbound wire format the way
 `cat.py`/`flex335.py`/`stanag.py` are — the risk profile here is "does the
 *symbology and schema* match what the standard actually defines," not "did
@@ -87,6 +87,6 @@ path.
 ## Added 2026-10-13: TAK users in force tracking, NFFI or NVG
 
 SitaWare 6.21 did not draw the numeric APP-6D dismounted individual sent in the NVG feed (it drew a `?`), and a TAK user in the NVG feed is
-a plain unit frame there. The NFFI route (`../../../layers/nffi_layer.py`, see `../nffi/NFFI.md`) makes SitaWare draw the user in its force
+a plain unit frame there. The NFFI route (`../../../layers/vendors/sitaware/nffi_layer.py`, see `../nffi/NFFI.md`) makes SitaWare draw the user in its force
 tracking instead. `sitaware_layer.py` keeps the NVG route for a newer SitaWare: `SITAWARE_TAK_USERS_NVG` says whether it draws the TAK
 users (unset: yes, unless the NFFI feed is configured). Whether 6.22 draws the numeric individual is not checked.

@@ -21,253 +21,30 @@ their own direct sources.
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import json
-import os
 import re
+import os
 import socket
 import ssl
 import threading
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-
-import zenoh
-from defusedxml import ElementTree as SafeET
-from defusedxml.common import DefusedXmlException
+from namespace_prefix import topic_root
 from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
-# Inlined runtime helpers (normally EFDI's protocols/track_views.py,
-# zenoh_auth.py, namespace_prefix.py, protocols/gateway.py) — kept in this
-# one file so tak_bridge.py has no dependency beyond zenoh and the generated
-# normalized_track_pb2 bindings, matching every other translator in this repo.
+import zenoh
+from protocols.vendors.random.data_stats import record_in
+from protocols.vendors.random import edge_raw
+from protocols.vendors.random.gateway import open_session, payload_bytes
+from protocols.vendors.random.proto.raw_envelope_pb2 import RawEnvelope
+from protocols.vendors.random.track_views import publish_dual
+from protocols.vendors.tak import cot
+from protocols.vendors.tak.cot import (_child, _describe_detail, _is_fabric_reflection, _local_name, _parse_event_xml, _parse_time, _text,  # noqa: F401
+                                       _to_float, _affiliation_from_cot, _entity_from_cot)
 
-_ORG      = os.environ.get("PARTNER_NAMESPACE", "")
-HERE      = os.path.dirname(os.path.abspath(__file__))
-_CERT_DIR = os.environ.get("EFDI_CERT_DIR", HERE)
-_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
-
-
-def apply_zenoh_auth(config) -> None:
-    """Stub — configure your own Zenoh transport credentials here."""
-    return
-
-
-def make_config() -> "zenoh.Config":
-    conf = zenoh.Config()
-    conf.insert_json5("mode", '"client"')
-    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
-    apply_zenoh_auth(conf)
-    if _ENDPOINT.startswith("tls"):
-        conf.insert_json5("transport/link/tls", json.dumps({
-            "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
-            "connect_certificate": os.path.join(_CERT_DIR, _ORG + "-cert.pem"),
-            "connect_private_key": os.path.join(_CERT_DIR, _ORG + "-key.pem"),
-            "enable_mtls": True,
-            "verify_name_on_connect": True,
-        }))
-    return conf
-
-
-def open_session():
-    return zenoh.open(make_config())
-
-
-def topic_root() -> str:
-    return os.environ.get("PARTNER_NAMESPACE_PREFIX", "EFDI")
-
-
-def base_record(source: str, uid: str, **fields) -> dict:
-    record = {"_ts": time.time(), "_src": source, "uid": uid}
-    record.update(fields)
-    return record
-
-
-_FORMATS = ("json", "sapient", "proto", "raw")
-_VERSION_TAIL = "tracks/v1"
-_LEGACY_TAIL = ("json", "sapient", "proto", "raw", "native", "tracks", "status",
-                "alerts", "features", "routes", "observations")
-_ID_KEYS = ("registration", "icao24", "mmsi", "uid", "callsign",
-            "track_num", "track_number", "radar_id", "object_id")
-
-
-def strip_version(topic: str) -> str:
-    parts = topic.split("/")
-    if (len(parts) >= 2 and parts[-2] == "tracks"
-            and parts[-1][:1] == "v" and parts[-1][1:].isdigit()):
-        return "/".join(parts[:-2])
-    return topic
-
-
-def view_key(topic: str, fmt: str) -> str:
-    parts = strip_version(topic).split("/")
-    if parts and parts[-1] in _FORMATS:
-        parts = parts[:-1]
-    base = "/".join(parts)
-    stem = base if fmt == "json" else base + "/" + fmt
-    return stem + "/" + _VERSION_TAIL
-
-
-def dual_topic(topic: str) -> str:
-    return view_key(topic, "proto")
-
-
-def proto_encoding(message):
-    return zenoh.Encoding.APPLICATION_PROTOBUF.with_schema(message.DESCRIPTOR.full_name)
-
-
-def _slug(value, fallback: str = "unknown") -> str:
-    text = str(value).strip().lower() if value is not None else ""
-    out = "".join(c if (c.isalnum() or c in "._-") else "-" for c in text).strip("-")
-    return out[:64] or fallback
-
-
-def object_type(track: dict) -> str:
-    for key in ("aircraft_type", "type", "vehicle_type", "sapient_class",
-                "remote_id_ua_type", "object_class", "ship_type"):
-        value = track.get(key)
-        if isinstance(value, str) and value.strip():
-            return _slug(value)
-    return "unknown"
-
-
-def object_id(track: dict) -> str:
-    for key in _ID_KEYS:
-        value = track.get(key)
-        if value not in (None, "", 0):
-            return _slug(value)
-    return "unknown"
-
-
-def semantic_topic(prefix: str, track: dict) -> str:
-    parts = [p for p in strip_version(prefix).split("/") if p != ""]
-    while parts and parts[-1] in _LEGACY_TAIL:
-        parts.pop()
-    parts.append(object_type(track))
-    parts.append(object_id(track))
-    return "/".join(parts)
-
-
-def _assign(message, descriptor, key: str, value) -> None:
-    repeated = getattr(descriptor, "is_repeated", None)
-    if repeated is None:
-        repeated = getattr(descriptor, "label", None) == 3  # LABEL_REPEATED
-    try:
-        if repeated:
-            if isinstance(value, (str, bytes)) or not hasattr(value, "__iter__"):
-                return
-            getattr(message, key).extend(value)
-        else:
-            setattr(message, key, value)
-    except (TypeError, ValueError, AttributeError):
-        return
-
-
-def source_track_to_message(message_class, track: dict):
-    message = message_class()
-    fields = message.DESCRIPTOR.fields_by_name
-    for key, value in track.items():
-        name = "timestamp" if key == "_ts" else "source" if key == "_src" else key
-        if name not in fields or value is None:
-            continue
-        _assign(message, fields[name], name, value)
-    return message
-
-
-def wrapped_track_message(message_class, track: dict, affiliation: str = "unknown",
-                          wrapper_field: str = "track"):
-    from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
-
-    message = message_class()
-    getattr(message, wrapper_field).CopyFrom(
-        normalized_track_message(NormalizedTrack, track, affiliation)
-    )
-    fields = message.DESCRIPTOR.fields_by_name
-    for key, value in track.items():
-        if key == wrapper_field or key not in fields or value is None:
-            continue
-        _assign(message, fields[key], key, value)
-    return message
-
-
-_NORMALIZED_TRACK_MESSAGE_DIRECT = {"callsign": "callsign", "heading_deg": "heading_deg", "vertical_rate_ms": "vertical_rate_ms", "speed_ms": "speed_ms"}
-
-
-def normalized_track_message(message_class, track: dict, affiliation: str):
-    message = message_class(
-        timestamp=float(track.get("_ts", 0.0)),
-        source=str(track.get("_src", "unknown")),
-        uid=str(next((track.get(key) for key in ("icao24", "uid", "track_num", "radar_id", "mmsi") if track.get(key)), "unknown")),
-        lat_deg=float(track["lat_deg"]),
-        lon_deg=float(track["lon_deg"]),
-        affiliation=affiliation,
-    )
-    direct = _NORMALIZED_TRACK_MESSAGE_DIRECT
-    for target, source in direct.items():
-        if source in track and track[source] is not None:
-            setattr(message, target, track[source])
-    if isinstance(track.get("on_ground"), bool):
-        message.on_ground = track["on_ground"]
-    if isinstance(track.get("emergency"), bool):
-        message.emergency = track["emergency"]
-    if "baro_alt_m" in track:
-        message.baro_alt_m = float(track["baro_alt_m"])
-    elif "alt_baro_ft" in track:
-        message.baro_alt_m = float(track["alt_baro_ft"]) * 0.3048
-    elif "alt_m" in track:
-        message.baro_alt_m = float(track["alt_m"])
-    if "geo_alt_m" in track:
-        message.geo_alt_m = float(track["geo_alt_m"])
-    elif "alt_geom_ft" in track:
-        message.geo_alt_m = float(track["alt_geom_ft"]) * 0.3048
-    if "speed_ms" not in track and "ground_speed_kts" in track:
-        message.speed_ms = float(track["ground_speed_kts"]) * 0.514444
-    if "heading_deg" not in track and "track_deg" in track:
-        message.heading_deg = float(track["track_deg"])
-    if "vertical_rate_ms" not in track and "baro_vr_fpm" in track:
-        message.vertical_rate_ms = float(track["baro_vr_fpm"]) * 0.00508
-    if "ias_kt" in track:
-        message.airspeed_ms = float(track["ias_kt"]) * 0.514444
-    for key in ("icao24", "registration", "aircraft_type", "squawk", "route", "radar_id"):
-        value = track.get(key)
-        if value not in (None, ""):
-            message.source_metadata[key] = str(value)[:256]
-    return message
-
-
-def publish_dual(session, topic: str, track: dict, message_class,
-                 wrapper_field: str = "track") -> None:
-    key = semantic_topic(topic, track)
-    try:
-        from translator.fabric import publish_sapient
-        publish_sapient(session, key, track, zenoh)
-    except Exception as exc:  # noqa: BLE001
-        print("sapient view failed for {}: {}".format(key, exc), flush=True)
-
-    session.put(
-        view_key(key, "json"),
-        json.dumps(track, separators=(",", ":")).encode(),
-        encoding=zenoh.Encoding.APPLICATION_JSON,
-    )
-
-    try:
-        fields = message_class.DESCRIPTOR.fields_by_name
-        if wrapper_field in fields and fields[wrapper_field].message_type is not None:
-            message = wrapped_track_message(
-                message_class, track, str(track.get("affiliation", "unknown")),
-                wrapper_field=wrapper_field,
-            )
-        else:
-            message = source_track_to_message(message_class, track)
-        payload = message.SerializeToString()
-    except Exception as exc:  # noqa: BLE001
-        print("protobuf encode failed for {}: {}".format(key, exc), flush=True)
-        return
-    session.put(dual_topic(key), payload, encoding=proto_encoding(message))
-
-
+ORG = os.environ.get("PARTNER_NAMESPACE", "")
 TOPIC_ROOT = topic_root()
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 _TAK_SOURCE = os.environ.get("TAK_COT_SOURCE", "tak").strip() or "tak"
 _TAK_PROTOCOL = os.environ.get("TAK_COT_PROTOCOL", "cot").strip() or "cot"
@@ -278,143 +55,33 @@ _READ_CHUNK = int(os.environ.get("TAK_COT_READ_CHUNK", "65536"))
 _RAW_TOPIC = "{}/raw/tak/cot".format(TOPIC_ROOT)
 
 
-def _local_name(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
 
 
-def _child(parent: ET.Element | None, name: str) -> ET.Element | None:
-    if parent is None:
-        return None
-    for item in parent:
-        if _local_name(item.tag) == name:
-            return item
-    return None
 
 
-def _text(value: str | None, limit: int = 256) -> str | None:
-    if value is None:
-        return None
-    text = " ".join(value.split())
-    return text[:limit] if text else None
 
 
-def _to_float(value: str | None) -> float | None:
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
-def _parse_time(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return ts.timestamp()
 
 
-def _describe_detail(detail: ET.Element | None) -> dict[str, object]:
-    if detail is None:
-        return {}
-    out: dict[str, object] = {}
-    links: list[dict[str, str]] = []
-    for child in detail:
-        name = _local_name(child.tag)
-        attrs = {k: v for k, v in child.attrib.items() if v}
-        text = _text(child.text)
-        if name == "contact":
-            if attrs.get("callsign"):
-                out["callsign"] = attrs["callsign"]
-            if attrs.get("endpoint"):
-                out["endpoint"] = attrs["endpoint"]
-            if attrs.get("device"):
-                out["tak_device"] = attrs["device"]
-            if attrs.get("platform"):
-                out["tak_platform"] = attrs["platform"]
-        elif name == "__group":                  # a client's team and role
-            if attrs.get("name"):
-                out["tak_team"] = attrs["name"]
-            if attrs.get("role"):
-                out["tak_role"] = attrs["role"]
-        elif name == "takv":
-            for key in ("platform", "device", "version", "os"):
-                if attrs.get(key):
-                    out[f"tak_{key}"] = attrs[key]
-        elif name == "track":
-            for key in ("course", "speed", "bearing", "pitch", "roll", "sin", "angle"):
-                if attrs.get(key):
-                    out[f"cot_{key}"] = attrs[key]
-        elif name == "remarks" and text:
-            out["remarks"] = text
-        elif name == "link":
-            link = {k: v for k, v in attrs.items() if v}
-            if text:
-                link["text"] = text
-            if link:
-                links.append(link)
-        elif text or attrs:
-            out[f"detail_{name}"] = attrs if attrs else text
-    if links:
-        out["links"] = links
-    return out
 
 
-def _is_fabric_reflection(event: ET.Element) -> bool:
-    detail = _child(event, "detail")
-    marker = _child(detail, "efdi")
-    return marker is not None and marker.get("role") == "fabric-export"
 
 
-def _affiliation_from_cot(cot_type: str) -> str:
-    parts = cot_type.split("-")
-    if len(parts) >= 2:
-        code = parts[1].lower()
-        if code in {"f", "h", "n", "u"}:
-            return {
-                "f": "friendly",
-                "h": "hostile",
-                "n": "neutral",
-                "u": "unknown",
-            }[code]
-    return "unknown"
+
+
+
+
 
 
 def _domain_from_cot(cot_type: str) -> str:
-    parts = cot_type.split("-")
-    if len(parts) >= 3:
-        code = parts[2].upper()
-        if code == "A":
-            return "air"
-        if code == "G":
-            return "land"
-        if code == "S":
-            return "sea"
-        if code == "P":
-            return "space"
-    return _TAK_DEFAULT_DOMAIN
+    return cot._domain_from_cot(cot_type, _TAK_DEFAULT_DOMAIN)
 
 
-def _entity_from_cot(domain: str, cot_type: str, detail: dict[str, object]) -> str:
-    cot_upper = cot_type.upper()
-    if domain == "air":
-        if "Q" in cot_upper or "UAV" in cot_upper or "UAV" in json.dumps(detail).upper():
-            return "uav"
-        return "aircraft"
-    if domain == "land":
-        if "-E-V" in cot_upper or "VEHICLE" in json.dumps(detail).upper():
-            return "vehicle"
-        if "-E-S" in cot_upper or "SENSOR" in json.dumps(detail).upper():
-            return "sensor"
-        return "unit"
-    if domain == "sea":
-        return "vessel"
-    if domain == "space":
-        return "satellite"
-    return "track"
+def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
+    record = cot.normalize(event, _TAK_SOURCE, "tak_server", _TAK_DEFAULT_DOMAIN)
+    return None if record is None else (_topic_for_record(record), record)
 
 
 def _topic_for_record(record: dict[str, object]) -> str:
@@ -453,104 +120,8 @@ def _emergency(event: ET.Element) -> tuple[str, str | None] | None:
     return (uid, _text(text, 48) or "ALERT") if (marker is not None or cot_type in _EMERGENCY_TYPES) else None
 
 
-def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
-    uid = _text(event.get("uid")) or _text(event.get("UID")) or _text(event.get("id"))
-    cot_type = _text(event.get("type")) or ""
-    how = _text(event.get("how"))
-    cot_time = _text(event.get("time"))
-    cot_start = _text(event.get("start"))
-    cot_stale = _text(event.get("stale"))
-
-    # TAK Server broadcasts a client's own CoT back over that client's receive
-    # stream. tak_layer marks those frames explicitly. Keep the exact frame on
-    # the raw audit topic, but do not turn that reflected copy into a second
-    # normalized object. Unmarked TAK objects remain valid regardless of UID.
-    if _is_fabric_reflection(event):
-        return None
-
-    point = _child(event, "point")
-    if point is None and uid is None and not cot_type:
-        return None
-
-    detail = _child(event, "detail")
-    detail_map = _describe_detail(detail)
-
-    record = base_record(
-        _TAK_SOURCE,
-        uid
-        or hashlib.sha1(
-            ET.tostring(event, encoding="utf-8"), usedforsecurity=False
-        ).hexdigest()[:16],
-        _ingress="tak_server",
-        cot_type=cot_type or None,
-        cot_how=how or None,
-        cot_time=cot_time,
-        cot_start=cot_start,
-        cot_stale=cot_stale,
-        cot_detail=detail_map if detail_map else None,
-    )
-
-    if detail_map.get("callsign"):
-        record["callsign"] = detail_map["callsign"]            # the name the user chose: the label of its marker
-    for key in ("tak_role", "tak_team", "tak_platform", "tak_device"):    # only a real TAK client reports these: a user, not a placed marker
-        if detail_map.get(key):
-            record[key] = detail_map[key]
-    if cot_time:
-        record["cot_time_epoch_s"] = _parse_time(cot_time)
-    if cot_start:
-        record["cot_start_epoch_s"] = _parse_time(cot_start)
-    if cot_stale:
-        stale_epoch = _parse_time(cot_stale)
-        if stale_epoch is not None:
-            record["cot_stale_epoch_s"] = stale_epoch
-            now = time.time()
-            record["stale_s"] = max(1.0, stale_epoch - now)
-
-    if point is not None:
-        lat = _to_float(point.get("lat"))
-        lon = _to_float(point.get("lon"))
-        if lat is not None and lon is not None:
-            record["lat_deg"] = lat
-            record["lon_deg"] = lon
-            record["lat"] = lat
-            record["lon"] = lon
-        hae = _to_float(point.get("hae"))
-        if hae is not None:
-            record["alt_m"] = hae
-        ce = _to_float(point.get("ce"))
-        le = _to_float(point.get("le"))
-        if ce is not None:
-            record["ce_m"] = ce
-        if le is not None:
-            record["le_m"] = le
-
-    track = _child(detail, "track")
-    if track is not None:
-        course = _to_float(track.get("course") or track.get("bearing"))
-        speed = _to_float(track.get("speed"))
-        if course is not None:
-            record["heading_deg"] = course
-        if speed is not None:
-            record["speed_ms"] = speed
-
-    domain = _domain_from_cot(cot_type)
-    affiliation = _affiliation_from_cot(cot_type)
-    entity = _entity_from_cot(domain, cot_type, detail_map)
-    record["cot_domain"] = domain
-    record["cot_affiliation"] = affiliation
-    record["cot_entity"] = entity
-
-    topic = _topic_for_record(record)
-    return topic, record
 
 
-def _parse_event_xml(xml: str) -> ET.Element | None:
-    """Parse an untrusted CoT frame without resolving entities or DTDs."""
-
-    try:
-        return SafeET.fromstring(xml)
-    except (SafeET.ParseError, DefusedXmlException):
-        return None
 
 
 def _connect(
@@ -632,7 +203,6 @@ def run(args) -> None:
         env_hosts = [
             os.environ.get("TAK_HOST", "").strip(),
             os.environ.get("TAK_HOST_FALLBACK", "").strip(),
-            os.environ.get("TAK_HOST_TAILSCALE", "").strip(),
         ]
         hosts = [h for h in env_hosts if h]
     if not hosts:
@@ -640,6 +210,13 @@ def run(args) -> None:
     if args.tls and not args.ca:
         raise SystemExit("--ca / TAK_CA is required when --tls is specified")
 
+    # Unlike aartos_bridge.py's own open_session() call, this had no retry —
+    # any transient Zenoh hiccup (router restart, brief network blip) raised
+    # an uncaught exception here and killed the whole process, with nothing
+    # to bring it back except the next external health-check sweep. Real
+    # outage observed: a brief zenoh-admin container bounce left this bridge
+    # dead for several minutes while every other bridge's own retry loop
+    # rode it out and kept running.
     while True:
         try:
             session = open_session()
@@ -665,7 +242,7 @@ def run(args) -> None:
                 due = _due_republish(known, time.time())
             for topic, record in due:
                 try:
-                    publish_dual(session, topic, record, NormalizedTrack)
+                    publish_dual(session, topic, record, NormalizedTrack, zenoh)
                 except Exception as exc:
                     print("TAK republish failed: {}".format(exc), flush=True)
     threading.Thread(target=republish, daemon=True).start()
@@ -692,6 +269,7 @@ def run(args) -> None:
                 chunk = sock.recv(_READ_CHUNK)
                 if not chunk:
                     break
+                record_in("c2-tak-pull-tak_bridge", len(chunk))
                 text_buffer[0] += chunk.decode("utf-8", errors="replace")
                 for xml in _extract_events(text_buffer):
                     elem = _parse_event_xml(xml)
@@ -723,7 +301,7 @@ def run(args) -> None:
                         topic, record = normalized
                         with known_lock:
                             known[str(record.get("uid"))] = (topic, record, time.time())
-                        publish_dual(session, topic, record, NormalizedTrack)
+                        publish_dual(session, topic, record, NormalizedTrack, zenoh)
                         if args.verbose:
                             print("TAK PUB {} uid={} type={}".format(
                                 topic, record.get("uid"), record.get("cot_type", "")), flush=True)
@@ -745,14 +323,546 @@ def run(args) -> None:
     session.close()
 
 
-def main(argv=None) -> None:
+# ---- outbound: Zenoh -> TAK Server (CoT out) ----
+import argparse as _argparse  # noqa: F401  (main_out parser)
+import signal
+import zenoh.ext
+from datetime import timedelta
+from protocols.vendors.random.sapient_fallback import SapientFallback
+from protocols.vendors.random.gateway import subscribe
+from protocols.vendors.random.tak_transport import TcpSender, RECONNECT_S
+from protocols.vendors.random import release_rules, track_hook
+from protocols.vendors.random.fusion import MarkerMemory, TwinSuppressions
+from protocols.vendors.random.latency_report import StageReporter, sample_age_s as _latency_sample_age
+try:
+    from layers.vendors.tak import radar_marker
+except ImportError:
+    import radar_marker
+from layers.vendors.tak.tak_layer import (
+    COT_STALE_S, LAND_STALE_S, _DR_MIN_MS, _DR_TICK_S, _NON_JSON_VIEWS, _RADAR_COT_TYPE, _TOPIC_COT,
+    _course, _delete_point_cot, _extrapolate_pos, _is_adsb_surface_vehicle, _is_ground_station,
+    _is_unfused_sensor_track, _radar_cot_type, _radar_status, _radar_status_lock, _speed_ms,
+    _terminal_view, _track_stale_s, _uid, shape_cots, track_to_cot,
+)
+
+# (Re)connect catch-up + mid-session gap-healing for this layer's subscriptions.
+# A network blip or this process's own restart (SIGTERM'd on every supervisor/
+# config-apply cycle) previously meant whatever was published while this
+# process was down or reconnecting was gone for good — the mechanism behind
+# "WinTAK map looks sparse after a restart". 300s covers every _TOPIC_COT
+# stale_s value except the 3600s weather-station one; a longer window would
+# mostly replay tracks the handlers' own staleness logic immediately discards.
+_TRACK_HISTORY = zenoh.ext.HistoryConfig(detect_late_publishers=True, max_age=300.0)
+_TRACK_RECOVERY = zenoh.ext.RecoveryConfig(periodic_queries=timedelta(seconds=10))
+
+
+# Module-level stores — initialised once, shared across all handler threads
+_dr_lock     = threading.Lock()
+_dr_store:   dict[str, dict] = {}
+_drawn_uids: set = set()      # uids sent as drawing-tool shapes (u-d-f), whose delete must name that type
+# A trail line belongs to its marker (uid + _TRAIL): when the marker is withdrawn or stops being reported the
+# line must go too. ATAK/WinTAK never expire drawing-tool shapes by their stale time, so the layer does it.
+_marker_memory = MarkerMemory()   # a marker does not flip back to unknown when an undeclared copy arrives
+_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
+_TRAIL_SUFFIX = "-TRAIL"
+_TRAIL_ORPHAN_S = float(os.environ.get("TAK_TRAIL_ORPHAN_S", "180"))
+_marker_seen: dict[str, float] = {}      # uid -> when a marker (not a trail) was last sent
+_trail_sent: dict[str, float] = {}       # trail uid -> when it was last sent
+# The trail table survives a restart: a layer that forgot its trails could never retract the lines it had
+# already drawn, and they stayed on the clients for good.
+_TRAIL_STATE = os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "tak-layer-trails.json")
+_TRAIL_STATE_EVERY_S = 30.0
+_trail_saved_at = 0.0
+
+def _load_trail_state() -> None:
+    try:
+        with open(_TRAIL_STATE, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        for uid, sent in saved.items():
+            _trail_sent.setdefault(str(uid), float(sent))
+            _drawn_uids.add(str(uid))
+    except (OSError, ValueError, AttributeError):
+        pass                                # no file yet, or an unreadable one: start empty
+
+
+def _save_trail_state(now: float) -> None:
+    global _trail_saved_at
+    if now - _trail_saved_at < _TRAIL_STATE_EVERY_S:
+        return
+    _trail_saved_at = now
+    try:
+        temporary = _TRAIL_STATE + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(dict(_trail_sent), handle)
+        os.replace(temporary, _TRAIL_STATE)
+    except OSError:
+        pass
+
+
+def _retract_orphan_trails(sender, now: float) -> None:
+    """Delete the trail line of every marker that has not been sent for _TRAIL_ORPHAN_S (it was withdrawn
+    without a tombstone, for instance by a bridge restart) and forget markers unseen for an hour."""
+    for trail_uid, sent in list(_trail_sent.items()):
+        parent = trail_uid[:-len(_TRAIL_SUFFIX)]
+        if now - max(_marker_seen.get(parent, 0.0), sent if parent not in _marker_seen else 0.0) > _TRAIL_ORPHAN_S:
+            sender.send(_delete_point_cot(trail_uid, now, "u-d-f"))
+            _trail_sent.pop(trail_uid, None)
+            _drawn_uids.discard(trail_uid)
+    for uid in [u for u, seen in _marker_seen.items() if now - seen > 3600]:
+        _marker_seen.pop(uid, None)
+    _save_trail_state(now)
+
+
+def _start_dr_thread(sender):
+    """Background thread: dead-reckon contacts that haven't sent a real update."""
+    _load_trail_state()
+
+    def _loop():
+        while True:
+            time.sleep(_DR_TICK_S)
+            now = time.time()
+            _retract_orphan_trails(sender, now)
+            with _dr_lock:
+                items = list(_dr_store.items())
+            for uid, st in items:
+                age    = now - st["base_ts"]
+                max_dr = st["stale_s"] * 0.85
+                if age < _DR_TICK_S or age > max_dr:
+                    continue
+                spd = _speed_ms(st["track"])
+                if spd < _DR_MIN_MS:
+                    continue
+                hdg  = _course(st["track"])
+                blat = st["base_lat"]
+                blon = st["base_lon"]
+                if blat is None or blon is None:
+                    continue
+                elat, elon = _extrapolate_pos(blat, blon, spd, hdg, age)
+                et = dict(st["track"])
+                et["lat_deg"] = elat
+                et["lon_deg"] = elon
+                et["_ts"]     = now
+                et["_extrap"] = True
+                xml = track_to_cot(et, st["cot_type"], stale_s=_DR_TICK_S * 3)
+                if xml:
+                    sender.send(xml)
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+_LATENCY = StageReporter("tak_layer")      # started in main(); published to <root>/_meta/latency/tak_layer for the console's Latency panel
+
+
+def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STALE_S):
+    def handler(sample):
+        # An object published via publish_dual appears in several views
+        # (sapient/json/proto) and the topic wildcards match all of them; CoT is
+        # built from the flat JSON, so the non-JSON views are skipped rather
+        # than left to fail json.loads.
+        #
+        # Skip by DENYING the redundant views, not by requiring "/json": several
+        # bridges (weather, ADS-B, dronuradaras) publish a single flat JSON
+        # sample on a bare topic with no view suffix at all. Requiring "/json"
+        # silently discarded every one of them, so TAK stayed empty while the
+        # SitaWare feed — which has no such filter — showed them all.
+        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
+            return
+        try:
+            track = json.loads(bytes(sample.payload).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return
+        # Raw sensor sources and ADS-B relay sources must pass through
+        # fusion (compose/protocols/fusion.py) before reaching ATAK.  Exception:
+        # anything arriving on an air/fused/** topic was already processed by
+        # fusion and must be allowed through — this includes ADS-B fallback
+        # tracks that fusion publishes when no radar is covering that aircraft.
+        src = track.get("_src", "")
+        key = str(sample.key_expr)
+        if not release_rules.allowed(track, "tak"):
+            return                                  # the console says this source may not go to TAK (protocols/vendors/random/release_rules.py)
+        track = track_hook.apply("TAK", track)       # the partner's own changes (TAK_OUT_HOOK), None keeps it off TAK
+        if track is None:
+            return
+        # TAK Server connections are bidirectional. Never send a TAK-ingress
+        # track straight back into the server TCP connection; SitaWare (via the
+        # NVG layer) still receives it normally.
+        if track.get("_ingress") == "tak_server" and getattr(
+            sender, "drop_tak_ingress", False
+        ):
+            return
+        if src == "dronuradaras.lt" and track.get("_delete"):
+            uid = _uid(track)
+            xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
+            if xml is not None:
+                sender.send(xml)
+            with _dr_lock:
+                _dr_store.pop(uid, None)
+            if verbose:
+                print("CoT expired offline sensor {}".format(uid), flush=True)
+            return
+        # Generic tombstone: any OTHER vendor's plain {"uid", "_delete": true}
+        # (e.g. aartos_json.py's per-track tombstones) — this was previously
+        # silently dropped since only the dronuradaras.lt case above was
+        # handled, leaving expired markers to linger for a full stale_s
+        # instead of disappearing immediately.
+        if track.get("_delete"):
+            uid = _uid(track)
+            sender.send(_delete_point_cot(uid, track.get("_ts"), "u-d-f" if uid in _drawn_uids or uid.endswith(_TRAIL_SUFFIX) else "a-u-G"))
+            _drawn_uids.discard(uid)
+            with _dr_lock:
+                _dr_store.pop(uid, None)            # or dead reckoning would send the deleted marker again
+            _marker_seen.pop(uid, None)
+            if uid + _TRAIL_SUFFIX in _trail_sent:  # the trail goes with its marker
+                sender.send(_delete_point_cot(uid + _TRAIL_SUFFIX, track.get("_ts"), "u-d-f"))
+                _trail_sent.pop(uid + _TRAIL_SUFFIX, None)
+                _drawn_uids.discard(uid + _TRAIL_SUFFIX)
+            if verbose:
+                print("CoT deleted {}".format(uid), flush=True)
+            return
+        if _is_unfused_sensor_track(track, key):
+            return
+        if _twins.is_civil_copy(track, key):
+            return                                  # the same aircraft is military by another feed: one marker, not civil
+        if _twins.is_suppressed(track):
+            uid = _uid(track)                       # the same aircraft is already drawn from its ICAO key
+            sender.send(_delete_point_cot(uid, track.get("_ts")))
+            with _dr_lock:
+                _dr_store.pop(uid, None)
+            return
+        also = _twins.also_reported_by(track)
+        if also:
+            track["also_reported_by"] = also        # another source reported this target and was merged into it: say so on the marker
+        # ATC towers / ground vehicles show up in ADS-B with "TWR", "GND" etc.
+        # Reclassify as neutral ground radar/radio station instead of aircraft.
+        if _is_adsb_surface_vehicle(track):
+            cot_type = "a-n-G-E-V"
+            stale_s_used = LAND_STALE_S
+        elif _is_ground_station(track):
+            cot_type     = _RADAR_COT_TYPE
+            stale_s_used = LAND_STALE_S
+        else:
+            cot_type     = cot_type_or_fn(track) if callable(cot_type_or_fn) else cot_type_or_fn
+            stale_s_used = _track_stale_s(track, stale_s)
+        cot_type = _marker_memory.settle(_uid(track), cot_type)
+
+        # Broadcasting an emergency/status GeoChat alert to every connected
+        # TAK client is a separate concern from translating this track to
+        # CoT — see layers/tak_alert_layer.py, which subscribes to the same
+        # tracks independently and owns that entirely.
+        events = shape_cots(track, cot_type, stale_s=stale_s_used)
+        if not events:
+            return
+        for xml in events:
+            sender.send(xml)
+        sent_uid = _uid(track)
+        if 'type="u-d-f"' in events[0][:400]:
+            _drawn_uids.add(sent_uid)
+        if sent_uid.endswith(_TRAIL_SUFFIX):
+            _trail_sent[sent_uid] = time.time()
+        else:
+            _marker_seen[sent_uid] = time.time()
+
+        # Update dead-reckoning state (skip extrapolated updates to prevent feedback).
+        # Also skip AARTOS entirely: its own reported speed/heading come from
+        # the same weak-GDOP triangulation already known to jitter position by
+        # hundreds of meters between samples, so DR's straight-line projection
+        # just confidently amplifies that noise into a fabricated trajectory
+        # between real (also noisy) fixes instead of smoothing anything.
+        uid = _uid(track)
+        lat = track.get("lat_deg")
+        lon = track.get("lon_deg")
+        now = float(track.get("_ts", time.time()))
+        if lat is not None and lon is not None and not track.get("_extrap") \
+                and track.get("_src") != "AARTOS":
+            with _dr_lock:
+                _dr_store[uid] = {
+                    "track":    track,
+                    "cot_type": cot_type,
+                    "stale_s":  stale_s_used,
+                    "base_ts":  now,
+                    "base_lat": lat,
+                    "base_lon": lon,
+                }
+
+        if verbose:
+            cs = track.get("callsign") or track.get("registration") or track.get("mmsi") or "?"
+            print("CoT {} {} uid={} src={}".format(cot_type, cs, uid, track.get("_src", "?")), flush=True)
+
+    def measured(sample):
+        # In-layer latency: how old the sample already was when this handler got it (router stamp to now), and how long the handler took to send it.
+        started = time.time()
+        age = _latency_sample_age(sample, started)
+        if age is not None:
+            _LATENCY.observe("input-age", age, started)
+        handler(sample)
+        _LATENCY.observe("handle", time.time() - started, started)
+    return SapientFallback(measured)
+
+
+RADAR_BEAM_HZ = float(os.environ.get("TAK_RADAR_BEAM_HZ", "5") or 5)        # how often the beam entity is refreshed in TAK; no fabric traffic
+RADAR_KEEPALIVE_S = float(os.environ.get("TAK_RADAR_KEEPALIVE_S", "60") or 60)   # a silent radar's site marker is sent again this often
+_radar_markers = radar_marker.RadarMarkers()
+
+
+def _radar_beam_cot(status: dict, azimuth: float, rotation: float, civil: bool):
+    """The beam as its own entity (different UID), so the site marker keeps its permanent 360-degree coverage ring at the same time."""
+    beam = dict(status, sweep_azimuth_deg=azimuth, _ts=time.time())
+    beam["sensor_id"] = "BEAM-" + str(status.get("sensor_id", "RADAR"))
+    beam["sensor_name"] = (status.get("sensor_name") or "RADAR") + " BEAM"
+    return track_to_cot(beam, _radar_cot_type(status, civil), stale_s=max(rotation * 0.6, 1.0))
+
+
+def _radar_ticker(sender, civil_keys: set) -> None:
+    """What the layer adds for display, on its own clock: the rotating beam (computed from the radar's north marker and rotation period) and
+    the keepalive of a silent radar's site marker. The decoder publishes neither."""
+    period, last_keepalive = 1.0 / max(RADAR_BEAM_HZ, 0.1), 0.0
+    while True:
+        time.sleep(period)
+        try:
+            for status, azimuth, rotation in _radar_markers.beams():
+                xml = _radar_beam_cot(status, azimuth, rotation, radar_marker.radar_key(status) in civil_keys)
+                if xml:
+                    sender.send(xml)
+            if time.time() - last_keepalive >= 1.0:
+                last_keepalive = time.time()
+                for status in _radar_markers.due(RADAR_KEEPALIVE_S):
+                    xml = track_to_cot(status, _radar_cot_type(status, radar_marker.radar_key(status) in civil_keys), stale_s=LAND_STALE_S * 2)
+                    if xml:
+                        sender.send(xml)
+        except Exception as exc:  # noqa: BLE001 — a display extra must never stop the layer
+            print("radar beam/keepalive error: {}".format(exc), flush=True)
+
+
+def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
+    """Handler for CAT-34 radar sensor status topics.
+    Stores status for AIR stat card enrichment and forwards a CoT radar-site marker. With `ticker` it also starts the layer's own clock for
+    the beam and the marker keepalive (off in tests that only look at the marker)."""
+    civil_keys: set = set()
+    if ticker:
+        threading.Thread(target=_radar_ticker, args=(sender, civil_keys), name="radar-beam", daemon=True).start()
+
+    def handler(sample):
+        # CAT-34 status also ships in several views; consume the flat JSON only
+        # (bare-topic publishers have no view suffix — see make_handler).
+        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
+            return
+        try:
+            track = json.loads(bytes(sample.payload).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            return
+        civil = "/radar/neutral/radar" in str(sample.key_expr)
+        sac = track.get("sac"); sic = track.get("sic")
+        track = _radar_markers.update(track)          # online_since, speed/course of a moving site; beam timing kept for the ticker
+        if sac is not None:
+            key = "{}-{}".format(sac, sic if sic is not None else 0)
+            (civil_keys.add if civil else civil_keys.discard)(key)
+            if track.get("msg_type") in (None, "north_marker"):
+                with _radar_status_lock:
+                    _radar_status[key] = track
+        if track.get("lat_deg") is None or track.get("lon_deg") is None:
+            return   # no site marker, ring or beam: the gateway withholds a radar's position unless the admin console shows it on C2
+        if track.get("msg_type") not in (None, "north_marker"):
+            return   # a sector crossing only re-synchronises the beam
+        # Full status: site marker with permanent 360° coverage ring
+        xml = track_to_cot(track, _radar_cot_type(track, civil), stale_s=LAND_STALE_S * 2)
+        if xml:
+            sender.send(xml)
+        if verbose:
+            print("CoT {} {}  psr={} ssr={} mds={}".format(
+                _radar_cot_type(track, civil), track.get("sensor_name", "RADAR"),
+                track.get("psr_status", "-"), track.get("ssr_status", "-"),
+                track.get("mds_status", "-")), flush=True)
+    return handler
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+# CoT that an EFDI-Edge router relayed raw (EDGE_RAW_ROOTS): checked by edge_raw and sent on over THIS bridge's TAK session, the bytes unchanged.
+_EDGE_LOG_EVERY_S = 30.0
+
+
+class EdgeCounters:
+    def __init__(self):
+        self.forwarded = 0
+        self.refused = 0
+        self.rate_limited = 0
+        self.last_log = 0.0
+
+
+def make_edge_handler(root: str, sender, bucket, counters: EdgeCounters, verbose: bool):
+    def on_sample(sample):
+        try:
+            data = RawEnvelope.FromString(payload_bytes(sample)).payload
+        except Exception:                                  # a message that is not a RawEnvelope is not ours
+            return
+        if edge_raw.classify(data) != "cot":
+            return
+        if not bucket.allow():
+            counters.rate_limited += 1
+            return
+        try:
+            xml = edge_raw.check_cot(data)
+        except edge_raw.EdgeRawError as exc:
+            counters.refused += 1
+            now = time.monotonic()
+            if verbose or now - counters.last_log > _EDGE_LOG_EVERY_S:
+                counters.last_log = now
+                print("refused CoT from {}: {} ({} refused, {} rate-limited so far)".format(
+                    root, exc, counters.refused, counters.rate_limited), flush=True)
+            return
+        sender.send(xml)                                   # the received bytes, unchanged
+        counters.forwarded += 1
+        if verbose:
+            print("CoT from {} -> TAK ({} bytes)".format(root, len(xml)), flush=True)
+    return on_sample
+
+
+def run_out(args):
+    hosts = [(h, args.port) for h in args.host]
+    tls = getattr(args, "tls", False)
+    if tls and not getattr(args, "ca", None):
+        raise SystemExit("--ca / TAK_CA is required when --tls is specified")
+    sender = TcpSender(hosts,
+                       tls=tls,
+                       certfile=getattr(args, "cert", None),
+                       keyfile=getattr(args, "key", None),
+                       cafile=getattr(args, "ca", None),
+                       server_name=getattr(args, "tls_server_name", None))
+    mode = "TLS mTLS" if tls else "TCP plaintext"
+    if not tls:
+        print("WARNING: sending CoT to TAK Server over plaintext TCP. Port 8087 is the anonymous input: no TLS and no "
+              "client certificate. Use --tls on port 8089.", flush=True)
+    print("CoT → {} candidates: {} (TAK Server, first reachable wins)".format(
+        mode, ", ".join("{}:{}".format(h, p) for h, p in hosts)), flush=True)
+
+    # No retry here previously — a transient Zenoh hiccup (router restart,
+    # brief network blip) raised uncaught and killed the whole process, with
+    # nothing to bring it back except the next external health-check sweep.
+    # Real outage observed: a brief zenoh-admin container bounce left
+    # tak_bridge.py (this file's ingress counterpart) dead for several
+    # minutes from exactly this gap while other bridges' own retry loops
+    # rode it out.
+    while True:
+        try:
+            session = open_session()
+            break
+        except Exception as exc:
+            print("tak_layer Zenoh connect failed: {} — retry in {}s".format(exc, RECONNECT_S), flush=True)
+            time.sleep(RECONNECT_S)
+    from protocols.vendors.random.feed_lease import FeedLease, gate_for_sender, target_id
+    sender.gate = gate_for_sender(FeedLease(session, TOPIC_ROOT, target_id("tak", hosts), TOPIC_ROOT.rsplit("/", 1)[-1]).start(), sender, "tak")
+    _start_dr_thread(sender)
+    _LATENCY.start(session)
+    subs = []
+    twin_key = "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT)
+    subs.append(subscribe(session, twin_key, _twins.on_sample))
+    print("SUB {} → [duplicate suppression from track fusion]".format(twin_key), flush=True)
+    subs.append(subscribe(session, "{}/air/trackfusion/suppress/civil/*".format(TOPIC_ROOT), _twins.on_military))
+    for suffix, (cot_type, stale_s) in _TOPIC_COT.items():
+        key = "{}/{}".format(TOPIC_ROOT, suffix)
+        fn = cot_type.__name__ if callable(cot_type) else str(cot_type)
+        subs.append(subscribe(session,
+            key, make_handler(cot_type, sender, args.verbose, stale_s=stale_s),
+            history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY))
+        print("SUB {} → {} stale={}s".format(key, fn, stale_s), flush=True)
+
+    # Radar sensor site status (CAT-34) — updates _radar_status dict + renders CoT marker
+    # The source segment is a wildcard: a radar names itself by SAC/SIC, so its
+    # topic is only known once a record has been decoded.
+    radar_key = "{}/land/*/radar/*/radar/**".format(TOPIC_ROOT)
+    subs.append(subscribe(session, radar_key,
+                make_radar_status_handler(sender, args.verbose),
+                history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY))
+    print("SUB {} → [radar sensor sites]".format(radar_key), flush=True)
+
+    # CoT that edge routers relayed raw: only the routers listed in EDGE_RAW_ROOTS, each rate limited. Nothing is accepted when the list is empty.
+    edge_counters = EdgeCounters()
+    for root in edge_raw.parse_roots(os.environ.get("EDGE_RAW_ROOTS", "")):
+        key = "{}/raw/udp/ingress".format(root)
+        rate = float(os.environ.get("EDGE_RAW_RATE_PER_S", "200"))
+        subs.append(subscribe(session, key, make_edge_handler(root, sender, edge_raw.TokenBucket(rate), edge_counters, args.verbose)))
+        print("SUB {} -> edge CoT to TAK (max {}/s)".format(key, rate), flush=True)
+
+    # The subscribers run on Zenoh's threads; this thread exists only to hold
+    # the process open. It used to do that by waking once a second to sleep
+    # again — 86400 no-op wakeups a day, and worse, nothing was watching for
+    # the signal that actually ends this process. Python's default SIGTERM
+    # disposition kills the interpreter with no traceback and no log line,
+    # which is why every one of these exits looked like an unexplained
+    # disappearance. Block until told to stop, and say who told us.
+    stop = threading.Event()
+
+    def _on_signal(signum, _frame):
+        print("shutting down on {}".format(signal.Signals(signum).name), flush=True)
+        stop.set()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(_sig, _on_signal)
+        except (OSError, ValueError):
+            pass  # not the main thread, or the platform lacks this signal
+
+    print("Bridge running — Ctrl-C to stop", flush=True)
+    try:
+        stop.wait()
+    except KeyboardInterrupt:
+        print("shutting down on KeyboardInterrupt", flush=True)
+    finally:
+        for sub in subs:
+            sub.undeclare()
+        session.close()
+        sender.close()
+
+
+def main_out(argv=None):
+    ap = argparse.ArgumentParser(description="Zenoh tracks → TAK Server / ATAK CoT bridge")
+    ap.add_argument("--host", action="append", default=None,
+                    help="TAK Server host — repeatable (e.g. --host <lan-ip> --host <netbird-ip>) "
+                         "to try multiple network paths; falls back to TAK_HOST/TAK_HOST_FALLBACK/"
+                         "TAK_HOST_TAILSCALE env or 127.0.0.1")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("TAK_PORT", "8089")),
+                    help="TAK Server port (default: 8089, the mTLS streaming port — the "
+                         "anonymous 8087 input is not distributed to 8089 subscribers)")
+    ap.add_argument("--tls", action="store_true",
+                    default=os.environ.get("TAK_TLS", "") == "1",
+                    help="Enable mutual TLS — Option B, port 8089 (requires --cert, --key, --ca)")
+    ap.add_argument("--cert", default=os.environ.get("TAK_CERT"),
+                    help="Client certificate PEM (mTLS Option B)")
+    ap.add_argument("--key", default=os.environ.get("TAK_KEY"),
+                    help="Client private key PEM (mTLS Option B)")
+    ap.add_argument("--ca", default=os.environ.get("TAK_CA"),
+                    help="CA certificate PEM (mTLS Option B)")
+    ap.add_argument("--tls-server-name", default=os.environ.get("TAK_TLS_SERVER_NAME"),
+                    help="DNS SAN expected in the TAK server certificate; defaults to the dial host")
+    ap.add_argument("--verbose", "-v", action="store_true",
+                    help="Print each CoT message sent")
+    args = ap.parse_args(argv)
+    if not args.host:
+        args.host = [
+            host
+            for host in (
+                os.environ.get("TAK_HOST", "").strip(),
+                os.environ.get("TAK_HOST_FALLBACK", "").strip(),
+                os.environ.get("TAK_HOST_TAILSCALE", "").strip(),
+            )
+            if host
+        ] or ["127.0.0.1"]
+    run_out(args)
+
+
+
+def main_in(argv=None) -> None:
     parser = argparse.ArgumentParser(description="TAK CoT → Zenoh bridge")
     parser.add_argument("--host", action="append", default=[], help="TAK host / IP (repeatable; fallback path supported)")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("TAK_PORT", "8089")))
-    parser.add_argument("--tls", action="store_true", default=os.environ.get("TAK_TLS", "0") == "1")
-    parser.add_argument("--cert", default=os.environ.get("TAK_CERT"))
-    parser.add_argument("--key", default=os.environ.get("TAK_KEY"))
-    parser.add_argument("--ca", default=os.environ.get("TAK_CA"))
+    # The same connection as tak_layer unless TAK_INGEST_* says otherwise: mTLS on 8089 with the EFDI service account certificate,
+    # which TAK Server puts in the clients' group, so every client's CoT reaches this bridge. TAK's plaintext port 8087 is published
+    # on the TAK VM's loopback only and is not reachable from the gateway.
+    parser.add_argument("--port", type=int, default=int(os.environ.get("TAK_INGEST_PORT") or os.environ.get("TAK_PORT") or "8089"))
+    parser.add_argument("--tls", action="store_true", default=(os.environ.get("TAK_INGEST_TLS") or os.environ.get("TAK_TLS", "1")) == "1")
+    parser.add_argument("--cert", default=os.environ.get("TAK_INGEST_CERT") or os.environ.get("TAK_CERT"))
+    parser.add_argument("--key", default=os.environ.get("TAK_INGEST_KEY") or os.environ.get("TAK_KEY"))
+    parser.add_argument("--ca", default=os.environ.get("TAK_INGEST_CA") or os.environ.get("TAK_CA"))
     parser.add_argument(
         "--tls-server-name",
         default=os.environ.get("TAK_TLS_SERVER_NAME"),
@@ -761,6 +871,32 @@ def main(argv=None) -> None:
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
     run(args)
+
+
+def main(argv=None) -> None:
+    """One program for the TAK connection, both ways. `--direction out` sends tracks to TAK (CoT out),
+    `in` reads TAK users' CoT into the fabric, `both` (default) runs the two in one process."""
+    import sys
+    args = list(sys.argv[1:] if argv is None else argv)
+    direction = "both"
+    for i, a in enumerate(args):
+        if a == "--direction" and i + 1 < len(args):
+            direction = args[i + 1]
+            del args[i:i + 2]
+            break
+        if a.startswith("--direction="):
+            direction = a.split("=", 1)[1]
+            del args[i]
+            break
+    if direction not in ("in", "out", "both"):
+        raise SystemExit("--direction must be in, out or both")
+    if direction == "out":
+        return main_out(args)
+    if direction == "in":
+        return main_in(args)
+    worker = threading.Thread(target=main_in, args=(args,), daemon=True, name="tak-in")
+    worker.start()
+    main_out(args)
 
 
 if __name__ == "__main__":

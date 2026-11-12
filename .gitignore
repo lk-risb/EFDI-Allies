@@ -45,3 +45,7 @@ GEMINI.md
 .ai/
 .mcp.json
 generated/
+
+# C2 settings and TAK credentials
+/c2.env
+/tak-certs/

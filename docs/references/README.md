@@ -31,11 +31,11 @@ re-deriving it.
   `vendors/stanag/stanag.py` (4586/4607/4609/5516), including where
   confidence is lower and why.
 - [`tak/TAK.md`](tak/TAK.md) — source and trust assessment for
-  `layers/tak_layer.py` (CoT, MIL-STD-2525C/APP-6), including what has and
+  `layers/vendors/tak/tak_layer.py` (CoT, MIL-STD-2525C/APP-6), including what has and
   hasn't been checked against a real TAK client, and the CoT
   `access`/`caveat` classification-marking attributes.
 - [`sitaware/SITAWARE.md`](sitaware/SITAWARE.md) — source and trust
-  assessment for `layers/sitaware_layer.py` (NVG 2.0.2), including what has
+  assessment for `layers/vendors/sitaware/sitaware_layer.py` (NVG 2.0.2), including what has
   and hasn't been checked against a real SitaWare instance, and the NVG
   root `classification` attribute.
 - [`nffi/NFFI.md`](nffi/NFFI.md) — source and trust assessment for
@@ -237,7 +237,7 @@ from general public-standard knowledge, not a specific cited page, and the
   positions off by one, discovered because the decode consumed the wrong
   number of bytes) before it shipped — see `stanag/STANAG.md` for detail.
 
-### TAK / CoT / MIL-STD-2525C / APP-6 (`layers/tak_layer.py`)
+### TAK / CoT / MIL-STD-2525C / APP-6 (`layers/vendors/tak/tak_layer.py`)
 
 - [MITRE — "Cursor on Target: The Face of Every Combat ID Program You've
   Ever Seen..."](https://www.mitre.org/sites/default/files/pdf/09_4937.pdf)
@@ -253,7 +253,7 @@ from general public-standard knowledge, not a specific cited page, and the
   (STANAG 2019) — public military standards, implemented from established
   symbol-code conventions, not a fresh fetch.
 
-### SitaWare / NVG 2.0.2 (`layers/sitaware_layer.py`)
+### SitaWare / NVG 2.0.2 (`layers/vendors/sitaware/sitaware_layer.py`)
 
 - NATO Allied Command Transformation TIDE (The Interoperability Data
   Environment) NVG schema namespace, `https://tide.act.nato.int/schemas/2012/10/nvg`

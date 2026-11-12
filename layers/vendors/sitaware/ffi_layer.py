@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""ffi_layer.py - TAK users as an FFI (APP-11 Edition D) feed for SitaWare force tracking.
+"""ffi_layer.py - TAK users as an FFI (APP-11 Edition D) force-tracking feed.
 
-The same feed as nffi_layer.py (TAK users from tak_bridge.py, sent to a SitaWare NFFI and FFI Manager "IP1 Client" that this layer connects
-out to, or served on a port), but written as the APP-11(D) FriendlyForceInformation message instead of NFFI. SitaWare's manager has both
+The same feed as nffi_layer.py (TAK users from tak_bridge.py, sent to a receiver this layer connects out to, or served on a port), but written as the APP-11(D) FriendlyForceInformation message instead of NFFI. SitaWare's manager has both
 payloads (its servers take "Payload Message": NFFI or FFI), and FFI is the newer one: its UnitSymbol comes with a SymbolStandard, so it can
 carry the numeric APP-6(D) dismounted individual where the NFFI unitSymbol takes only 15 letters or digits. It is a separate layer so the NFFI
 route stays as it is; run one of the two against a client, not both. Tried on a live SitaWare 6.21: its IP1 Client takes the FFI messages
@@ -15,14 +14,12 @@ UnitShortName), each behind the 16-byte header with the first byte 0x14 (0x04 on
 client takes whichever of the two arrives.
 
 Env (at least one of FFI_LAYER_CONNECT and FFI_LAYER_PORT is required; the layer does not start without one):
-  FFI_LAYER_CONNECT          host:port of SitaWare's IP1 client to connect out to (comma-separated for several)
+  FFI_LAYER_CONNECT          host:port of the FFI client to connect out to (comma-separated for several)
   FFI_LAYER_RECONNECT_S      seconds between connection attempts (default 10)
-  FFI_LAYER_PORT             TCP port to listen on, if SitaWare dials in instead
-  FFI_LAYER_BIND             address to listen on (default 127.0.0.1: set the one address SitaWare reaches, e.g. the VPN address)
+  FFI_LAYER_PORT             TCP port to listen on, if the receiver dials in instead
+  FFI_LAYER_BIND             address to listen on (default 127.0.0.1: set the one address the receiver reaches, e.g. the VPN address)
   FFI_LAYER_ALLOW            comma-separated source addresses that may connect (default: any that can reach the port)
-  FFI_LAYER_SYMBOL_STANDARD  APP-6(B) (the 15-character letter code) or APP-6(D) (the 20-digit dismounted individual; default by
-                             SITAWARE_VERSION: APP-6(B) on 6.21, APP-6(D) on 6.22; SitaWare 6.21
-                             draws it as a plain frame, a newer SitaWare may draw the person)
+  FFI_LAYER_SYMBOL_STANDARD  APP-6(B) (the 15-character letter code) or APP-6(D) (the 20-digit dismounted individual; default APP-6(B))
   FFI_LAYER_STALE_S          drop a track this long after its last report (default 600)
   FFI_LAYER_REFRESH_S        re-send every track this often (default 30)
 The country, system and subsystem are those of nffi_layer.py (NFFI_COUNTRY, EFDI, TAK).
@@ -33,16 +30,10 @@ import time
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape as xml_escape
 
-from layers import nffi_layer as nffi
+from layers.vendors.sitaware import nffi_layer as nffi
+from protocols.vendors.random import ground_unit
 
 SYMBOL_STANDARD = os.environ.get("FFI_LAYER_SYMBOL_STANDARD", "APP-6(B)").strip() or "APP-6(B)"
-
-
-def _individual_sidc(track: dict) -> str:
-    """The 20-digit APP-6(D) dismounted individual (symbol set 27, modifier 1 Individual): medical or signal by role, else a plain military
-    individual."""
-    entity = {"medic": "110102", "rto": "110104"}.get(str(track.get("tak_role") or "").strip().lower().replace(" ", ""), "110000")
-    return "1003270000{}4600".format(entity)
 
 
 def _ffi_time(when: float) -> str:
@@ -74,7 +65,7 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
         return None
     if not (-90 <= lat <= 90 and -180 < lon <= 180) or (lat == 0.0 and lon == 0.0):
         return None
-    if not nffi.is_tak_client(track):
+    if not ground_unit.is_tak_client(track):
         return None
     uid = nffi._clean(track.get("uid"), r"A-Za-z0-9.,:*\-", 60)
     if not uid:
@@ -83,7 +74,7 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
     esc = lambda text: xml_escape(str(text))
     label = '<SecurityClassificationExtended>UNCLASSIFIED</SecurityClassificationExtended>'
     numeric = SYMBOL_STANDARD.upper().startswith("APP-6(D")
-    symbol = (_individual_sidc(track) if numeric else nffi.unit_symbol(track))
+    symbol = (ground_unit.tak_individual_sidc(track.get("cot_type"), track.get("tak_role")) if numeric else nffi.unit_symbol(track))
     name = nffi._clean(track.get("callsign") or track.get("uid"), r"A-Za-z0-9.,:*\- ", 21).strip()
     body = (
         '<mtf:FriendlyForceInformation xmlns:mtf="urn:nato:mtf:app-11(d):1:ffi" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" mtfid="FFI">'
@@ -108,7 +99,7 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
 
 
 def main() -> None:
-    nffi.run("FFI_LAYER", track_message, "FFI", "TAK users -> FFI (APP-11 Edition D) feed for SitaWare force tracking")
+    nffi.run("FFI_LAYER", track_message, "FFI", "TAK users -> FFI (APP-11 Edition D) force-tracking feed")
 
 
 if __name__ == "__main__":

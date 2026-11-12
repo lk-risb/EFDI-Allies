@@ -31,32 +31,24 @@ Run:
         --cert cert.pem --key key.pem --ca ca.pem
 """
 
-import argparse
 import base64
-import json
 import math
 import os
-import queue
 import re
-import signal
-import socket
-import ssl
 import struct
 import threading
 import time
-
-from layers import radar_marker
 import xml.etree.ElementTree as ET
 import zlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-import zenoh
-import zenoh.ext
+
 from namespace_prefix import topic_root
-from protocols.vendors.random.sapient_fallback import SapientFallback
-from zenoh_auth import apply_zenoh_auth
+from protocols.vendors.random import ground_unit
+from protocols.vendors.random.airframe import is_rotorcraft
+
 
 try:
     import mgrs as _mgrs_lib
@@ -66,13 +58,9 @@ except Exception:
     _MGRS = None
     _MGRS_RE = None
 
-ORG       = os.environ.get("PARTNER_NAMESPACE", "")
 TOPIC_ROOT = topic_root()
-HERE      = os.path.dirname(os.path.abspath(__file__))
-_CERT_DIR = os.environ.get("EFDI_CERT_DIR", HERE)
 # Prefer the local router (plaintext, no TLS handshake over relay) when running
 # inside the compose stack. Falls back to the remote router for standalone use.
-_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
 
 # Base lifetime for high-rate sources.
 AIR_STALE_S    = 120
@@ -81,17 +69,36 @@ LAND_STALE_S   = 120     # ground vehicles
 COT_STALE_S    = AIR_STALE_S  # default (air)
 SAT_STALE_S    = 300     # satellites: polled every 60s, 5 min gives 5× margin
 ENV_STALE_S    = 3600    # weather stations: polled every 15–30 min, 1 h gives plenty of margin
-RECONNECT_S    = 5
-SEND_TIMEOUT_S = 10
-TAK_QUEUE_MAX  = 10000   # bounded CoT backlog; drops oldest when a link stalls
-TAK_QUEUE_MAX_BYTES = int(os.environ.get("TAK_QUEUE_MAX_BYTES", str(64 * 1024 * 1024)))   # a count alone is not a memory bound
+
+# A drawn shape (zone, trail) is cut to this many vertices; the bridges simplify below it.
+MAX_SHAPE_POINTS = 20000
+# TAK Server refuses to write a CoT event of 65536 bytes or more to its clients ("Attempt to write
+# message greater than max size : 65740" in the messaging log), so a bigger zone never reaches a
+# client. A polygon that does not fit is simplified to the most vertices that do.
+MAX_COT_BYTES = 65000
 
 # Dead-reckoning — extrapolate position forward when sensor updates stop
 _DR_TICK_S   = 2.0   # extrapolation interval (seconds)
 _DR_MIN_MS   = 5.15  # don't extrapolate below ~10 kt (5.15 m/s)
 
-# Emergency squawk codes (ICAO Annex 10)
+# Emergency squawk codes (ICAO Annex 10) — labels the track's own CoT remarks
+# text (_build_remarks below). Broadcasting a GeoChat alert to every TAK
+# client on these conditions is a separate concern; see layers/tak_alert_layer.py.
 _EMERGENCY_SQUAWK = {"7500": "HIJACK", "7600": "COMMS FAILURE", "7700": "MAYDAY"}
+
+# CAT-48 I048/020 target report descriptor TYP subfield (cat.py's _TYP048) —
+# which sensor(s) actually produced this specific detection, not the track's
+# overall sensor mix (that's track_sensor below).
+_DETECTION_TYPE_LABEL = {
+    "no_detection": "NO DETECTION (coasted)",
+    "psr": "PSR ONLY",
+    "ssr": "SSR ONLY",
+    "ssr_psr": "SSR + PSR",
+    "mode_s_all_call": "MODE-S ALL-CALL",
+    "mode_s_roll_call": "MODE-S ROLL-CALL",
+    "mode_s_all_call_psr": "MODE-S ALL-CALL + PSR",
+    "mode_s_roll_call_psr": "MODE-S ROLL-CALL + PSR",
+}
 
 # NATO Mode 1 mission-type codes (5-bit, displayed as 2-digit octal 00–37)
 _MODE1_LABEL = {
@@ -108,13 +115,10 @@ _MODE1_LABEL = {
     "33": "medevac",         "34": "special ops",     "35": "mine countermeasures",
     "36": "test/evaluation", "37": "reserved",
 }
-# AIS nav status values that indicate vessel distress
+# AIS nav status values that indicate vessel distress — labels the track's own
+# CoT remarks text (_build_remarks below); see the module docstring note above
+# _EMERGENCY_SQUAWK for where the actual GeoChat broadcast now lives.
 _DISTRESS_NAV = frozenset({"aground", "not_under_command", "not under command"})
-# Module-level stores — initialised once, shared across all handler threads
-_dr_lock     = threading.Lock()
-_dr_store:   dict[str, dict] = {}
-_alert_lock  = threading.Lock()
-_alerted:    set = set()   # uids currently in a known emergency state (no re-alert)
 _radar_status_lock = threading.Lock()
 _radar_status: dict[str, dict] = {}   # "sac-sic" → latest CAT-34 status dict
 
@@ -127,42 +131,81 @@ _radar_status: dict[str, dict] = {}   # "sac-sic" → latest CAT-34 status dict
 _CIV_AIR_TYPE = "a-n-A-C-F"
 _MIL_AIR_TYPE = "a-n-A-M-F"
 
+_PEER_SRC = re.compile(r"^peer-[a-z0-9_-]+?(?=[-:][A-Z]|:|$)")
+
+
+def _shown_source(src):
+    """The peer part of a source tag in capitals next to the protocol (peer-pl-ASTERIX -> PEER-PL-ASTERIX); display only,
+    `_src` itself stays lower case because the release rules match on its `peer-` prefix."""
+    src = str(src)
+    return _PEER_SRC.sub(lambda m: m.group(0).upper(), src, count=1)
+
+
+def _wing(cot: str):
+    """The CoT type of an aircraft, rotary wing (-H) instead of fixed wing (-F) when its aircraft_type is a helicopter.
+    No role subtype (-C cargo ...): WinTAK has no icon for those and draws only the role letter in the frame."""
+    return lambda track: cot[:-1] + "H" if is_rotorcraft(track.get("aircraft_type")) else cot
+
+
+def _friendly_air_type(track: dict) -> str:
+    return "a-f-A-M-F-Q" if _unknown_air_type(track) == "a-u-A-M-F-Q" else "a-f-A"
+
+
 def _unknown_air_type(track: dict) -> str:
     object_class = str(
         track.get("sapient_class")
         or track.get("remote_id_ua_type")
         or track.get("utm_vehicle_type")
+        or track.get("aartos_category")
         or track.get("target_type")
         or ""
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "a-u-A-M-F-Q"
     if track.get("icao24"):
-        # Mode-S traffic with no declared affiliation from a partner feed: one civil type, so the marker does
-        # not flip between feeds that report it differently.
+        # Mode-S traffic with no declared affiliation, from a partner feed: the same aircraft that
+        # dangausakis reports as civil. One type for it, or the marker flips between the two feeds.
         return _CIV_AIR_TYPE
-    return "a-u-A"        # no ICAO address, no class: plain unknown air, not civil fixed wing (-C-F); same rule as EFDI-Core
+    # No ICAO address, no class: a plain unknown air track (`a-u-A`, the client draws the generic unknown air frame). Not "civil fixed wing"
+    # (-C-F): nothing in the source says so, and an aircraft with its transponder off is exactly an unidentified one.
+    return "a-u-A"
 
 _CIV_SEA_TYPE = "a-n-S-X-L"
 
 # Ground sensor site alert coloring — same icon (G-E-S) throughout, only the
 # MIL-STD-2525C affiliation letter changes based on how recently a detection
-# was reported at that sensor. For acoustic sensor-site bridges: no separate
-# drone marker exists, the sensor's own marker recolors instead (there's no
-# reliable drone position, only "sensor X heard something just now").
+# was reported at that sensor. Used by dronuradaras.lt: no separate drone
+# marker exists, the sensor's own marker recolors instead (there's no reliable
+# drone position, only "sensor X heard something just now").
+#
+# The cooling-down state used to be "u" (unknown — 2525's own yellow
+# convention), but ATAK/WinTAK's CoT-type dictionary doesn't have a clean
+# "Equipment > Sensor" category entry for a-u-G-E-S the way it does for
+# a-n/a-h-G-E-S — confirmed live: some dronuradaras markers were categorized
+# correctly and others weren't, with the yellow (cooling-down) ones the odd
+# ones out. Using "n" (neutral) for cooling-down too keeps the marker typed
+# correctly at the cost of green and yellow sharing one CoT type; the
+# "[COOLING DOWN — ...]" remarks text (below) still carries that state, it's
+# just not a distinct icon color anymore.
 _SENSOR_ALERT_HOT_S  = 60    # red  — detection within the last minute
-_SENSOR_ALERT_WARM_S = 300   # yellow — cooling down, matches the bridge's DETECT_WINDOW_S
+_SENSOR_ALERT_WARM_S = 300   # cooling down, matches the bridge's DETECT_WINDOW_S
 
 def _sensor_alert_cot_type(track: dict) -> str:
     ts = track.get("last_detection_ts")
     if not ts:
-        return "a-n-G-E-S"   # green — no alert on record
+        return "a-n-G-E-S"   # neutral — no alert on record
     age = time.time() - float(ts)
     if age <= _SENSOR_ALERT_HOT_S:
         return "a-h-G-E-S"   # red — active
     if age <= _SENSOR_ALERT_WARM_S:
-        return "a-u-G-E-S"   # yellow — cooling down
-    return "a-n-G-E-S"       # green — reverted
+        return "a-u-G-E-S"   # yellow — cooling down (bug: this branch was
+                              # missing entirely, so every sensor jumped
+                              # straight from red to green with no cooldown
+                              # color despite dronuradaras_bridge.py's own
+                              # decay-tick comment describing "red → yellow →
+                              # green"; _SENSOR_ALERT_WARM_S was defined but
+                              # never read anywhere until now)
+    return "a-n-G-E-S"       # neutral — reverted
 
 
 # Sources that must NOT reach ATAK directly — they must pass through
@@ -191,66 +234,52 @@ def _is_unfused_sensor_track(track: dict, key: str) -> bool:
 # NOTE: air/trackfusion/fused/** is caught by the broad air/** wildcards below —
 # no separate fused entries needed. They also catch SAPIENT, which
 # do not go through the radar fusion path.
-# The CoT type of a friendly ground unit read from the SIDC of its NFFI/FFI track: its function letters when the function is one of the ground
-# combat arms or the TAK role functions below (ATAK and WinTAK draw "a-f-G-U-C-I" as the infantry icon), else the plain combat unit. Letter code
-# (APP-6(B) / 2525B): function id at index 4-9 of the 15 characters. Numeric APP-6(D): the entity at index 10-15, by symbol set (checked 2026-10-13
-# in the APP-6D tables of the milstd package: set 10 land unit 121100 infantry, 121102 armoured/mechanized infantry, 120500 armour, 130300 field
-# artillery, 121300 reconnaissance, 140700 engineer, 130100 air defence, 161300 medical, 111000 signal; set 27 dismounted individual 110101
-# infantry, 110102 medical, 110103 reconnaissance, 110104 signal). Other entities, or none, stay the plain unit.
-_APP6D_UNIT_FUNCTION = {"121100": "UCI---", "121102": "UCIZ--", "120500": "UCA---", "130300": "UCF---", "121300": "UCR---",
-                        "140700": "UCE---", "130100": "UCD---", "161300": "USM---", "111000": "UUS---"}
-_APP6D_INDIVIDUAL_FUNCTION = {"110101": "UCI---", "110102": "USM---", "110103": "UCR---", "110104": "UUS---"}
-_KNOWN_FUNCTION = {"UCI---", "UCIZ--", "UCIA--", "UCA---", "UCF---", "UCR---", "UCE---", "UCD---", "UH----", "USM---", "UUS---"}
-
-
-def _friendly_unit_cot_type(symbol) -> str:
-    symbol = str(symbol or "").strip()
-    function = ""
-    if len(symbol) >= 20 and symbol.isdigit():
-        function = {"10": _APP6D_UNIT_FUNCTION, "27": _APP6D_INDIVIDUAL_FUNCTION}.get(symbol[4:6], {}).get(symbol[10:16], "")
-    elif len(symbol) >= 10 and symbol[2:3] == "G":
-        function = symbol[4:10]
-    if function not in _KNOWN_FUNCTION:
-        return "a-f-G-U-C"
-    return "a-f-G-" + "-".join(function.rstrip("-"))
-
-
 _TOPIC_COT = {
     # AIR — affiliation slot drives CoT type. Covers fused tracks
     # (air/trackfusion/fused/**) + SAPIENT.
     # Raw CAT-48 / CAT-20 are dropped by _RAW_SENSOR_SOURCES check in make_handler.
-    "air/**/civ/aircraft/**":    (_CIV_AIR_TYPE,  AIR_STALE_S),
-    "air/**/mil/aircraft/**":    (_MIL_AIR_TYPE,  AIR_STALE_S),
+    "air/**/civ/aircraft/**":    (_wing(_CIV_AIR_TYPE),  AIR_STALE_S),
+    "air/**/mil/aircraft/**":    (_wing(_MIL_AIR_TYPE),  AIR_STALE_S),
     "air/**/unknown/**":         (_unknown_air_type, AIR_STALE_S),
     # LAND — full affiliation matrix for SitaWare / NFFI
     "land/**/civ/vehicle/**":    ("a-f-G-E-V-C", LAND_STALE_S),
     "land/**/neutral/station/**":("a-n-G-E-S",   LAND_STALE_S),   # ground sensor equipment, as sitaware_layer's SNGPES
-    "land/**/friendly/unit/**":  (lambda track: _friendly_unit_cot_type(track.get("unit_type") or track.get("sidc")), LAND_STALE_S),   # NFFI/FFI and SitaWare NVG: by the symbol
-    "land/**/hostile/unit/**":   ("a-h-G-U-C",   LAND_STALE_S),
+    "land/**/friendly/unit/**":  (lambda track: ground_unit.friendly_unit_cot_type(track.get("unit_type") or track.get("sidc")), LAND_STALE_S),   # NFFI/FFI and SitaWare NVG: by the symbol
+    "land/**/hostile/unit/**":   (lambda track: "a-h-G-U-C" + ground_unit.cot_suffix(track.get("arm")), LAND_STALE_S),   # DeepState units: the arm of service when known, else the generic Combat unit
     "land/**/neutral/unit/**":   ("a-n-G-U-C",   LAND_STALE_S),
     "land/**/unknown/unit/**":   ("a-u-G-U-C",   LAND_STALE_S),
     # NFFI's friendly/unit entity, routed off "land" by its unitSymbol SIDC's
-    # Battle Dimension (see the parent EFDI project's nffi.py OUTPUT_TOPICS,
-    # ported here as protocols/vendors/nffi/nffi.py). CoT has no Air/Sea/Space
+    # Battle Dimension (see nffi.py's OUTPUT_TOPICS). CoT has no Air/Sea/Space
     # equivalent of Ground's "-U-C" (Unit, Combat) — confirmed against a real
     # CoT type catalog (dB-SPL/cot-types' CoTtypes.xml): no "A-U"/"S-U"/"P-U"
     # entries exist at all, only the bare dimension-only tracks below, which
     # this codebase already uses elsewhere (a-u-A, a-f-P). Using those here
     # rather than inventing a finer-grained code.
-    "air/**/friendly/unit/**":   ("a-f-A",       AIR_STALE_S),
+    "air/**/friendly/unit/**":   (_friendly_air_type, AIR_STALE_S),
     "sea/**/friendly/unit/**":   ("a-f-S",       SEA_STALE_S),  # covers subsurface too — see nffi.py's S/U -> "sea" note
     "space/**/friendly/unit/**":("a-f-P",        SAT_STALE_S),
     "land/**/unknown/vehicle/**":("a-u-G-E-V",   LAND_STALE_S),
     "land/**/unknown/person/**": ("a-u-G-U-C-I", LAND_STALE_S),
     "land/**/unknown/sensor/**": ("a-u-G-E-S",   LAND_STALE_S),
     "land/**/neutral/zone/**":   ("a-n-G-I-R",    LAND_STALE_S),
+    # A place hit (dronestrikemap_bridge.py): the 2525B incident "Explosion" (SxGPIE----), which ATAK/WinTAK
+    # resolve from the type's function letters like the a-n-G-E-S-E sensor above. The side is the striker's:
+    # friendly = a Ukrainian strike (a place in Russia or Russian-held Ukraine), hostile = a Russian one.
+    # The track asks for its own stale time.
+    "land/**/hostile/incident/**":  ("a-h-G-I-E",  LAND_STALE_S),
+    "land/**/friendly/incident/**": ("a-f-G-I-E",  LAND_STALE_S),
+    "land/**/neutral/incident/**":  ("a-n-G-I-E",  LAND_STALE_S),     # geoconfirmed_bridge.py: civilian and neutral events
+    "land/**/unknown/incident/**":  ("a-u-G-I-E",  LAND_STALE_S),
     "land/**/neutral/alert/**":  ("a-n-G-I-R",    LAND_STALE_S),
     # AIR — full affiliation matrix
-    "air/**/friendly/aircraft/**": ("a-f-A-M-F",   AIR_STALE_S),
+    "air/**/friendly/aircraft/**": (_wing("a-f-A-M-F"),   AIR_STALE_S),
     "air/**/friendly/uav/**":      ("a-f-A-M-F-Q", AIR_STALE_S),
-    "air/**/hostile/aircraft/**":  ("a-h-A-M-F",   AIR_STALE_S),
-    "air/**/neutral/aircraft/**":  ("a-n-A-M-F",   AIR_STALE_S),
+    "air/**/hostile/aircraft/**":  (_wing("a-h-A-M-F"),   AIR_STALE_S),
+    "air/**/neutral/aircraft/**":  (_wing("a-n-A-M-F"),   AIR_STALE_S),
     "air/**/hostile/uav/**":       ("a-h-A-M-F-Q", AIR_STALE_S),
+    "air/**/hostile/missile/**":   ("a-h-A-W-M",   AIR_STALE_S),   # NEPTUN missiles
+    "air/**/hostile/bomb/**":      ("a-h-A-W-B",   AIR_STALE_S),   # NEPTUN guided (glide) bombs
+    "air/**/trail/**":             ("a-h-A",       AIR_STALE_S),   # NEPTUN threat paths (drawn as a line, not a marker)
     # SEA — full affiliation matrix
     "sea/**/civ/vessel/**":      (_CIV_SEA_TYPE,  SEA_STALE_S),
     "sea/**/mil/vessel/**":      ("a-n-S-W-C",   SEA_STALE_S),
@@ -277,6 +306,22 @@ _TOPIC_COT = {
 # twice with competing affiliations, which makes TAK clients flicker, replace,
 # or omit the marker depending on update order.
 _RADAR_COT_TYPE = "a-n-G-E-S-R"
+# A radar site publishing "passive": true (VERA-NG's passive coherent
+# location, AARTOS's RF direction-finding antennas — neither transmits, both
+# listen) gets the standard CoT type for that, distinct from an emitting
+# radar. See CoTtypes.xml's G-U-U-M-S-E subtree (SIGINT/Electronic Warfare).
+_RADAR_COT_TYPE_PASSIVE = "a-n-G-U-U-M-S-E-D"
+# A radar site publishes on .../radar/<friendly|neutral>/radar: the radars this pod ingests (VERA-NG, Giraffe, AARTOS) are
+# our own military sensors, so friendly (blue), and a civil radar is neutral (green), see ASTERIX_CIVIL_RADARS in cat.py.
+# _RADAR_COT_TYPE is also the neutral type of the civil ATC ground stations seen in ADS-B.
+_MIL_RADAR_COT_TYPE = "a-f-G-E-S-R"
+_MIL_RADAR_COT_TYPE_PASSIVE = "a-f-G-U-U-M-S-E-D"
+
+
+def _radar_cot_type(track: dict, civil: bool = False) -> str:
+    if civil:
+        return _RADAR_COT_TYPE_PASSIVE if track.get("passive") else _RADAR_COT_TYPE
+    return _MIL_RADAR_COT_TYPE_PASSIVE if track.get("passive") else _MIL_RADAR_COT_TYPE
 
 # ATC / ground-station callsigns that appear in ADS-B feeds.
 # Transponders belonging to ATC towers, ground vehicles, ATIS etc. show flight ID "TWR",
@@ -516,113 +561,42 @@ def _track_age(track: dict) -> str:
         return "({}h {}m ago)".format(int(age_s // 3600), int((age_s % 3600) // 60))
 
 
-# ponytail: bounding-box check instead of a real geo→timezone lookup (e.g. timezonefinder) —
-# every sensor this pod currently carries is in Lithuania. Swap for timezonefinder (per-track
-# IANA name from lat/lon) if a non-Lithuania sensor is ever added.
-_LT_BBOX = (53.9, 56.5, 20.9, 26.9)  # lat_min, lat_max, lon_min, lon_max
+# Local wall-clock next to UTC on the stat cards: LOCAL_TIME_ZONE is an IANA name such as Europe/Vilnius. Unset = UTC only.
+_LOCAL_TZ_NAME = (os.environ.get("LOCAL_TIME_ZONE") or "").strip()
 
 
-def _local_clock_suffix(ts, lat, lon) -> str:
-    """Local wall-clock next to UTC for stat cards, e.g. '  (17:32:07 EEST)'."""
-    if ts is None or lat is None or lon is None:
-        return ""
-    lat_min, lat_max, lon_min, lon_max = _LT_BBOX
-    if not (lat_min <= lat <= lat_max and lon_min <= lon <= lon_max):
+def _local_clock_suffix(ts, lat=None, lon=None) -> str:
+    """Local wall-clock next to UTC for stat cards, e.g. '  (17:32:07 EEST)'. Empty when LOCAL_TIME_ZONE is not set."""
+    if ts is None or not _LOCAL_TZ_NAME:
         return ""
     try:
-        local = datetime.fromtimestamp(float(ts), tz=ZoneInfo("Europe/Vilnius"))
+        local = datetime.fromtimestamp(float(ts), tz=ZoneInfo(_LOCAL_TZ_NAME))
         return "  ({} {})".format(local.strftime("%H:%M:%S"), local.strftime("%Z"))
     except Exception:
         return ""
 
 
-def _start_dr_thread(sender):
-    """Background thread: dead-reckon contacts that haven't sent a real update."""
-    def _loop():
-        while True:
-            time.sleep(_DR_TICK_S)
-            now = time.time()
-            with _dr_lock:
-                items = list(_dr_store.items())
-            for uid, st in items:
-                age    = now - st["base_ts"]
-                max_dr = st["stale_s"] * 0.85
-                if age < _DR_TICK_S or age > max_dr:
-                    continue
-                spd = _speed_ms(st["track"])
-                if spd < _DR_MIN_MS:
-                    continue
-                hdg  = _course(st["track"])
-                blat = st["base_lat"]
-                blon = st["base_lon"]
-                if blat is None or blon is None:
-                    continue
-                elat, elon = _extrapolate_pos(blat, blon, spd, hdg, age)
-                et = dict(st["track"])
-                et["lat_deg"] = elat
-                et["lon_deg"] = elon
-                et["_ts"]     = now
-                et["_extrap"] = True
-                xml = track_to_cot(et, st["cot_type"], stale_s=_DR_TICK_S * 3)
-                if xml:
-                    sender.send(xml)
-    threading.Thread(target=_loop, daemon=True).start()
-
-
-def _send_geochat_alert(sender, uid: str, lat: float, lon: float, message: str):
-    """Send a GeoChat broadcast to All Chat Rooms — shows as a popup on every ATAK device."""
-    now    = time.time()
-    msg_id = "{}-ALERT-{:.0f}".format(uid, now)
-    event  = ET.Element("event", {
-        "version": "2.0",
-        "uid":     "GeoChat.EFDI.ALL.{}".format(msg_id),
-        "type":    "b-t-f",
-        "how":     "m-g",
-        "time":    _ts(now), "start": _ts(now), "stale": _ts(now + 300),
-    })
-    ET.SubElement(event, "point", {
-        "lat": str(round(lat, 6)), "lon": str(round(lon, 6)),
-        "hae": "9999999.0", "ce": "9999999.0", "le": "9999999.0",
-    })
-    detail = ET.SubElement(event, "detail")
-    chat = ET.SubElement(detail, "__chat", {
-        "parent": "TeamTalk", "groupOwner": "false",
-        "messageId": msg_id, "chatroom": "All Chat Rooms",
-        "id": "All Chat Rooms", "senderCallsign": "EFDI-ALERT",
-    })
-    ET.SubElement(chat, "chatgrp", {
-        "uid0": "EFDI-ALERT", "uid1": "All Chat Rooms", "id": "All Chat Rooms",
-    })
-    ET.SubElement(detail, "link", {"uid": "EFDI-ALERT", "type": "a-n-G-I", "relation": "p-p"})
-    ET.SubElement(detail, "remarks", {
-        "source": "EFDI-ALERT", "to": "All Chat Rooms", "time": _ts(now),
-    }).text = message
-    ET.SubElement(detail, "__serverdestination", {"destinations": "All Chat Rooms"})
-    sender.send('<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(event, encoding="unicode"))
-
-
-def make_config() -> "zenoh.Config":
-    conf = zenoh.Config()
-    conf.insert_json5("mode", '"client"')
-    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
-    apply_zenoh_auth(conf)
-    if _ENDPOINT.startswith("tls"):
-        conf.insert_json5("transport/link/tls", json.dumps({
-            "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
-            "connect_certificate": os.path.join(_CERT_DIR, ORG + "-cert.pem"),
-            "connect_private_key": os.path.join(_CERT_DIR, ORG + "-key.pem"),
-            "enable_mtls": True,
-            "verify_name_on_connect": True,
-        }))
-    return conf
-
-
-# ---------------------------------------------------------------------------
-# CoT XML builder
-# ---------------------------------------------------------------------------
-
 def _ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def shape_cots(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> list:
+    """CoT event for a track, below MAX_COT_BYTES: a zone polygon too big for TAK Server is simplified
+    (Douglas-Peucker) to the most vertices that fit."""
+    xml = track_to_cot(track, cot_type, stale_s=stale_s)
+    geometry = track.get("geometry")
+    if xml is None or len(xml.encode()) < MAX_COT_BYTES or not isinstance(geometry, dict) or geometry.get("type") != "Polygon":
+        return [xml] if xml is not None else []
+    from protocols.vendors.random.geo_simplify import simplify_ring
+    ring = [c for c in geometry["coordinates"][0] if isinstance(c, (list, tuple)) and len(c) >= 2]
+    budget = int(len(ring) * MAX_COT_BYTES / len(xml.encode()))
+    while budget >= 8:
+        candidate = dict(track, geometry={"type": "Polygon", "coordinates": [simplify_ring(ring, budget)]})
+        fitted = track_to_cot(candidate, cot_type, stale_s=stale_s)
+        if fitted is not None and len(fitted.encode()) < MAX_COT_BYTES:
+            return [fitted]
+        budget = int(budget * 0.95)
+    return []
 
 
 def _uid(track: dict) -> str:
@@ -661,7 +635,7 @@ def _callsign(track: dict, uid: str) -> str:
     # Aircraft label priority: REG > TRK-# > callsign
     reg       = (track.get("registration") or "").strip()
     atype     = (track.get("aircraft_type") or "").strip()
-    # A decoder that only sets `label` still names its marker.
+    # A decoder that only sets `label` (a decoder or bridge) still names its marker.
     cs        = (track.get("callsign") or track.get("label") or "").strip()
     track_num = track.get("track_num")
     if reg:
@@ -686,11 +660,7 @@ def _callsign(track: dict, uid: str) -> str:
     return uid[-12:]
 
 
-_BUILD_REMARKS_COUNT_LBL = {"psr": "PSR", "ssr": "SSR", "psr_ssr": "PSR+SSR", "all": "ALL",
-                            "mode5": "MODE-5", "mil_id": "MIL ID"}
-
-
-def _build_remarks(track: dict, cot_type: str) -> str:
+def _build_remarks_base(track: dict, cot_type: str) -> str:
     """Build a structured vertical key-value info panel for the ATAK callout bubble."""
     src    = track.get("_src", "?")
     parts  = cot_type.split("-")
@@ -738,6 +708,8 @@ def _build_remarks(track: dict, cot_type: str) -> str:
                 m1_str, " ({})".format(label) if label else ""))
         _r("MODE 2 (military code)", track.get("mode2"), iff_l)
         _r("MODE 3 (squawk)", track.get("squawk"), iff_l)
+        if track.get("squawk_not_extracted"):
+            iff_l.append("[SQUAWK NOT EXTRACTED]")
         iff = track.get("iff", "")
         if iff == "friendly":
             iff_l.append("MODE 4 (IFF): FRIENDLY")
@@ -846,13 +818,25 @@ def _build_remarks(track: dict, cot_type: str) -> str:
         dop = track.get("doppler_kt")
         if dop is not None:
             kinem_l.append("DOPPLER (radial speed): {:+.0f} kt".format(dop))
-        # Selected altitude
+        # Selected altitude — CAT-021 I021/146 (own native ADS-B item: one
+        # value + a source label).
         sel_alt = track.get("selected_alt_ft")
         if sel_alt is not None:
             src_lbl = track.get("selected_alt_source", "")
             fl_lbl  = "FL{:03d}".format(abs(sel_alt) // 100) if abs(sel_alt) > 1000 else "{} ft".format(sel_alt)
             kinem_l.append("SEL ALT (selected altitude): {}{}".format(
                 fl_lbl, "  ({})".format(src_lbl) if src_lbl else ""))
+        # CAT-048 I048/250 BDS 4,0 keeps MCP/FCU and FMS as two independent
+        # fields instead (_cat48__decode_bds40) — a different item, so shown
+        # as its own row(s) rather than folded into the one above.
+        sel_mcp = track.get("sel_alt_mcp_ft")
+        if sel_mcp is not None:
+            fl_lbl = "FL{:03d}".format(abs(sel_mcp) // 100) if abs(sel_mcp) > 1000 else "{} ft".format(sel_mcp)
+            kinem_l.append("SEL ALT MCP/FCU (selected altitude): {}".format(fl_lbl))
+        sel_fms = track.get("sel_alt_fms_ft")
+        if sel_fms is not None:
+            fl_lbl = "FL{:03d}".format(abs(sel_fms) // 100) if abs(sel_fms) > 1000 else "{} ft".format(sel_fms)
+            kinem_l.append("SEL ALT FMS (selected altitude): {}".format(fl_lbl))
         fin_alt = track.get("final_alt_ft")
         if fin_alt is not None:
             fl_lbl = "FL{:03d}".format(abs(fin_alt) // 100) if abs(fin_alt) > 1000 else "{} ft".format(fin_alt)
@@ -893,12 +877,14 @@ def _build_remarks(track: dict, cot_type: str) -> str:
             radar_l.append("AMPLITUDE (signal): {} dBm".format(sig_amp))
         # Track quality / accuracy
         sx = track.get("track_sigma_x_nm"); sh = track.get("track_sigma_h_ft")
-        if sx is not None or sh is not None:
+        shdg = track.get("track_sigma_heading_deg")  # CAT-048 I048/210 SIGH
+        if sx is not None or sh is not None or shdg is not None:
             acc_parts = []
             if sx is not None:
                 sy = track.get("track_sigma_y_nm")
                 acc_parts.append("±{:.3f} nm".format(max(sx, sy) if sy is not None else sx))
             if sh is not None: acc_parts.append("±{} ft".format(sh))
+            if shdg is not None: acc_parts.append("±{}° hdg".format(shdg))
             radar_l.append("ACC (position accuracy): {}".format("  ".join(acc_parts)))
         nac_p = track.get("nac_p"); nic = track.get("nic"); nac_v = track.get("nac_v")
         if nac_p is not None or nic is not None or nac_v is not None:
@@ -923,6 +909,13 @@ def _build_remarks(track: dict, cot_type: str) -> str:
         sac_t = track.get("sac"); sic_t = track.get("sic")
         if rng is not None and sac_t is not None:
             radar_l.append("SITE (SAC/SIC): {}/{}".format(sac_t, sic_t))
+        det_type = track.get("detection_type")
+        if det_type:
+            radar_l.append("DET (detection type): {}".format(
+                _DETECTION_TYPE_LABEL.get(det_type, det_type.upper())))
+        trk_sensor = track.get("track_sensor")
+        if trk_sensor and trk_sensor != "combined":
+            radar_l.append("SENSOR (tracker source): {}".format(trk_sensor.upper()))
         if track.get("radar_id"):
             radar_l.append("RDR (radar ID): {}".format(track["radar_id"]))
         pol = track.get("psr_polarization"); chan = track.get("ssr_channel")
@@ -971,10 +964,22 @@ def _build_remarks(track: dict, cot_type: str) -> str:
         if track.get("track_ghost"):     status_l.append("[GHOST TARGET]")
         if track.get("track_tentative"): status_l.append("[TENTATIVE]")
         if track.get("track_end"):       status_l.append("[TRACK END]")
-        if track.get("track_coasting"):  status_l.append("[COASTING]")
+        # Different categories that decode a coasting flag at all name it
+        # differently (CAT-010 "coasting", CAT-011 "coasting", CAT-015
+        # "coasted_position"/"coasted_height", CAT-017 "coasted") — none of
+        # them literally "track_coasting", so this never fired. None of
+        # those categories are enabled on this deployment (only 34/48/62
+        # are), so currently dormant either way — fixed for whenever one is.
+        if track.get("coasting") or track.get("coasted") \
+                or track.get("coasted_position"):
+            status_l.append("[COASTING]")
         if track.get("track_begin"):     status_l.append("[TRACK START]")
         if track.get("amalgamated"):     status_l.append("[AMALGAMATED]")
         if track.get("track_manoeuvre"): status_l.append("[MANOEUVRE]")
+        if track.get("track_doubtful"):  status_l.append("[TRACK DOUBTFUL]")
+        if track.get("field_monitor"):   status_l.append("[FIELD MONITOR]")
+        if track.get("supported_by_neighbour_node"): status_l.append("[SUPPORTED BY NEIGHBOUR NODE]")
+        if track.get("slant_range_correction"):       status_l.append("[SLANT RANGE CORRECTED]")
         if track.get("_extrap"):         status_l.append("[DEAD RECKONED]")
         xp_stat = track.get("transponder_status")
         if xp_stat:                    status_l.append("XPDR (transponder): {}".format(xp_stat.upper()))
@@ -988,7 +993,7 @@ def _build_remarks(track: dict, cot_type: str) -> str:
         pmsg = track.get("preprog_msg")
         if pmsg:
             status_l.append("[MSG: {}]".format(pmsg.upper().replace("_", " ")))
-        status_l.append("SRC (data source): {}".format(src))
+        status_l.append("SRC (data source): {}".format(_shown_source(src)))
 
         # ── FLIGHT PLAN ──
         fp_l = []
@@ -1218,7 +1223,8 @@ def _build_remarks(track: dict, cot_type: str) -> str:
             if ae is not None: calib_l.append("AZ ERROR:  {:+.4f}°".format(ae))
             if re is not None: calib_l.append("RNG ERROR: {:+.4f} nm".format(re))
             # STATISTICS
-            count_lbl = _BUILD_REMARKS_COUNT_LBL
+            count_lbl = {"psr":"PSR","ssr":"SSR","psr_ssr":"PSR+SSR","all":"ALL",
+                         "mode5":"MODE-5","mil_id":"MIL ID"}
             for typ, cnt in sorted((track.get("msg_counts") or {}).items()):
                 stats_l.append("{}: {} tracks".format(count_lbl.get(typ, typ.upper()), cnt))
             _sec("SENSOR",      sensor_l)
@@ -1226,7 +1232,7 @@ def _build_remarks(track: dict, cot_type: str) -> str:
             _sec("CALIBRATION", calib_l)
             _sec("STATISTICS",  stats_l)
 
-        elif track.get("sensor_type") == "acoustic":   # ---- ACOUSTIC SENSOR SITE ----
+        elif track.get("sensor_type") == "acoustic":   # ---- ACOUSTIC SENSOR SITE (dronuradaras) ----
             sensor_l = []; alert_l = []
             if time_str: sensor_l.append("TIME: {}".format(time_str))
             nm = track.get("sensor_name")
@@ -1249,7 +1255,7 @@ def _build_remarks(track: dict, cot_type: str) -> str:
             _sec("SENSOR", sensor_l)
             _sec("ALERT",  alert_l)
 
-        elif "temperature_c" in track or "wind_speed_ms" in track:   # WEATHER
+        elif src == "meteo-lt":   # WEATHER
             place = (track.get("place_name") or track.get("place_code") or src).upper()
             ident_l = []; env_l = []
             if time_str: ident_l.append("TIME: {}".format(time_str))
@@ -1293,6 +1299,10 @@ def _build_remarks(track: dict, cot_type: str) -> str:
                 _r("DEVICE", track.get("tak_device"), ident_l)
                 _r("APP VERSION", track.get("tak_version"), ident_l)
                 _r("OS", track.get("tak_os"), ident_l)
+            if track.get("_src") in ("nffi", "ffi"):       # a friendly-force track from a partner C2 (SitaWare) by NFFI or FFI
+                _r("FEED", {"nffi": "NFFI", "ffi": "FFI (APP-11 Ed D)"}[track["_src"]], ident_l)
+                origin = " / ".join(str(p) for p in (track.get("source_system"), track.get("source_subsystem")) if p)
+                _r("SOURCE", origin or None, ident_l)
             if lat is not None: ident_l.append("LAT: {:.5f}°".format(round(lat, 5)))
             if lon is not None: ident_l.append("LON: {:.5f}°".format(round(lon, 5)))
             if lat is not None and lon is not None:
@@ -1323,6 +1333,24 @@ def _build_remarks(track: dict, cot_type: str) -> str:
     return "\n".join(lines)
 
 
+_DERIVED_TEXT = {"sapient": "SAPIENT", "json": "generic JSON", "geojson": "GeoJSON", "camera-sites": "a camera site list"}
+
+
+def _build_remarks(track: dict, cot_type: str) -> str:
+    """The remarks text, plus a line when this object was translated from a feed that was already a common format (details of the original may
+    be missing). Also used by the SitaWare layer, so both C2s show it."""
+    text = _build_remarks_base(track, cot_type)
+    also = track.get("also_reported_by")
+    if also:
+        line = "ALSO REPORTED BY: {} (merged into this marker)".format(", ".join(str(a) for a in also))
+        text = (text + "\n" + line) if text else line
+    derived = track.get("derived")
+    if derived:
+        note = "DERIVED from {}: not the original feed".format(_DERIVED_TEXT.get(str(derived), str(derived)))
+        text = (text + "\n" + note) if text else note
+    return text
+
+
 def _hae(track: dict) -> float:
     for key, scale in (
         ("geo_alt_m",   1.0),
@@ -1330,6 +1358,14 @@ def _hae(track: dict) -> float:
         ("baro_alt_m",  1.0),
         ("alt_baro_ft", 0.3048),
         ("alt_3d_ft",   0.3048),   # CAT-048 I048/110 3D radar height
+        # CAT-048 I048/100 Gillham/Mode-C fallback: only reaches the map when
+        # nothing above is present. A plain PSR/SSR return with no Mode-S
+        # binary Flight Level (I048/090) — e.g. an older Mode-A/C-only
+        # transponder, or a passive system like VERA-NG that relays the raw
+        # Gillham code without also computing I048/090 itself — would
+        # otherwise show no altitude at all despite decode_cat048_record()
+        # already having it.
+        ("mode_c_alt_ft", 0.3048),
         ("alt_ft",      0.3048),   # generic feet-based source fallback
         ("alt_m",       1.0),
         ("alt_km",      1000.0),   # satellites
@@ -1342,6 +1378,50 @@ def _hae(track: dict) -> float:
                 continue
             if math.isfinite(number) and number != 0:
                 return round(number, 1)
+    return 9999999.0
+
+
+def _ce(track: dict) -> float:
+    """Circular position error (CoT `ce`), meters — the radius TAK draws the
+    uncertainty ring at. Real per-track accuracy where a category decodes
+    one; CoT's own "unknown" sentinel otherwise, never a guess."""
+    for key in ("position_uncertainty_m",  # CAT-205 I205/110/150 — already circular
+                "position_accuracy_m"):    # CAT-021 I021/090 NACp -> EPU, ADS-B
+        v = track.get(key)
+        if v is None:
+            continue
+        try:
+            number = float(v)
+        except (TypeError, ValueError, OverflowError):
+            number = None
+        if number is not None and math.isfinite(number) and number >= 0:
+            return round(number, 1)
+    for x_key, y_key, scale in (
+        ("sigma_x_m", "sigma_y_m", 1.0),            # CAT-010 I010/500
+        ("track_sigma_x_nm", "track_sigma_y_nm", 1852.0),  # CAT-048 I048/210
+    ):
+        sx, sy = track.get(x_key), track.get(y_key)
+        if sx is None or sy is None:
+            continue
+        try:
+            radius = math.hypot(float(sx) * scale, float(sy) * scale)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(radius) and radius >= 0:
+            return round(radius, 1)
+    return 9999999.0
+
+
+def _le(track: dict) -> float:
+    """Linear (vertical) position error (CoT `le`), meters."""
+    v = track.get("height_accuracy_m")  # CAT-011 I011/500, CAT-020 I020/500
+    if v is not None:
+        try:
+            number = float(v)
+        except (TypeError, ValueError, OverflowError):
+            number = None
+        if number is not None and math.isfinite(number) and number >= 0:
+            return round(number, 1)
     return 9999999.0
 
 
@@ -1376,38 +1456,7 @@ def _course(track: dict) -> float:
     return 0.0
 
 
-_TWIN_TTL_S = 20.0           # how long a loose copy stays held back after track fusion last announced it
-
-
-class TwinSuppressions:
-    """Layer side: on_sample() for the announcements, is_suppressed(track) before drawing a track."""
-
-    def __init__(self, ttl_s: float = _TWIN_TTL_S):
-        self._ttl = ttl_s
-        self._until: dict = {}
-        self._lock = threading.Lock()
-
-    def on_sample(self, sample) -> None:
-        try:
-            uid = json.loads(bytes(sample.payload).decode()).get("uid")
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            return
-        if uid:
-            with self._lock:
-                self._until[str(uid)] = time.time() + self._ttl
-
-    def is_suppressed(self, track: dict, now: float | None = None) -> bool:
-        if track.get("icao24") or not track.get("uid"):
-            return False
-        now = time.time() if now is None else now
-        with self._lock:
-            return self._until.get(str(track["uid"]), 0.0) > now
-
-
-_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
-
-
-def _delete_point_cot(uid: str, ts: float | None = None) -> str:
+def _delete_point_cot(uid: str, ts: float | None = None, link_type: str = "a-u-G") -> str:
     """Standard CoT "delete point" event (type t-x-d-d) — tells a TAK client
     to remove the marker for this uid immediately, whatever its real type
     was. Deliberately position-independent (dummy 0,0 point, already-stale
@@ -1427,8 +1476,91 @@ def _delete_point_cot(uid: str, ts: float | None = None) -> str:
     })
     ET.SubElement(event, "point", {"lat": "0.0", "lon": "0.0", "hae": "0.0", "ce": "9999999.0", "le": "9999999.0"})
     detail = ET.SubElement(event, "detail")
-    ET.SubElement(detail, "link", {"relation": "p-p", "uid": uid, "type": "a-u-G"})
+    ET.SubElement(detail, "link", {"relation": "p-p", "uid": uid, "type": link_type})
+    ET.SubElement(detail, "__forcedelete")      # ATAK/WinTAK remove drawing-tool shapes only on a forced delete
     return '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(event, encoding="unicode")
+
+
+def _argb(alpha: int, rgb: int) -> int:
+    value = (alpha << 24) | rgb
+    return value - (1 << 32) if value & 0x80000000 else value
+
+
+# Zone fill opacity follows the level (below); the style (zone / wash / country) differs by outline.
+_FILL_ALPHA = 0x66            # 40%: red
+# Fill opacity rises with the level: lowest (white) 20%, yellow and orange 35%, red 40%. WinTAK drew the 10-20% fills of 2026-11-11 as outlines only
+# over the pale map (the stored fillColor was right: seen in the TAK database 2026-11-12), SitaWare's renderer shows the same value stronger.
+_LEVEL_ALPHA = {"white": 0x33, "yellow": 0x59, "orange": 0x59, "red": _FILL_ALPHA}
+
+# track["shape_color"] -> (stroke, translucent fill) for Polygon zones.
+_SHAPE_COLORS = {
+    "red":    (_argb(0xFF, 0xFF2020), _argb(_LEVEL_ALPHA["red"], 0xFF2020)),
+    "orange": (_argb(0xFF, 0xFF8C00), _argb(_LEVEL_ALPHA["orange"], 0xFF8C00)),
+    "yellow": (_argb(0xFF, 0xFFD000), _argb(_LEVEL_ALPHA["yellow"], 0xFFD000)),
+    "white":  (_argb(0xCC, 0xFFFFFF), _argb(_LEVEL_ALPHA["white"], 0xFFFFFF)),
+}
+
+
+# shape_style "wash": an area fill with a thin faint outline, drawn behind the real zones (oblast fills).
+_WASH_COLORS = {
+    "red":    (_argb(0x55, 0xFF2020), _argb(_LEVEL_ALPHA["red"], 0xFF2020)),
+    "orange": (_argb(0x55, 0xFF8C00), _argb(_LEVEL_ALPHA["orange"], 0xFF8C00)),
+    "yellow": (_argb(0x55, 0xFFD000), _argb(_LEVEL_ALPHA["yellow"], 0xFFD000)),
+    # The lowest level ("monitored", no alert) is a faint fill only: hundreds of thin white district outlines over a
+    # satellite map read as a web of dotted lines, which SitaWare's map does not show (2026-11-12).
+    "white":  (_argb(0x00, 0xFFFFFF), _argb(_LEVEL_ALPHA["white"], 0xFFFFFF)),
+}
+
+
+# shape_style "country": a standing country status (Belarus, Russia) - a stronger outline than a
+# wash so the country edge reads at country scale on a satellite basemap.
+_COUNTRY_COLORS = {
+    "red":    (_argb(0xB0, 0xFF2020), _argb(_LEVEL_ALPHA["red"], 0xFF2020)),
+    "orange": (_argb(0xB0, 0xFF8C00), _argb(_LEVEL_ALPHA["orange"], 0xFF8C00)),
+}
+
+
+# shape_style "border": a country outline with no fill, drawn over its regions: red for an aggressor state, blue for NATO and Ukraine.
+_BORDER_COLORS = {
+    "red":  (_argb(0xFF, 0xFF2020), 0),
+    "blue": (_argb(0xFF, 0x004990), 0),  # NATO flag blue
+}
+
+
+# shape_style "trail": the path a threat has flown, drawn as an open line behind its marker.
+_TRAIL_COLORS = {
+    "orange": (_argb(0xCC, 0xFF8C00), 0),
+    "red":    (_argb(0xCC, 0xFF2020), 0),
+}
+
+
+_HEX_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _overlay_style(track: dict) -> tuple[int, int, str]:
+    """(stroke, fill, stroke weight) of a shape_style "overlay" track: a partner's own drawing (sitaware_nvg_bridge.py),
+    drawn in the colours it came with instead of EFDI's warning levels. Strict: a colour is `#RRGGBB`, an opacity is
+    0-1 and a width 1-8, anything else falls back to a neutral grey outline with no fill."""
+    def colour(value, opacity) -> int:
+        if not isinstance(value, str) or not _HEX_COLOR.match(value):
+            return 0
+        try:
+            alpha = max(0.0, min(1.0, float(opacity)))
+        except (TypeError, ValueError):
+            alpha = 1.0
+        return _argb(round(alpha * 255), int(value[1:], 16))
+    stroke = colour(track.get("shape_stroke"), track.get("shape_stroke_opacity", 1)) or _argb(0xCC, 0xB0B8C0)
+    fill = colour(track.get("shape_fill"), track.get("shape_fill_opacity", 0.2))
+    try:
+        weight = "{:.1f}".format(max(1.0, min(8.0, float(track.get("shape_stroke_width", 2)))))
+    except (TypeError, ValueError):
+        weight = "2.0"
+    return stroke, fill, weight
+
+
+def _shape_colors(track: dict) -> dict:
+    return {"wash": _WASH_COLORS, "country": _COUNTRY_COLORS, "border": _BORDER_COLORS, "trail": _TRAIL_COLORS}.get(
+        track.get("shape_style"), _SHAPE_COLORS)
 
 
 def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> str | None:
@@ -1466,21 +1598,24 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
         "start":   _ts(now),
         "stale":   _ts(stale),
     })
-    # CoT event attributes for classification/handling markings — real,
-    # standard CoT event attributes (used by ATAK/WinTAK/TAK Server, not an
-    # invention here; confirmed against snstac/pytak's cot_event()). Any
-    # source protocol that decodes classification data sets these two
-    # generic keys; this is the one place they reach the wire.
-    if track.get("classification"):
-        event.set("access", str(track["classification"]))
-    if track.get("classification_caveat"):
-        event.set("caveat", str(track["classification_caveat"]))
+    # CoT event classification/handling marking. `access` is a real CoT 2.0
+    # attribute (MITRE Event-PUBLIC.xsd: free-form string, "who has access to
+    # this event... unrestricted, nato, army, coalition"). `caveat` is NOT —
+    # confirmed against the real schema, which has no such attribute and
+    # rejects any not in its defined list; every event this function has ever
+    # emitted with a caveat set was schema-invalid until this fix. The schema
+    # defines no separate caveat field at all, so a caveat rides in the same
+    # free-form `access` string rather than inventing a non-existent one.
+    access_parts = [str(track[key]) for key in ("classification", "classification_caveat")
+                    if track.get(key)]
+    if access_parts:
+        event.set("access", " ".join(access_parts))
     ET.SubElement(event, "point", {
         "lat": str(round(lat, 6)),
         "lon": str(round(lon, 6)),
         "hae": str(_hae(track)),
-        "ce":  "9999999.0",
-        "le":  "9999999.0",
+        "ce":  str(_ce(track)),
+        "le":  str(_le(track)),
     })
     detail = ET.SubElement(event, "detail")
     # Provenance marker for bidirectional C2 gateways. TAK Server sends a
@@ -1495,6 +1630,10 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
     if isinstance(geometry, dict):
         geometry_type = geometry.get("type")
         coordinates = geometry.get("coordinates")
+        if geometry_type == "LineString" and track.get("shape_style") == "border" and isinstance(coordinates, list) and len(coordinates) >= 2:
+            # A border is one line. WinTAK drew it as a row of dashes when sent open (seen 2026-11-12) and drew the closed polygon
+            # outlines before it as continuous lines, so the line goes out and back as a ring with no area: stroke only.
+            geometry_type, coordinates = "Polygon", [list(coordinates) + list(coordinates[-2::-1])]
 
         def shape_point(parent, coordinate):
             if not isinstance(coordinate, (list, tuple)) or len(coordinate) < 2:
@@ -1504,26 +1643,82 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
             except (TypeError, ValueError):
                 return
             if -180 <= x_lon <= 180 and -90 <= y_lat <= 90:
+                # `ce`/`le` are required on every CoT `point`, not just the
+                # top-level one — confirmed against the real CoT 2.0 XSD
+                # (MITRE Event-PUBLIC.xsd), not assumed. Every shape vertex
+                # this function has ever emitted was schema-invalid until
+                # this fix; nothing had validated CoT output against a real
+                # schema before.
                 ET.SubElement(parent, "point", {
                     "lat": str(round(y_lat, 6)),
                     "lon": str(round(x_lon, 6)),
                     "hae": str(_hae(track)),
+                    "ce":  str(_ce(track)),
+                    "le":  str(_le(track)),
                 })
 
-        if geometry_type == "Polygon" and isinstance(coordinates, list):
+        # A polygon with a zone colour is drawn from the <link point> list below; ATAK/WinTAK ignore
+        # <shape><polygon>, and writing every vertex twice doubles the size of the event.
+        if geometry_type == "Polygon" and isinstance(coordinates, list) and track.get("shape_color") not in _shape_colors(track) and track.get("shape_style") != "overlay":
             rings = coordinates[:1]
             if rings and isinstance(rings[0], list):
                 shape = ET.SubElement(detail, "shape")
                 polygon = ET.SubElement(shape, "polygon")
-                for coordinate in rings[0][:256]:
+                for coordinate in rings[0][:MAX_SHAPE_POINTS]:
                     shape_point(polygon, coordinate)
+        elif geometry_type == "LineString" and track.get("shape_style") in ("trail", "overlay") and isinstance(coordinates, list):
+            # An open drawing-tool line: type u-d-f with one <link point> per vertex, not closed.
+            event.set("type", "u-d-f")
+            event.set("how", "h-e")
+            for coordinate in coordinates[:MAX_SHAPE_POINTS]:
+                if isinstance(coordinate, (list, tuple)) and len(coordinate) >= 2:
+                    try:
+                        ET.SubElement(detail, "link", {"point": "{},{},{}".format(
+                            round(float(coordinate[1]), 6), round(float(coordinate[0]), 6), _hae(track))})
+                    except (TypeError, ValueError):
+                        continue
+            if track.get("shape_style") == "overlay":
+                stroke, _, line_weight = _overlay_style(track)
+            else:
+                stroke, line_weight = _TRAIL_COLORS.get(track.get("shape_color"), _TRAIL_COLORS["orange"])[0], "2.0"
+            ET.SubElement(detail, "strokeColor", {"value": str(stroke)})
+            ET.SubElement(detail, "strokeWeight", {"value": line_weight})
+            ET.SubElement(detail, "fillColor", {"value": "0"})
+            ET.SubElement(detail, "color", {"value": str(stroke)})
+            ET.SubElement(detail, "__shapeExtras", {"cpvis": "false", "editable": "false"})
         elif geometry_type in {"LineString", "MultiLineString"}:
             lines = coordinates if geometry_type == "MultiLineString" else [coordinates]
             if isinstance(lines, list) and lines:
                 shape = ET.SubElement(detail, "shape")
                 line = ET.SubElement(shape, "line")
-                for coordinate in (lines[0] if isinstance(lines[0], list) else [])[:256]:
+                for coordinate in (lines[0] if isinstance(lines[0], list) else [])[:MAX_SHAPE_POINTS]:
                     shape_point(line, coordinate)
+        if geometry_type == "Polygon" and (track.get("shape_color") in _shape_colors(track) or track.get("shape_style") == "overlay"):
+            # Drawing-tool colours (ARGB as signed int32), honoured by ATAK/WinTAK for
+            # shapes; without them every zone draws in the client default.
+            style = track.get("shape_style")
+            if style == "overlay":
+                stroke, fill, overlay_weight = _overlay_style(track)
+            else:
+                stroke, fill = _shape_colors(track)[track["shape_color"]]
+                overlay_weight = None
+            # ATAK/WinTAK only draw a polygon for a drawing-tool event: type u-d-f with
+            # one <link point="lat,lon,hae"> per vertex (closed). The <shape><polygon>
+            # above is ignored by them, so without this a zone is only a label.
+            event.set("type", "u-d-f")
+            event.set("how", "h-e")       # drawn shapes are "human entered"; some clients skip m-g ones
+            ring = [(round(float(c[1]), 6), round(float(c[0]), 6)) for c in coordinates[0][:MAX_SHAPE_POINTS]
+                    if isinstance(c, (list, tuple)) and len(c) >= 2]
+            if ring and ring[0] != ring[-1]:
+                ring.append(ring[0])
+            for ring_lat, ring_lon in ring:
+                ET.SubElement(detail, "link", {"point": "{},{},{}".format(ring_lat, ring_lon, _hae(track))})
+            ET.SubElement(detail, "__shapeExtras", {"cpvis": "false", "editable": "false"})
+            ET.SubElement(detail, "strokeColor", {"value": str(stroke)})
+            ET.SubElement(detail, "strokeWeight", {"value": overlay_weight or ("4.0" if style == "border" and track.get("shape_color") == "red" else
+                                                     {"wash": "1.0", "country": "2.0", "border": "3.0"}.get(style, "3.0"))})
+            ET.SubElement(detail, "color", {"value": str(stroke)})      # iTAK/ATAK read the shape colour here
+            ET.SubElement(detail, "fillColor", {"value": str(fill)})
     # Custom marker art is opt-in because it is not portable across clients.
     # ATAK reads <usericon b64image>, but WinTAK does not resolve an icon from
     # b64image alone (it wants an iconsetpath into an installed iconset). The
@@ -1602,177 +1797,10 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
     return '<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(event, encoding="unicode")
 
 
-# ---------------------------------------------------------------------------
-# TCP sender — persistent connection with auto-reconnect
-# ---------------------------------------------------------------------------
-
-def _enable_keepalive(sock: socket.socket) -> None:
-    """Make the OS notice a silently-dropped peer instead of leaving a half-open
-    socket.
-
-    Over a flaky mesh (e.g. a NetBird tunnel that dies mid-stream) TCP does not
-    fail a write immediately: sendall() keeps succeeding into an unacknowledged
-    send buffer and every CoT is lost with no error to trigger a reconnect. This
-    arms two Linux guards so a dead peer surfaces as an error within ~20s:
-      * SO_KEEPALIVE probes an *idle* connection (10s idle, 5s interval, 3 fails)
-      * TCP_USER_TIMEOUT bounds *in-flight unACKed* data — the case that bit us,
-        where the link drops while we are actively sending.
-    Best-effort: options absent on non-Linux platforms are skipped.
-    """
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        for name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
-            if hasattr(socket, name):
-                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
-        if hasattr(socket, "TCP_USER_TIMEOUT"):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
-    except OSError:
-        pass
-
-
-class TcpSender:
-    """CoT writer with a single-writer reconnect loop. Plaintext or mutual TLS.
-
-    Accepts multiple (host, port) candidates — e.g. a LAN IP and a NetBird mesh
-    IP for one TAK Server — and rotates through them when a *connect* fails,
-    converging on whichever path is reachable.
-
-    All socket I/O runs on ONE background thread that owns the socket. Callers
-    only enqueue; send() never touches the socket. That is deliberate: it closes
-    the native use-after-free that core-dumped the process whenever the TAK link
-    flapped — a zenoh callback thread doing an OpenSSL write on a socket another
-    thread had just replaced mid-reconnect. An unreachable host now degrades to
-    "drop CoT until reconnected" instead of crashing. The queue is bounded and
-    drops the oldest on overflow: CoT is state, so a newer update supersedes a
-    dropped one, and a stalled link never blocks the callbacks or grows memory.
-    """
-
-    def __init__(self, hosts: list[tuple[str, int]], tls: bool = False,
-                 certfile: str | None = None, keyfile: str | None = None,
-                 cafile: str | None = None, server_name: str | None = None):
-        self.hosts     = hosts
-        self._tls      = tls
-        self._certfile = certfile
-        self._keyfile  = keyfile
-        self._cafile   = cafile
-        self._server_name = server_name
-        self.drop_tak_ingress = True
-        self._q: "queue.Queue[str]" = queue.Queue(maxsize=TAK_QUEUE_MAX)
-        self._bytes = 0                       # characters waiting in _q
-        self._bytes_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="tak-writer", daemon=True)
-        self._thread.start()
-
-    def send(self, xml: str) -> None:
-        if not self._thread.is_alive() and not self._stop.is_set():
-            print("TAK writer thread was not running, restarting it", flush=True)
-            self._thread = threading.Thread(target=self._run, name="tak-writer", daemon=True)
-            self._thread.start()
-        # Hand off to the writer thread; never blocks the caller. On overflow,
-        # drop the oldest queued CoT so the freshest still gets through.
-        size = len(xml)
-        if size > TAK_QUEUE_MAX_BYTES:           # one event alone over the ceiling is never queued, and never costs the others
-            return
-        while not self._stop.is_set():
-            with self._bytes_lock:
-                if self._bytes + size <= TAK_QUEUE_MAX_BYTES:
-                    try:
-                        self._q.put_nowait(xml)
-                        self._bytes += size
-                        return
-                    except queue.Full:
-                        pass
-                try:
-                    self._bytes -= len(self._q.get_nowait())
-                except queue.Empty:
-                    self._bytes = 0
-
-    def _open(self, host: str, port: int) -> socket.socket:
-        raw = socket.create_connection((host, port), timeout=SEND_TIMEOUT_S)
-        _enable_keepalive(raw)
-        if not self._tls:
-            raw.settimeout(SEND_TIMEOUT_S)
-            return raw
-        # Dial and identity names are deliberately separate: redundant IP/DNS
-        # paths may all reach one TAK server certificate. The configured TLS
-        # server name must still match that certificate's SAN.
-        ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=self._cafile)
-        ctx.check_hostname = True
-        if self._certfile and self._keyfile:
-            ctx.load_cert_chain(self._certfile, self._keyfile)
-        s = ctx.wrap_socket(raw, server_hostname=self._server_name or host)
-        s.settimeout(SEND_TIMEOUT_S)
-        return s
-
-    def _run(self) -> None:
-        # The writer must never die: a dead thread leaves the layer running and connected to
-        # Zenoh but silently sending nothing to TAK. Anything unexpected is logged and the
-        # connect/write loop starts over; _serve closes its own socket on the way out.
-        while not self._stop.is_set():
-            try:
-                self._serve()
-            except Exception as exc:
-                print("TAK writer error ({}: {}), restarting in {}s".format(
-                    type(exc).__name__, exc, RECONNECT_S), flush=True)
-                self._stop.wait(RECONNECT_S)
-
-    def _serve(self) -> None:
-        sock: socket.socket | None = None
-        idx = 0
-        try:
-            while not self._stop.is_set():
-                if sock is None:
-                    host, port = self.hosts[idx % len(self.hosts)]
-                    try:
-                        sock = self._open(host, port)
-                        print("TAK {} connected → {}:{}".format(
-                            "TLS" if self._tls else "TCP", host, port), flush=True)
-                    except Exception as exc:     # OSError, ssl.SSLError, ValueError from a bad cert path...
-                        # Connect failed → this path is down; rotate to the next
-                        # candidate and back off. One thread, so no reconnect storm.
-                        print("TAK connect failed ({}:{}) — {}, next candidate in {}s".format(
-                            host, port, exc, RECONNECT_S), flush=True)
-                        idx += 1
-                        self._stop.wait(RECONNECT_S)
-                        continue
-                try:
-                    xml = self._q.get(timeout=1.0)
-                except queue.Empty:
-                    continue  # idle: loop back to re-check the stop flag
-                with self._bytes_lock:
-                    self._bytes -= len(xml)
-                try:
-                    sock.sendall((xml + "\n").encode("utf-8"))
-                except Exception as exc:
-                    print("TAK write failed ({}), reconnecting in {}s".format(exc, RECONNECT_S), flush=True)
-                    # A failed write means the server closed an established stream,
-                    # not that the path is down — reconnect to the SAME candidate.
-                    # The candidates are alternate addresses of one TAK Server, which
-                    # identifies clients by certificate, so returning on a different
-                    # address would drop the prior session and churn. If the path is
-                    # genuinely down, the next connect fails and rotation happens there.
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                    sock = None
-                    self._stop.wait(RECONNECT_S)
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
-
-    def close(self) -> None:
-        self._stop.set()
-
-
 # Views that carry the same object as the flat JSON and must not be processed
 # twice. Anything else — including a bare topic with no view suffix — is treated
 # as the JSON payload.
-_NON_JSON_VIEWS = frozenset({"sapient", "proto", "raw"})
+_NON_JSON_VIEWS = frozenset({"sapient", "proto", "raw", "asterix"})
 
 
 def _terminal_view(key: str) -> str:
@@ -1792,341 +1820,13 @@ def _terminal_view(key: str) -> str:
 # Zenoh → CoT callbacks
 # ---------------------------------------------------------------------------
 
-def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STALE_S):
-    def handler(sample):
-        # An object published via publish_dual appears in several views
-        # (sapient/json/proto) and the topic wildcards match all of them; CoT is
-        # built from the flat JSON, so the non-JSON views are skipped rather
-        # than left to fail json.loads.
-        #
-        # Skip by DENYING the redundant views, not by requiring "/json": several
-        # bridges (weather, ADS-B, acoustic sensors) publish a single flat JSON
-        # sample on a bare topic with no view suffix at all. Requiring "/json"
-        # silently discarded every one of them, so TAK stayed empty while the
-        # SitaWare feed — which has no such filter — showed them all.
-        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
-            return
-        try:
-            track = json.loads(bytes(sample.payload).decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            return
-        # Raw sensor sources and ADS-B relay sources must pass through
-        # fusion (compose/protocols/fusion.py) before reaching ATAK.  Exception:
-        # anything arriving on an air/fused/** topic was already processed by
-        # fusion and must be allowed through — this includes ADS-B fallback
-        # tracks that fusion publishes when no radar is covering that aircraft.
-        src = track.get("_src", "")
-        key = str(sample.key_expr)
-        # TAK Server connections are bidirectional. Never send a TAK-ingress
-        # track straight back into the server TCP connection; SitaWare (via the
-        # NVG layer) still receives it normally.
-        if track.get("_ingress") == "tak_server" and getattr(
-            sender, "drop_tak_ingress", False
-        ):
-            return
-        if track.get("sensor_type") == "acoustic" and track.get("_delete"):
-            uid = _uid(track)
-            xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
-            if xml is not None:
-                sender.send(xml)
-            with _dr_lock:
-                _dr_store.pop(uid, None)
-            if verbose:
-                print("CoT expired offline sensor {}".format(uid), flush=True)
-            return
-        # Generic tombstone: any OTHER producer's plain {"uid", "_delete": true}
-        # (e.g. aartos_json.py's per-track tombstones) — this was previously
-        # silently dropped since only the acoustic-sensor case above was
-        # handled, leaving expired markers to linger for a full stale_s
-        # instead of disappearing immediately.
-        if track.get("_delete"):
-            uid = _uid(track)
-            sender.send(_delete_point_cot(uid, track.get("_ts")))
-            if verbose:
-                print("CoT deleted {}".format(uid), flush=True)
-            return
-        if _is_unfused_sensor_track(track, key):
-            return
-        if _twins.is_suppressed(track):
-            uid = _uid(track)                       # the same aircraft is already drawn from its ICAO key
-            sender.send(_delete_point_cot(uid, track.get("_ts")))
-            with _dr_lock:
-                _dr_store.pop(uid, None)
-            return
-        # ATC towers / ground vehicles show up in ADS-B with "TWR", "GND" etc.
-        # Reclassify as neutral ground radar/radio station instead of aircraft.
-        if _is_adsb_surface_vehicle(track):
-            cot_type = "a-n-G-E-V"
-            stale_s_used = LAND_STALE_S
-        elif _is_ground_station(track):
-            cot_type     = _RADAR_COT_TYPE
-            stale_s_used = LAND_STALE_S
-        else:
-            cot_type     = cot_type_or_fn(track) if callable(cot_type_or_fn) else cot_type_or_fn
-            stale_s_used = stale_s
-            # Emergency squawk → force red hostile + one-shot GeoChat alert
-            sq = str(track.get("squawk") or "")
-            if sq in _EMERGENCY_SQUAWK and "-A-" in cot_type:
-                cot_type = "a-h-A-C-F"
-                uid_now = _uid(track)
-                with _alert_lock:
-                    fire = uid_now not in _alerted
-                    _alerted.add(uid_now)
-                if fire:
-                    lat_a = track.get("lat_deg", 0)
-                    lon_a = track.get("lon_deg", 0)
-                    cs_a  = (track.get("callsign") or track.get("registration") or
-                             track.get("icao24") or "UNKNOWN").upper()
-                    alt_a = int(_hae(track) / 0.3048)
-                    msg   = "[{}] {} {} - squawk {} - FL{} - {:.3f}/{:.3f}".format(
-                        _EMERGENCY_SQUAWK[sq], sq, cs_a, sq,
-                        alt_a // 100, lat_a, lon_a)
-                    _send_geochat_alert(sender, uid_now, lat_a, lon_a, msg)
-            else:
-                # Clear alert state when squawk returns to normal
-                uid_now = _uid(track)
-                with _alert_lock:
-                    _alerted.discard(uid_now)
-
-        # Ship distress alert (nav_status)
-        nav_key = str(track.get("nav_status") or "").lower().replace(" ", "_")
-        if nav_key in _DISTRESS_NAV and "-S-" in cot_type:
-            uid_now = _uid(track)
-            with _alert_lock:
-                fire = uid_now not in _alerted
-                _alerted.add(uid_now)
-            if fire:
-                lat_s  = track.get("lat_deg", 0)
-                lon_s  = track.get("lon_deg", 0)
-                name_s = (track.get("ship_name") or str(track.get("mmsi") or "VESSEL")).upper()
-                msg    = "[SOS] {} - {} - MMSI {} - {:.3f}/{:.3f}".format(
-                    nav_key.upper().replace("_", " "), name_s,
-                    track.get("mmsi", "?"), lat_s, lon_s)
-                _send_geochat_alert(sender, uid_now, lat_s, lon_s, msg)
-
-        xml = track_to_cot(track, cot_type, stale_s=stale_s_used)
-        if xml is None:
-            return
-        sender.send(xml)
-
-        # Update dead-reckoning state (skip extrapolated updates to prevent feedback)
-        uid = _uid(track)
-        lat = track.get("lat_deg")
-        lon = track.get("lon_deg")
-        now = float(track.get("_ts", time.time()))
-        if lat is not None and lon is not None and not track.get("_extrap"):
-            with _dr_lock:
-                _dr_store[uid] = {
-                    "track":    track,
-                    "cot_type": cot_type,
-                    "stale_s":  stale_s_used,
-                    "base_ts":  now,
-                    "base_lat": lat,
-                    "base_lon": lon,
-                }
-
-        if verbose:
-            cs = track.get("callsign") or track.get("registration") or track.get("mmsi") or "?"
-            print("CoT {} {}".format(cot_type, cs), flush=True)
-    return SapientFallback(handler)
-
-
-RADAR_BEAM_HZ = float(os.environ.get("TAK_RADAR_BEAM_HZ", "5") or 5)        # how often the beam entity is refreshed in TAK; no fabric traffic
-RADAR_KEEPALIVE_S = float(os.environ.get("TAK_RADAR_KEEPALIVE_S", "60") or 60)   # a silent radar's site marker is sent again this often
-_radar_markers = radar_marker.RadarMarkers()
-
-
-def _radar_beam_cot(status: dict, azimuth: float, rotation: float):
-    """The beam as its own entity (different UID), so the site marker keeps its permanent 360-degree coverage ring at the same time."""
-    beam = dict(status, sweep_azimuth_deg=azimuth, _ts=time.time())
-    beam["sensor_id"] = "BEAM-" + str(status.get("sensor_id", "RADAR"))
-    beam["sensor_name"] = (status.get("sensor_name") or "RADAR") + " BEAM"
-    return track_to_cot(beam, _RADAR_COT_TYPE, stale_s=max(rotation * 0.6, 1.0))
-
-
-def _radar_ticker(sender) -> None:
-    """What the layer adds for display, on its own clock: the rotating beam (computed from the radar's north marker and rotation period) and
-    the keepalive of a silent radar's site marker. The decoder publishes neither."""
-    period, last_keepalive = 1.0 / max(RADAR_BEAM_HZ, 0.1), 0.0
-    while True:
-        time.sleep(period)
-        try:
-            for status, azimuth, rotation in _radar_markers.beams():
-                xml = _radar_beam_cot(status, azimuth, rotation)
-                if xml:
-                    sender.send(xml)
-            if time.time() - last_keepalive >= 1.0:
-                last_keepalive = time.time()
-                for status in _radar_markers.due(RADAR_KEEPALIVE_S):
-                    xml = track_to_cot(status, _RADAR_COT_TYPE, stale_s=LAND_STALE_S * 2)
-                    if xml:
-                        sender.send(xml)
-        except Exception as exc:  # noqa: BLE001 — a display extra must never stop the layer
-            print("radar beam/keepalive error: {}".format(exc), flush=True)
-
-
-def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
-    """Handler for CAT-34 radar sensor status topics.
-    Stores status for AIR stat card enrichment and forwards a CoT radar-site marker. With `ticker` it also starts the layer's own clock for
-    the beam and the marker keepalive."""
-    if ticker:
-        threading.Thread(target=_radar_ticker, args=(sender,), name="radar-beam", daemon=True).start()
-
-    def handler(sample):
-        # CAT-34 status also ships in several views; consume the flat JSON only
-        # (bare-topic publishers have no view suffix — see make_handler).
-        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
-            return
-        try:
-            track = json.loads(bytes(sample.payload).decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            return
-        sac = track.get("sac"); sic = track.get("sic")
-        track = _radar_markers.update(track)          # online_since, speed/course of a moving site; beam timing kept for the ticker
-        if sac is not None and track.get("msg_type") in (None, "north_marker"):
-            with _radar_status_lock:
-                _radar_status["{}-{}".format(sac, sic if sic is not None else 0)] = track
-        if track.get("lat_deg") is None or track.get("lon_deg") is None:
-            return   # no site marker, ring or beam: the radar's position is withheld unless it is listed in integrations/radar/visibility.json
-        if track.get("msg_type") not in (None, "north_marker"):
-            return   # a sector crossing only re-synchronises the beam
-        # Full status: site marker with permanent 360° coverage ring
-        xml = track_to_cot(track, _RADAR_COT_TYPE, stale_s=LAND_STALE_S * 2)
-        if xml:
-            sender.send(xml)
-        if verbose:
-            print("CoT {} {}  psr={} ssr={} mds={}".format(
-                _RADAR_COT_TYPE, track.get("sensor_name", "RADAR"),
-                track.get("psr_status", "-"), track.get("ssr_status", "-"),
-                track.get("mds_status", "-")), flush=True)
-    return handler
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-# Every publisher on this fabric (the ASTERIX/SAPIENT/STANAG
-# bridges, etc.) is a plain zenoh.Publisher — none of them enable the
-# advanced-publisher cache/heartbeat side of this pattern, so periodic_queries
-# is the right recovery mode here, not heartbeat-driven miss detection (see
-# the goat "resilient subscriber" reference). max_age=300s covers every
-# _TOPIC_COT stale_s value except the 3600s weather-station one; a longer
-# window would mostly replay tracks the handlers' own staleness logic then
-# immediately discards, for no benefit against the actual failure this fixes
-# — a restart (this process gets SIGTERM'd on every supervisor/config-apply
-# cycle, confirmed live: 103 restarts in one gateway's uptime) dropping
-# whatever tracks were live at the moment it died, leaving WinTAK sparse
-# until fresh data trickles back in on its own.
-_TRACK_HISTORY = zenoh.ext.HistoryConfig(detect_late_publishers=True, max_age=300.0)
-_TRACK_RECOVERY = zenoh.ext.RecoveryConfig(periodic_queries=timedelta(seconds=10))
-
-
-def run(args):
-    hosts = [(h, args.port) for h in args.host]
-    tls = getattr(args, "tls", False)
-    if tls and not getattr(args, "ca", None):
-        raise SystemExit("--ca / TAK_CA is required when --tls is specified")
-    sender = TcpSender(hosts,
-                       tls=tls,
-                       certfile=getattr(args, "cert", None),
-                       keyfile=getattr(args, "key", None),
-                       cafile=getattr(args, "ca", None),
-                       server_name=getattr(args, "tls_server_name", None))
-    mode = "TLS mTLS" if tls else "TCP plaintext"
-    print("CoT → {} candidates: {} (TAK Server, first reachable wins)".format(
-        mode, ", ".join("{}:{}".format(h, p) for h, p in hosts)), flush=True)
-
-    session = zenoh.open(make_config())
-    _start_dr_thread(sender)
-    subs = []
-    twin_key = "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT)
-    subs.append(zenoh.ext.declare_advanced_subscriber(
-        session, twin_key, _twins.on_sample, history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
-    print("SUB {} → [duplicate suppression from track fusion]".format(twin_key), flush=True)
-    for suffix, (cot_type, stale_s) in _TOPIC_COT.items():
-        key = "{}/{}".format(TOPIC_ROOT, suffix)
-        fn = cot_type.__name__ if callable(cot_type) else str(cot_type)
-        subs.append(zenoh.ext.declare_advanced_subscriber(
-            session, key, make_handler(cot_type, sender, args.verbose, stale_s=stale_s),
-            history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
-        print("SUB {} → {} stale={}s".format(key, fn, stale_s), flush=True)
-
-    # Radar sensor site status (CAT-34) — updates _radar_status dict + renders CoT marker
-    # The source segment is a wildcard: a radar names itself by SAC/SIC, so its
-    # topic is only known once a record has been decoded.
-    radar_key = "{}/land/*/radar/neutral/radar/**".format(TOPIC_ROOT)
-    subs.append(zenoh.ext.declare_advanced_subscriber(
-        session, radar_key, make_radar_status_handler(sender, args.verbose),
-        history=_TRACK_HISTORY, recovery=_TRACK_RECOVERY, subscriber_detection=True))
-    print("SUB {} → [radar sensor sites]".format(radar_key), flush=True)
-
-    # The subscribers run on Zenoh's threads; this thread exists only to hold
-    # the process open. It used to do that by waking once a second to sleep
-    # again — 86400 no-op wakeups a day, and worse, nothing was watching for
-    # the signal that actually ends this process. Python's default SIGTERM
-    # disposition kills the interpreter with no traceback and no log line,
-    # which is why every one of these exits looked like an unexplained
-    # disappearance. Block until told to stop, and say who told us.
-    stop = threading.Event()
-
-    def _on_signal(signum, _frame):
-        print("shutting down on {}".format(signal.Signals(signum).name), flush=True)
-        stop.set()
-
-    for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        try:
-            signal.signal(_sig, _on_signal)
-        except (OSError, ValueError):
-            pass  # not the main thread, or the platform lacks this signal
-
-    print("Bridge running — Ctrl-C to stop", flush=True)
+def _track_stale_s(track: dict, default: float) -> float:
+    """A publisher may ask for a longer stale time for something it re-sends rarely (zones,
+    unit markers); anything not a number between 1 s and 1 h is ignored."""
     try:
-        stop.wait()
-    except KeyboardInterrupt:
-        print("shutting down on KeyboardInterrupt", flush=True)
-    finally:
-        for sub in subs:
-            sub.undeclare()
-        session.close()
-        sender.close()
+        wanted = float(track.get("stale_s"))
+    except (TypeError, ValueError):
+        return default
+    return wanted if math.isfinite(wanted) and 1 <= wanted <= 3600 else default
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Zenoh tracks → TAK Server / ATAK CoT bridge")
-    ap.add_argument("--host", action="append", default=None,
-                    help="TAK Server host — repeatable (e.g. --host <lan-ip> --host <netbird-ip>) "
-                         "to try multiple network paths; falls back to TAK_HOST/TAK_HOST_FALLBACK/"
-                         "TAK_HOST_TAILSCALE env or 127.0.0.1")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("TAK_PORT", "8089")),
-                    help="TAK Server port (default: 8089, the mTLS streaming port — the "
-                         "anonymous 8087 input is not distributed to 8089 subscribers)")
-    ap.add_argument("--tls", action="store_true",
-                    default=os.environ.get("TAK_TLS", "") == "1",
-                    help="Enable mutual TLS — Option B, port 8089 (requires --cert, --key, --ca)")
-    ap.add_argument("--cert", default=os.environ.get("TAK_CERT"),
-                    help="Client certificate PEM (mTLS Option B)")
-    ap.add_argument("--key", default=os.environ.get("TAK_KEY"),
-                    help="Client private key PEM (mTLS Option B)")
-    ap.add_argument("--ca", default=os.environ.get("TAK_CA"),
-                    help="CA certificate PEM (mTLS Option B)")
-    ap.add_argument("--tls-server-name", default=os.environ.get("TAK_TLS_SERVER_NAME"),
-                    help="DNS SAN expected in the TAK server certificate; defaults to the dial host")
-    ap.add_argument("--verbose", "-v", action="store_true",
-                    help="Print each CoT message sent")
-    args = ap.parse_args(argv)
-    if not args.host:
-        args.host = [
-            host
-            for host in (
-                os.environ.get("TAK_HOST", "").strip(),
-                os.environ.get("TAK_HOST_FALLBACK", "").strip(),
-                os.environ.get("TAK_HOST_TAILSCALE", "").strip(),
-            )
-            if host
-        ] or ["127.0.0.1"]
-    run(args)
-
-
-if __name__ == "__main__":
-    main()

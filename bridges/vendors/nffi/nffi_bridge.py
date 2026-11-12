@@ -8,24 +8,17 @@ two formats come in through the same connection code and the same framing; ffi_b
 two can run side by side against two servers. Which format a document is, is read from the frame, not from the bridge's name.
 
 ============================================================================
-WHAT IT CONNECTS TO (checked against a live SitaWare Headquarters 6.21)
+WHAT IT CONNECTS TO
 ============================================================================
-A SitaWare "NFFI and FFI Manager" IP1 Classic Server (Coalition Gateway, Servers) listens on the port its form asks for and writes its
-source layer as NFFI or FFI (its Payload Message setting), but only to a host that has a CONTRACT on the server (the server's "No
-contracts" link, Create New: the host name of this machine, a snapshot and a delta interval). A host without a contract is accepted and
-closed again without data. So: create the server, create the contract for the host this bridge runs on, and set NFFI_HOST and NFFI_PORT
-(or FFI_HOST and FFI_PORT) to the SitaWare machine and the server's port. The feed has no login or encryption.
+Any NFFI or FFI server that writes documents on a TCP port: each document behind a 16-byte header (see docs/references/nffi/NFFI.md; the
+first byte is the message type, 0x04 NFFI or 0x14 FFI, then 3 zero bytes, the time in epoch seconds (4 bytes, big-endian), 4 zero bytes,
+`01 00`, and the document length (2 bytes, big-endian)). A stream with no header (bare XML documents back to back) is also understood,
+by the closing tag of the root element. Some servers answer only a host they have a contract for; what a particular C2 system needs
+(the SitaWare IP1 Classic Server contract, its payload setting, the tested version) is described in that system's bridge
+(bridges/vendors/sitaware/sitaware_bridge.py). TLS is optional (the options below); it is unconfirmed against any server so far.
 
-Each document is written behind a 16-byte header (see docs/references/nffi/NFFI.md): the first byte is the message type (0x04 NFFI, 0x14
-FFI), then 3 zero bytes, the time in epoch seconds (4 bytes, big-endian), 4 zero bytes, `01 00`, and the document length (2 bytes,
-big-endian). A stream with no header (bare XML documents back to back) is still understood, by the closing tag of the root element, for
-a partner server that writes none. Unconfirmed: TLS on any such server (the options below are kept), and other server profiles (IP1,
-IP2, SIP3), which were not looked at.
-
-A SitaWare server whose source layer holds the force tracks this pod sent to SitaWare (the EFDI-TAK layer of nffi_layer.py and
-ffi_layer.py) sends them back: the decoders drop those (this pod's own source system EFDI-<namespace> with subsystem TAK, or a TAK id this pod published, see
-nffi.is_own_force_track; a partner pod's tracks are kept), but a layer of
-real force tracks is the better source layer.
+Tracks this pod itself sent out and the server sends back are dropped by the decoders (this pod's own source system
+EFDI-<namespace> with subsystem TAK, or a TAK id this pod published, see fusion.is_own_force_track; a partner pod's tracks are kept).
 
 ============================================================================
 CONFIGURATION (the FFI bridge reads the same names with FFI_ for NFFI_)
@@ -51,7 +44,10 @@ import ssl
 import time
 
 import zenoh
-from translator.fabric import TOPIC_ROOT, open_session
+from namespace_prefix import topic_root
+from protocols.vendors.random.gateway import open_session
+
+TOPIC_ROOT = topic_root()
 
 _READ_CHUNK = int(os.environ.get("NFFI_READ_CHUNK", "65536"))
 

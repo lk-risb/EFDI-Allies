@@ -1,6 +1,6 @@
 """SitaWare version profile: which defaults the SitaWare layers use for the version of SitaWare Headquarters they talk to.
 
-SITAWARE_VERSION is 6.21 (the default) or 6.22. A profile only sets the DEFAULT of a setting; any setting that is set itself (in the
+SITAWARE_VERSION is 6.21 (the default) or 6.22. (The generic NFFI/FFI layers do not read it: they take NFFI_LAYER_VERSION 1.3 and FFI_LAYER_SYMBOL_STANDARD APP-6(B) by default on both versions.) A profile only sets the DEFAULT of a setting; any setting that is set itself (in the
 WebUI or the .env) wins, so versions can be mixed and matched.
 
 6.21 is measured on a live SitaWare Headquarters 6.21 (docs/references/nffi/NFFI.md): NFFI 1.3, the letter symbol only (it drew the numeric

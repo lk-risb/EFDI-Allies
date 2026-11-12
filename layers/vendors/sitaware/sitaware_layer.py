@@ -7,7 +7,8 @@ modifiers, extended data) and serves them as one NVG document over HTTP(S).
 This is the C2 EGRESS for SitaWare: a _layer writes out to a C2 system. That
 SitaWare initiates the transfer — HQ 6.22 polls this endpoint via an "NVG
 Import Subscription" — is a property of the transport, not of the direction the
-data travels. Ingest from SitaWare belongs in bridges/nvg_bridge.py.
+data travels. Ingest from SitaWare's REST API belongs in bridges/vendors/sitaware/sitaware_bridge.py;
+there is no separate NVG-XML ingest bridge — one dialect in, one dialect out.
 
 Required configuration:
 
@@ -25,46 +26,36 @@ isolated lab-only HTTP connection:
 The SitaWare subscription URL is then https://<efdi-host>:8088/nvg.
 """
 
-import argparse
-import base64
 import hashlib
-import hmac
-import json
 import math
 import os
 import re
-import ssl
 import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import zenoh
 from defusedxml import ElementTree as SafeET
 from defusedxml.common import DefusedXmlException
-from layers import nffi_layer, radar_marker, sitaware_profile
-from layers.tak_layer import (
-    TwinSuppressions,
+from layers.vendors.tak.tak_layer import (
     _build_remarks,
+    _shown_source,
     _callsign as _cot_callsign,
     _course,
     _is_adsb_surface_vehicle,
-    _is_unfused_sensor_track,
     _speed_ms,
     _uid as _cot_uid,
 )
 from namespace_prefix import topic_root
-from protocols.vendors.random.sapient_fallback import SapientFallback
-from zenoh_auth import apply_zenoh_auth
+from protocols.vendors.random import edge_raw
+from layers.vendors.sitaware import sitaware_profile
+from layers.vendors.tak import radar_marker
+from protocols.vendors.random import ground_unit
+from protocols.vendors.random.airframe import is_rotorcraft, military_role
 
-ORG    = os.environ.get("PARTNER_NAMESPACE", "")
 TOPIC_ROOT = topic_root()
-HERE   = os.path.dirname(os.path.abspath(__file__))
-_CERT_DIR = os.environ.get("EFDI_CERT_DIR", HERE)
-_ENDPOINT = os.environ.get("ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448")
 
 NVG_NS      = "https://tide.act.nato.int/schemas/2012/10/nvg"
 NVG_VERSION = "2.0.2"
@@ -84,16 +75,26 @@ ZENOH_RETRY_S = 5
 # the actual data (SAPIENT classification, IFF, an explicit source
 # affiliation field) via the dedicated topic entries, not from nationality.
 # ** matches zero-or-more Zenoh path segments.
+def _wing(sidc: str, military: bool = False):
+    """The SIDC of an aircraft, rotary wing (H) instead of fixed wing (F) when its aircraft_type is a helicopter and, for a
+    military aircraft, its role (C cargo, F fighter, K tanker ...) when the type has one."""
+    def resolve(track: dict) -> str:
+        kind = track.get("aircraft_type")
+        wing = "H" if is_rotorcraft(kind) else "F"
+        return sidc[:5] + wing + (military_role(kind) if military and military_role(kind) else sidc[6]) + sidc[7:]
+    return resolve
+
+
 def _civil_air_sidc(track: dict) -> str:
     if _is_adsb_surface_vehicle(track):
         return "SNGPEV----*****"
-    return "SNAPCF----*****"
+    return _wing("SNAPCF----*****")(track)
 
 
 def _military_air_sidc(track: dict) -> str:
     if _is_adsb_surface_vehicle(track):
         return "SNGPEV----*****"
-    return "SNAPMF----*****"
+    return _wing("SNAPMF----*****", True)(track)
 
 
 def _civil_sea_sidc(track: dict) -> str:
@@ -111,8 +112,10 @@ def _unknown_air_sidc(track: dict) -> str:
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "SUAPMFQ---*****"
     if track.get("icao24"):
-        return _civil_air_sidc(track)           # same civil treatment as tak_layer
-    return "SUAP------*****"        # no ICAO address, no class: plain unknown air track, not military fixed wing; same rule as EFDI-Core
+        return _civil_air_sidc(track)           # same aircraft dangausakis reports as civil; see tak_layer
+    # No transponder identity and no class: a plain unknown air track. Not "military fixed wing" -- nothing in the source says that,
+    # and an aircraft whose transponder is off is exactly an unidentified one.
+    return "SUAP------*****"
 
 
 def _resolve_sidc(resolver, track: dict) -> str:
@@ -121,7 +124,27 @@ def _resolve_sidc(resolver, track: dict) -> str:
 
 # Views carrying the same object in a non-JSON encoding. Anything else,
 # including a bare topic with no view suffix, is the flat JSON payload.
-_NON_JSON_VIEWS = frozenset({"sapient", "proto", "raw"})
+_NON_JSON_VIEWS = frozenset({"sapient", "proto", "raw", "asterix"})
+
+# The NVG scheme tag of the APP-6D dismounted-individual symbols of TAK clients. SitaWare 6.21 drew "app6d:" as a "?", so it is off until a
+# scheme it draws is found: set SITAWARE_TAK_INDIVIDUAL_SCHEME (candidates to measure on 6.22: app06, 2525d) to send the 20-digit SIDC under that tag; empty
+# draws a TAK client as a unit frame with the Team/Crew echelon.
+_INDIVIDUAL_SCHEME = sitaware_profile.setting("SITAWARE_TAK_INDIVIDUAL_SCHEME").lower()
+
+
+def _friendly_unit_sidc(track: dict) -> str:
+    """NFFI units keep the unspecified frame. A TAK client is drawn as the APP-6D dismounted individual (a person icon) with the entity of
+    its role (medic, RTO, sniper, forward observer) or type. Any other TAK marker is a unit frame with the Team/Crew echelon (A) and the
+    function of its type when ground_unit knows one."""
+    if _INDIVIDUAL_SCHEME and track.get("_ingress") == "tak_server" and ground_unit.is_tak_client(track):
+        # a TAK client (it reports its device) is one person: the APP-6D dismounted individual, numeric SIDC
+        return ground_unit.tak_individual_sidc(track.get("cot_type"), track.get("tak_role"))
+    if track.get("_ingress") == "tak_server":
+        fallback = "UCI---" if ground_unit.is_tak_client(track) else "U-----"       # a user is infantry (as in the NFFI feed), a marker is a plain unit
+        return "SFGP{}*{}***".format(ground_unit.tak_function(track.get("cot_type"), track.get("tak_role")) or fallback,
+                                     ground_unit.ECHELON_TEAM)
+    return "SFGPU-----*****"
+
 
 def _ground_unit_sidc(affiliation: str):
     """SIDC resolver for a ground unit. Bare "unit" (SxGPU-----) is an empty frame in SitaWare, while
@@ -130,6 +153,9 @@ def _ground_unit_sidc(affiliation: str):
     it is, the specific MIL-STD-2525B function: infantry UCI, mechanized infantry UCIZ, armor UCA,
     field artillery UCF, reconnaissance UCR."""
     def resolve(track: dict) -> str:
+        size = ground_unit.ECHELON.get(str(track.get("echelon") or ""), "*")
+        if track.get("arm") in ground_unit.FUNCTION:        # the bridge knows the arm: no guessing from the name
+            return "S{}GP{}*{}***".format(affiliation, ground_unit.FUNCTION[track["arm"]], size)
         name = " ".join(str(track.get(key) or "") for key in ("callsign", "label", "name")).lower()
         if "motor rifle" in name or "mechanized" in name or "mechanised" in name:
             function = "UCIZ--"
@@ -143,21 +169,24 @@ def _ground_unit_sidc(affiliation: str):
             function = "UCI---"
         else:
             function = "UC----"
-        return "S{}GP{}*****".format(affiliation, function)
+        return "S{}GP{}*{}***".format(affiliation, function, size)
     return resolve
 
 
 _TOPIC_SIDC = {
     "air/**/civ/aircraft/**":        _civil_air_sidc,
     "air/**/mil/aircraft/**":        _military_air_sidc,
-    "air/**/friendly/aircraft/**":   "SFAPMF----*****",
+    "air/**/friendly/aircraft/**":   _wing("SFAPMF----*****", True),
     "air/**/friendly/uav/**":        "SFAPMFQ---*****",
-    "air/**/hostile/aircraft/**":    "SHAPMF----*****",
+    "air/**/hostile/aircraft/**":    _wing("SHAPMF----*****", True),
     # Mirrors friendly/uav. Without it a hostile UAV reached TAK but was dropped
     # from the NVG feed entirely, so the two C2 systems disagreed on whether the
     # track existed at all.
     "air/**/hostile/uav/**":         "SHAPMFQ---*****",
-    "air/**/neutral/aircraft/**":    "SNAPMF----*****",
+    "air/**/hostile/missile/**":     "SHAPWM----*****",   # NEPTUN missiles
+    "air/**/hostile/bomb/**":        "SHAPWB----*****",   # NEPTUN guided (glide) bombs
+    "air/**/trail/**":               "SHAP------*****",   # threat paths: only the line is drawn, see track_to_nvg_item
+    "air/**/neutral/aircraft/**":    _wing("SNAPMF----*****", True),
     "air/**/unknown/**":             _unknown_air_sidc,
     # Equipment/Vehicle/Civilian — NOT "UCV", which is Unit/Combat/Aviation and
     # renders every civilian car as a rotary-wing aviation unit. Matches the
@@ -165,9 +194,10 @@ _TOPIC_SIDC = {
     "land/**/civ/vehicle/**":        "SFGPEVC---*****",  # Friendly Civilian Vehicle
     "land/**/neutral/station/**":    "SNGPES----*****",  # Neutral Ground Sensor (HQ-supported)
     "land/**/neutral/sensor/**":     "SNGPES----*****",  # Neutral Ground Sensor
-    "land/**/neutral/radar/**":      "SNGPESR---*****",  # Neutral Ground Radar
-    "land/**/friendly/unit/**":      "SFGPU-----*****",  # Friendly Ground Unit (NFFI)
-    "land/**/hostile/unit/**":       _ground_unit_sidc("H"),   # combat unit, function from its name
+    "land/**/neutral/radar/**":      "SNGPESR---*****",  # Neutral Ground Radar: a civil radar site
+    "land/**/friendly/radar/**":     "SFGPESR---*****",  # Friendly Ground Radar: our own military radar sites (VERA-NG, Giraffe, AARTOS)
+    "land/**/friendly/unit/**":      _friendly_unit_sidc,  # Friendly Ground Unit (NFFI); a TAK user by its role and type
+    "land/**/hostile/unit/**":       _ground_unit_sidc("H"),   # DeepState units etc.: combat unit, function from its name
     "land/**/neutral/unit/**":       "SNGPU-----*****",
     "land/**/unknown/unit/**":       _ground_unit_sidc("U"),
     # NFFI's friendly/unit entity, routed off "land" by its unitSymbol SIDC's
@@ -177,13 +207,19 @@ _TOPIC_SIDC = {
     # exist), so the function ID (positions 5-10) stays unspecified dashes
     # instead of a fabricated "unit" letter, same convention already used for
     # the dimension-only space/satellite entries below.
-    "air/**/friendly/unit/**":       "SFAP------*****",
+    "air/**/friendly/unit/**":       lambda t: "SFAPMFQ---*****" if _unknown_air_sidc(t) == "SUAPMFQ---*****" else "SFAP------*****",
     "sea/**/friendly/unit/**":       "SFSP------*****",  # covers subsurface too — see nffi.py's S/U -> "sea" note
     "space/**/friendly/unit/**":     "SFPP------*****",
     "land/**/unknown/vehicle/**":    "SUGPEV----*****",
     "land/**/unknown/person/**":     "SUGPUCI---*****",
     "land/**/unknown/sensor/**":     "SUGPES----*****",
     "land/**/neutral/zone/**":       "SNGPES----*****",
+    # a strike (dronestrikemap_bridge.py, geoconfirmed_bridge.py), side = the striker: Stability Operations (coding scheme O),
+    # Violent Activities, Explosion (2525C list; SitaWare drew the former S?GPIE---- as an unknown "?")
+    "land/**/hostile/incident/**":   "OHVPE-----*****",
+    "land/**/friendly/incident/**":  "OFVPE-----*****",
+    "land/**/neutral/incident/**":   "ONVPE-----*****",  # geoconfirmed_bridge.py: civilian and neutral events
+    "land/**/unknown/incident/**":   "OUVPE-----*****",
     "land/**/neutral/alert/**":      "SNGPES----*****",
     "sea/**/civ/vessel/**":          _civil_sea_sidc,
     "sea/**/mil/vessel/**":          "SNSPXF----*****",  # Neutral Sea Surface (military)
@@ -207,35 +243,22 @@ _TOPIC_SIDC = {
 # Zenoh config
 # ---------------------------------------------------------------------------
 
-def make_config() -> "zenoh.Config":
-    conf = zenoh.Config()
-    conf.insert_json5("mode", '"client"')
-    conf.insert_json5("connect/endpoints", json.dumps([_ENDPOINT]))
-    apply_zenoh_auth(conf)
-    if _ENDPOINT.startswith("tls"):
-        conf.insert_json5("transport/link/tls", json.dumps({
-        "root_ca_certificate": os.path.join(_CERT_DIR, "efdi-ca-root.pem"),
-        "connect_certificate": os.path.join(_CERT_DIR, ORG + "-cert.pem"),
-        "connect_private_key": os.path.join(_CERT_DIR, ORG + "-key.pem"),
-        "enable_mtls": True,
-        "verify_name_on_connect": True,
-    }))
-    return conf
-
-
-# ---------------------------------------------------------------------------
-# NVG XML builders
-# ---------------------------------------------------------------------------
-
 def _uid(track: dict) -> str:
     return _cot_uid(track)
 
 
 def _callsign(track: dict, uid: str) -> str:
-    return _cot_callsign(track, uid)
+    """The label of a marker; a TAK user's carries its team, "Alpha (Cyan)", since SitaWare has no team colours."""
+    name = _cot_callsign(track, uid)
+    if track.get("_ingress") == "tak_server" and track.get("tak_team"):
+        return "{} ({})".format(name, track["tak_team"])
+    return name
 
 
 def _cot_type_for_sidc(sidc: str) -> str:
+    if sidc.isdigit():                      # APP-6D: affiliation at index 3, symbol set at 4-5
+        return "a-{}-{}".format({"2": "f", "3": "f", "4": "n", "5": "h", "6": "h"}.get(sidc[3:4], "u"),
+                                {"01": "A", "05": "P", "30": "S"}.get(sidc[4:6], "G"))
     affiliation = {"F": "f", "H": "h", "N": "n", "U": "u"}.get(sidc[1:2], "u")
     dimension = sidc[2:3] if sidc[2:3] in {"A", "G", "S", "P"} else "G"
     return "a-{}-{}".format(affiliation, dimension)
@@ -639,6 +662,8 @@ def _nvg_modifiers(track: dict, label: str) -> str:
         ("SQ", "squawk"),
     ):
         value = _nvg_text(track.get(key), 48)
+        if value and key == "_src":
+            value = _shown_source(value)
         if value:
             identity.append("{} {}".format(field_label, value))
 
@@ -698,10 +723,10 @@ def _nvg_modifiers(track: dict, label: str) -> str:
 
 # NVG shape style (a CSS-like `style` attribute on polygon/polyline/circle). Without it SitaWare
 # draws every zone in its default style, which is barely visible, while TAK gets coloured outlines
-# and 30% fills. Mirrors tak_layer's zone / wash / country / trail styles. Set
+# and 20% red fills. Mirrors tak_layer's zone / wash / country / trail styles. Set
 # NVG_SHAPE_STYLE_ENABLE=0 if an HQ release rejects the attribute.
 _NVG_COLORS = {"red": "#FF2020", "orange": "#FF8C00", "yellow": "#FFD000", "blue": "#004990", "white": "#FFFFFF"}
-# Fill opacity rises with the level, as in EFDI: lowest (white) 10%, yellow and orange 15%, red 20%.
+# Fill opacity rises with the level, as in tak_layer: lowest (white) 10%, yellow and orange 15%, red 20%.
 _NVG_FILL_OPACITY = {"white": "0.1", "yellow": "0.15", "orange": "0.15", "red": "0.2"}
 
 
@@ -716,6 +741,8 @@ def _nvg_shape_style(track: dict) -> str | None:
     kind = track.get("shape_style")
     if kind == "trail":
         return "stroke:{};stroke-opacity:0.8;stroke-width:2;fill:none".format(color)
+    if kind == "border":
+        return "stroke:{};stroke-opacity:1;stroke-width:{};fill:none".format(color, 4 if level == "red" else 3)
     if kind == "wash":
         return "stroke:{};stroke-opacity:0.33;stroke-width:1;fill:{};fill-opacity:{}".format(
             color, color, opacity)
@@ -763,7 +790,7 @@ def track_to_nvg_item(
 
     point_attrs = {
         "uri":    "urn:efdi:" + urllib.parse.quote(uid, safe="-._~"),
-        "symbol": symbol_scheme + ":" + sidc,
+        "symbol": ((_INDIVIDUAL_SCHEME or "app06") if sidc.isdigit() else symbol_scheme) + ":" + sidc,   # a 20-digit SIDC is APP-6D
         "label":  label,
         "modifiers": _nvg_modifiers(track, label),
         "x":      str(round(lon, 6)),
@@ -900,6 +927,7 @@ RADAR_STALE_S = radar_marker.SILENT_HOLD_S     # RADAR_SILENT_HOLD_S, 10 min by 
 _TOPIC_STALE_S = {
     "env/weather/station/**": 7200.0,
     "land/**/neutral/radar/**": RADAR_STALE_S,
+    "land/**/friendly/radar/**": RADAR_STALE_S,
 }
 _HQ_SYMBOL_SCHEME = "2525b"
 _ACCESS_LOG_INTERVAL_S = 60.0
@@ -907,6 +935,7 @@ _ACCESS_LOG_INTERVAL_S = 60.0
 
 def _env_true(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
 
 
 _radar_markers = radar_marker.RadarMarkers()   # beam timing of the radars on the fabric (north marker, rotation period)
@@ -943,6 +972,8 @@ def _beam_elements(shown_uids: set, now: float | None = None) -> list:
 class NVGFeedCache:
     """Thread-safe, size-bounded snapshot of recently received NVG items."""
 
+    observe = staticmethod(lambda name, value: None)   # the bridge points this at its latency reporter
+
     def __init__(
         self,
         stale_s: float,
@@ -960,6 +991,7 @@ class NVGFeedCache:
         self._wall_clock = wall_clock
         self._lock = threading.Lock()
         self._items: dict[str, tuple[str, float, float]] = {}
+        self._raw: dict[str, tuple[str, bytes, float, float]] = {}      # feed name -> (source, the document exactly as the edge sent it, seen at, stale_s)
 
     def upsert(self, track: dict, sidc: str, stale_s: float | None = None) -> str | None:
         item_stale_s = self._stale_s if stale_s is None else stale_s
@@ -982,6 +1014,43 @@ class NVGFeedCache:
             self._items[uid] = (xml, now, item_stale_s)
         return uid
 
+    def upsert_raw(self, source: str, items: list[tuple[str, str]], stale_s: float | None = None) -> int:
+        """Items of a raw NVG document from an edge router (already checked by edge_raw.parse_nvg), keyed by source and item uri."""
+        item_stale_s = self._stale_s if stale_s is None else stale_s
+        now = self._clock()
+        with self._lock:
+            for key, xml in items:
+                uid = "edge:{}:{}".format(source, key)
+                if uid not in self._items and len(self._items) >= self._max_tracks:
+                    oldest_uid = min(self._items, key=lambda k: self._items[k][1])
+                    del self._items[oldest_uid]
+                self._items[uid] = (xml, now, item_stale_s)
+        return len(items)
+
+    def set_raw(self, source: str, document: bytes, stale_s: float | None = None) -> str:
+        """Keep the latest NVG document of an edge router exactly as received (already checked by edge_raw.check_nvg); it is served unchanged on its own path
+        (`<feed>/edge/<name>`), next to the merged feed, so a subscriber that must not lose anything can take the sender's own document. Returns its feed name."""
+        name = edge_raw.feed_name(source)
+        with self._lock:
+            owner = self._raw.get(name)
+            if owner is not None and owner[0] != source:                 # two edges with the same last name: the second gets a suffix, nobody is overwritten
+                name = "{}-{}".format(name[:57], hashlib.sha1(source.encode()).hexdigest()[:6])
+            self._raw[name] = (source, bytes(document), self._clock(), self._stale_s if stale_s is None else stale_s)
+        return name
+
+    def raw_document(self, name: str) -> bytes | None:
+        now = self._clock()
+        with self._lock:
+            for key in [k for k, (_, _, seen, stale) in self._raw.items() if now - seen > stale]:
+                del self._raw[key]
+            entry = self._raw.get(name)
+        return None if entry is None else entry[1]
+
+    def raw_names(self) -> list[str]:
+        self.raw_document("")                                            # drops the expired ones
+        with self._lock:
+            return sorted(self._raw)
+
     def remove(self, track: dict) -> str:
         uid = _uid(track)
         with self._lock:
@@ -997,7 +1066,26 @@ class NVGFeedCache:
             ]
             for uid in expired:
                 del self._items[uid]
-            return sorted((uid, xml) for uid, (xml, _, _) in self._items.items())
+            ages = sorted(now - seen_at for _, seen_at, _ in self._items.values())
+            if ages:
+                # How old the items are when SitaWare fetches them: the median is the wait a typical marker had in this feed, the maximum the longest.
+                self.observe("feed-item-age-median", ages[len(ages) // 2])
+                self.observe("feed-item-age-max", ages[-1])
+            # SitaWare draws in document order, the last item on top. Items stay in uid order except the country outlines: a partner's
+            # (blue) goes after the rest and an aggressor's (red) last, so a shared edge shows the red line (2026-11-12).
+            def draw_rank(entry):
+                uid, xml = entry
+                if "DA-BORDER-" not in uid:
+                    return 0
+                return 2 if "stroke:#FF2020" in xml else 1
+            return sorted(sorted((uid, xml) for uid, (xml, _, _) in self._items.items()), key=draw_rank)
+
+    @staticmethod
+    def empty_document() -> bytes:
+        """A valid NVG document with no objects: what a standing-by gateway answers, so a SitaWare that subscribes to the feed of every gateway
+        shows each object once (from the gateway that feeds now) and clears it from the others."""
+        ET.register_namespace("", NVG_NS)
+        return b'<?xml version="1.0" encoding="UTF-8"?>' + ET.tostring(ET.Element("{%s}nvg" % NVG_NS, {"version": NVG_VERSION}), encoding="utf-8")
 
     def document(self) -> tuple[bytes, int]:
         snapshot = self._snapshot()
@@ -1023,387 +1111,19 @@ class NVGFeedCache:
         return body, count
 
 
-def basic_authorized(header: str | None, username: str, password: str) -> bool:
-    if not header or not username or not password:
-        return False
-    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
-    expected = "Basic " + token
-    return hmac.compare_digest(header, expected)
-
-
-class NVGFeedServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(
-        self,
-        address: tuple[str, int],
-        cache: NVGFeedCache,
-        feed_path: str,
-        username: str,
-        password: str,
-        allow_anonymous: bool,
-        verbose: bool,
-    ) -> None:
-        self.cache = cache
-        self.feed_path = feed_path
-        self.username = username
-        self.password = password
-        self.allow_anonymous = allow_anonymous
-        self.verbose = verbose
-        self._request_lock = threading.Lock()
-        self._successful_requests = 0
-        self._unauthorized_requests = 0
-        self._last_successful_request: float | None = None
-        self._last_unauthorized_request: float | None = None
-        self._last_access_log = {"successful": 0.0, "unauthorized": 0.0}
-        super().__init__(address, NVGFeedHandler)
-
-    @staticmethod
-    def _timestamp(value: float | None) -> str | None:
-        if value is None:
-            return None
-        return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds").replace(
-            "+00:00", "Z"
-        )
-
-    def record_feed_request(self, authorized: bool) -> bool:
-        """Record one feed request and return whether it should be logged."""
-        now = time.time()
-        monotonic_now = time.monotonic()
-        outcome = "successful" if authorized else "unauthorized"
-        with self._request_lock:
-            if authorized:
-                self._successful_requests += 1
-                self._last_successful_request = now
-                count = self._successful_requests
-            else:
-                self._unauthorized_requests += 1
-                self._last_unauthorized_request = now
-                count = self._unauthorized_requests
-            should_log = (
-                count == 1
-                or monotonic_now - self._last_access_log[outcome] >= _ACCESS_LOG_INTERVAL_S
-            )
-            if should_log:
-                self._last_access_log[outcome] = monotonic_now
-            return should_log
-
-    def request_stats(self) -> dict[str, int | float | str | None]:
-        now = time.time()
-        with self._request_lock:
-            last_success = self._last_successful_request
-            return {
-                "successful_requests": self._successful_requests,
-                "unauthorized_requests": self._unauthorized_requests,
-                "last_successful_request": self._timestamp(last_success),
-                "last_unauthorized_request": self._timestamp(
-                    self._last_unauthorized_request
-                ),
-                "seconds_since_last_success": (
-                    round(max(0.0, now - last_success), 1)
-                    if last_success is not None
-                    else None
-                ),
-            }
-
-
-class NVGFeedHandler(BaseHTTPRequestHandler):
-    server: NVGFeedServer
-    server_version = "EFDI-NVG/1.0"
-    sys_version = ""
-
-    def _authorized(self) -> bool:
-        return self.server.allow_anonymous or basic_authorized(
-            self.headers.get("Authorization"),
-            self.server.username,
-            self.server.password,
-        )
-
-    def _headers(self, status: int, content_type: str, length: int) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(length))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-
-    def _reject_unauthorized(self) -> None:
-        body = b"Authentication required\n"
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="EFDI NVG feed", charset="UTF-8"')
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-
-    def _route(self, include_body: bool) -> None:
-        path = urllib.parse.urlsplit(self.path).path
-        if path not in {self.server.feed_path, "/healthz"}:
-            body = b"Not found\n"
-            self._headers(404, "text/plain; charset=utf-8", len(body))
-            if include_body:
-                self.wfile.write(body)
-            return
-        authorized = self._authorized()
-        if not authorized:
-            if path == self.server.feed_path and self.server.record_feed_request(False):
-                print(
-                    "NVG feed rejected unauthorized request from {}".format(
-                        self.client_address[0]
-                    ),
-                    flush=True,
-                )
-            self._reject_unauthorized()
-            return
-
-        if path == "/healthz":
-            _, count = self.server.cache.document()
-            body = json.dumps(
-                {
-                    "status": "ok",
-                    "tracks": count,
-                    "feed_requests": self.server.request_stats(),
-                },
-                separators=(",", ":"),
-            ).encode()
-            content_type = "application/json; charset=utf-8"
-        else:
-            body, count = self.server.cache.document()
-            if self.server.record_feed_request(True):
-                print(
-                    "NVG feed served {} tracks to {}".format(
-                        count, self.client_address[0]
-                    ),
-                    flush=True,
-                )
-            content_type = "application/xml; charset=utf-8"
-        etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("ETag", etag)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        if include_body:
-            self.wfile.write(body)
-
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self._route(include_body=True)
-
-    def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        self._route(include_body=False)
-
-    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        body = b"Method not allowed\n"
-        self.send_response(405)
-        self.send_header("Allow", "GET, HEAD")
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, fmt: str, *args) -> None:
-        if self.server.verbose:
-            print("NVG HTTP {} - {}".format(self.client_address[0], fmt % args), flush=True)
-
-
-_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
-
-
-# Two ways to put a TAK user into SitaWare force tracking: NFFI (nffi_layer.py), which SitaWare 6.21 accepts, and this NVG feed, for a
-# SitaWare that draws more. SITAWARE_TAK_USERS_NVG=true|false chooses whether this feed draws the TAK users; unset, it draws them unless
-# the NFFI or FFI feed is configured (NFFI_LAYER_* or FFI_LAYER_CONNECT / FFI_LAYER_PORT), so a user is not drawn twice.
+# Two ways to put a TAK user into SitaWare force tracking. NFFI (nffi_layer.py) is the one SitaWare 6.21 accepts: it draws the user from
+# a 15-character letter SIDC. The NVG feed here can carry the APP-6D dismounted individual (SITAWARE_TAK_INDIVIDUAL_SCHEME) for a
+# SitaWare that draws it, 6.22 or later perhaps. SITAWARE_TAK_USERS_NVG=true|false chooses whether this feed draws the TAK users; unset,
+# it draws them unless the NFFI or FFI feed is configured (NFFI_LAYER_* or FFI_LAYER_CONNECT / FFI_LAYER_PORT), so a user is not drawn twice.
 _NFFI_ON = any(os.environ.get(key, "").strip() for key in ("NFFI_LAYER_CONNECT", "NFFI_LAYER_PORT", "FFI_LAYER_CONNECT", "FFI_LAYER_PORT"))
 _TAK_USERS_NVG = (sitaware_profile.setting("SITAWARE_TAK_USERS_NVG").lower() in ("1", "true", "yes", "on")
                   if sitaware_profile.setting("SITAWARE_TAK_USERS_NVG") else not _NFFI_ON)
 
 
 def _left_out_of_nvg(track: dict) -> bool:
-    """A TAK client (nffi_layer.is_tak_client) when the NVG
+    """A TAK client (ground_unit.is_tak_client, the same test as the NFFI and FFI layers) when the NVG
     feed is not to draw the TAK users."""
     return (not _TAK_USERS_NVG and track.get("_ingress") == "tak_server"
-            and nffi_layer.is_tak_client(track))
+            and ground_unit.is_tak_client(track))
 
 
-def make_handler(
-    sidc,
-    cache: NVGFeedCache,
-    verbose: bool,
-    stale_s: float | None = None,
-):
-    def handler(sample) -> None:
-        try:
-            payload = bytes(sample.payload)
-            if len(payload) > MAX_ZENOH_PAYLOAD:
-                raise ValueError("payload exceeds 1 MB")
-            track = json.loads(payload.decode("utf-8"))
-            if not isinstance(track, dict):
-                raise ValueError("track payload is not an object")
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-            if verbose:
-                print("NVG feed ignored invalid Zenoh sample: {}".format(exc), flush=True)
-            return
-        # SitaWare-originated objects remain on Zenoh and are forwarded to TAK,
-        # but must not be written straight back into the same SitaWare import
-        # subscription. The matching ingress bridge preserves the raw export.
-        if track.get("_ingress") == "sitaware_nvg":
-            return
-        if track.get("_src") in ("nffi", "ffi"):
-            return                                  # SitaWare's own force tracks, read back by nffi/ffi-bridge: not exported to it again
-        if _left_out_of_nvg(track):
-            cache.remove(track)
-            return
-        if track.get("sensor_type") == "radar" and track.get("sac") is not None:
-            track = _radar_markers.update(track)    # beam timing for the feed; online_since and a moving site's speed/course for the marker
-            if track.get("msg_type") not in (None, "north_marker"):
-                return                              # a sector crossing only re-synchronises the beam
-        if _is_unfused_sensor_track(track, str(sample.key_expr)):
-            return
-        if track.get("_delete"):
-            uid = cache.remove(track)
-            if verbose:
-                print("NVG feed removed {}".format(uid), flush=True)
-            return
-        if _twins.is_suppressed(track):
-            cache.remove(track)                     # the same aircraft is already shown from its ICAO key
-            return
-        uid = cache.upsert(
-            track,
-            _resolve_sidc(sidc, track),
-            stale_s=stale_s if stale_s is not None else STALE_S,
-        )
-        if verbose and uid:
-            print("NVG feed cached {}".format(uid), flush=True)
-
-    return SapientFallback(handler)
-
-
-def _validate_args(args, password: str) -> None:
-    if not args.path.startswith("/") or "?" in args.path or "#" in args.path:
-        raise SystemExit("SITAWARE_HQ_NVG_PATH must be an absolute path without query/fragment")
-    if not (1 <= args.port <= 65535):
-        raise SystemExit("SITAWARE_HQ_NVG_PORT must be between 1 and 65535")
-    if bool(args.tls_cert) != bool(args.tls_key):
-        raise SystemExit("Set both SITAWARE_HQ_NVG_TLS_CERT and SITAWARE_HQ_NVG_TLS_KEY")
-    if not args.allow_anonymous and (not args.user or not password):
-        raise SystemExit(
-            "Set SITAWARE_HQ_NVG_USER and SITAWARE_HQ_NVG_PASS, or explicitly "
-            "set SITAWARE_HQ_NVG_ALLOW_ANONYMOUS=1"
-        )
-    non_loopback = args.bind not in {"127.0.0.1", "::1", "localhost"}
-    if non_loopback and not args.tls_cert and not args.allow_insecure_http:
-        raise SystemExit(
-            "Refusing a non-loopback plain-HTTP feed. Configure TLS, or explicitly "
-            "set SITAWARE_HQ_NVG_ALLOW_INSECURE_HTTP=1 for an isolated lab network."
-        )
-
-
-def run(args) -> None:
-    password = os.environ.get("SITAWARE_HQ_NVG_PASS", "")
-    _validate_args(args, password)
-
-    cache = NVGFeedCache(args.stale_s, args.max_tracks)
-    server = NVGFeedServer(
-        (args.bind, args.port),
-        cache,
-        args.path,
-        args.user,
-        password,
-        args.allow_anonymous,
-        args.verbose,
-    )
-    scheme = "http"
-    if args.tls_cert:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(args.tls_cert, args.tls_key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        scheme = "https"
-
-    session = zenoh.open(make_config())
-    subscribers = []
-    try:
-        subscribers.append(session.declare_subscriber(
-            "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT), _twins.on_sample))
-        for suffix, sidc in _TOPIC_SIDC.items():
-            key = "{}/{}".format(TOPIC_ROOT, suffix)
-            item_stale_s = max(args.stale_s, _TOPIC_STALE_S.get(suffix, args.stale_s))
-            subscribers.append(
-                session.declare_subscriber(
-                    key,
-                    make_handler(sidc, cache, args.verbose, stale_s=item_stale_s),
-                )
-            )
-            print(
-                "SUB {} -> SIDC {}".format(
-                    key, getattr(sidc, "__name__", sidc)
-                ),
-                flush=True,
-            )
-
-        print(
-            "SitaWare HQ NVG feed listening on {}://{}:{}{} (stale={}s, max={})".format(
-                scheme, args.bind, args.port, args.path, args.stale_s, args.max_tracks
-            ),
-            flush=True,
-        )
-        if scheme == "http" and args.user:
-            print(
-                "WARNING: Basic Auth is being sent over plain HTTP. Use only on an "
-                "isolated lab network and migrate the feed to HTTPS.",
-                flush=True,
-            )
-        server.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.shutdown()
-        server.server_close()
-        for subscriber in subscribers:
-            subscriber.undeclare()
-        session.close()
-
-
-def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="Zenoh tracks -> SitaWare HQ NVG pull feed")
-    parser.add_argument("--bind", default=os.environ.get("SITAWARE_HQ_NVG_BIND", "127.0.0.1"))
-    parser.add_argument(
-        "--port", type=int, default=int(os.environ.get("SITAWARE_HQ_NVG_PORT", "8088"))
-    )
-    parser.add_argument("--path", default=os.environ.get("SITAWARE_HQ_NVG_PATH", "/nvg"))
-    parser.add_argument("--user", default=os.environ.get("SITAWARE_HQ_NVG_USER", ""))
-    parser.add_argument(
-        "--tls-cert", default=os.environ.get("SITAWARE_HQ_NVG_TLS_CERT", "")
-    )
-    parser.add_argument("--tls-key", default=os.environ.get("SITAWARE_HQ_NVG_TLS_KEY", ""))
-    parser.add_argument(
-        "--stale-s",
-        type=float,
-        default=float(os.environ.get("SITAWARE_HQ_NVG_STALE_S", "120")),
-    )
-    parser.add_argument(
-        "--max-tracks",
-        type=int,
-        default=int(os.environ.get("SITAWARE_HQ_NVG_MAX_TRACKS", "10000")),
-    )
-    parser.add_argument(
-        "--allow-anonymous",
-        action="store_true",
-        default=_env_true("SITAWARE_HQ_NVG_ALLOW_ANONYMOUS"),
-    )
-    parser.add_argument(
-        "--allow-insecure-http",
-        action="store_true",
-        default=_env_true("SITAWARE_HQ_NVG_ALLOW_INSECURE_HTTP"),
-    )
-    parser.add_argument("--verbose", "-v", action="store_true")
-    run(parser.parse_args(argv))
-
-
-if __name__ == "__main__":
-    main()

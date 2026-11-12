@@ -130,6 +130,6 @@ tombstone must land on the exact topic key a subscriber is listening on
 (see the comment immediately above this code), any tombstone taking this
 fallback branch would go to a dead topic no subscription in a real
 translation layer (`tak_layer.py`'s `_TOPIC_COT`, this repo's own
-`layers/tak_layer.py`) matches — the marker would never clear, only
+`layers/vendors/tak/tak_layer.py`) matches — the marker would never clear, only
 expire on its own stale timer. Fixed here alongside the topic-shape sync;
 also fixed in the parent project's `aartos_json.py`.

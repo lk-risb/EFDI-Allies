@@ -21,6 +21,8 @@ protobuf schemas behind them. Nothing here depends on EFDI's own deployment
 (namespace prefixes, credential files, process supervision, telemetry) —
 each `.py` file is self-contained.
 
+Adapting it to your own network: [docs/adapting.md](docs/adapting.md). Connecting your TAK and SitaWare: [docs/c2-bridges.md](docs/c2-bridges.md).
+
 ## Layout
 
 ```
@@ -56,18 +58,20 @@ protocols/
     compose/protocols/vendors/random/ and compose/schemas/vendors/random/.
 protocols/vendors/tak/cot.py        CoT XML → normalized tracks (pure decoder with `sniff`, route `cot.route.json`; same file as EFDI-Core)
 protocols/vendors/sitaware/nvg.py   NVG 2.0 XML → normalized tracks and overlay shapes (pure decoder with `sniff`, route `nvg.route.json`; same file as EFDI-Core)
-layers/
-  tak_layer.py             Zenoh tracks → TAK Server / ATAK CoT (egress)
-  sitaware_layer.py        Zenoh tracks → SitaWare NVG 2.0.2 feed (egress)
-  nffi_layer.py            TAK users → NFFI feed for SitaWare force tracking (egress)
-  ffi_layer.py             The same feed as APP-11(D) FFI messages, the newer format (egress)
-  sitaware_profile.py      SITAWARE_VERSION (6.21 or 6.22): the defaults of the SitaWare settings that differ between versions
-bridges/
+layers/vendors/      How things LOOK in a C2 system (pure: no sockets, no Zenoh; same files as EFDI-Core)
+  tak/tak_layer.py             Zenoh track → CoT XML (icons, shapes, remarks)
+  tak/radar_marker.py          Radar beam angle and marker lifetime
+  sitaware/sitaware_layer.py   Zenoh track → SitaWare NVG 2.0.2 items
+  sitaware/nffi_layer.py       TAK users → NFFI feed for SitaWare force tracking
+  sitaware/ffi_layer.py        The same feed as APP-11(D) FFI messages, the newer format
+  sitaware/sitaware_profile.py SITAWARE_VERSION (6.21 or 6.22): the defaults of the SitaWare settings that differ between versions
+bridges/             Every CONNECTION, both ways (see docs/c2-bridges.md; same files as EFDI-Core)
   vendors/
     asterix/asterix_bridge.py    Relays a remote ASTERIX Zenoh feed onto a local one
     aaronia/aartos_bridge.py     Relays a remote AARTOS raw-sample Zenoh feed onto a local one
-    tak/tak_bridge.py            TAK Server CoT ingress → Zenoh
-    sitaware/sitaware_bridge.py  SitaWare HQ REST ingress → Zenoh
+    tak/tak_bridge.py            Zenoh tracks → TAK Server (`--direction out`) and TAK Server → Zenoh (`--direction in`)
+    sitaware/sitaware_bridge.py  Zenoh tracks → the NVG feed SitaWare polls (`--direction out`) and SitaWare REST → Zenoh (`--direction in`)
+    sitaware/sitaware_nvg_bridge.py  A SitaWare's NVG export → Zenoh (overlays and tracks)
     nffi/nffi_bridge.py          SitaWare NFFI server (IP1 Classic) → Zenoh raw (SitaWare tracks into TAK)
     nffi/ffi_bridge.py           The same for a server set to the FFI payload (APP-11 Ed D)
 ```
@@ -174,18 +178,18 @@ python3 bridges/vendors/aaronia/aartos_bridge.py
 SAPIENT_HOST=<sensor-ip> SAPIENT_PORT=7001 python3 -m translator.main sapient
 python3 -m translator.main stanag4607
 python3 protocols/vendors/random/fusion.py --verbose
-python3 layers/tak_layer.py --host <tak-server-ip> --port 8089 --tls --cert cert.pem --key key.pem --ca ca.pem
-python3 layers/sitaware_layer.py --port 8088
-NFFI_LAYER_CONNECT=<sitaware-host>:<port> python3 layers/nffi_layer.py
-python3 bridges/vendors/tak/tak_bridge.py --host <tak-server-ip> --port 8089 --tls --ca ca.pem
-python3 bridges/vendors/sitaware/sitaware_bridge.py --discover
+# C2 systems: see docs/c2-bridges.md (settings in c2.env, TAK credentials from scripts/tak-credentials.sh)
+scripts/run-c2.sh tak-out          # Zenoh tracks -> TAK Server
+scripts/run-c2.sh sitaware-out     # Zenoh tracks -> the NVG feed SitaWare polls
+scripts/run-c2.sh tak-in           # TAK Server -> Zenoh
+scripts/run-c2.sh nffi-layer       # NFFI_LAYER_CONNECT=<sitaware-host>:<port>
 ```
 
 `cat<N>` is the route of one ASTERIX category (`cat.route.json` lists all 27 with their options, such as `CAT34_RADAR_LAT`/`CAT34_RADAR_LON`);
 `route@source` picks the source: `@zenoh` (the raw key), `@udp_listen`, `@tcp_listen`. `cat.py` itself is a pure codec.
 
 A radar's status (CAT-34) is one record per rotation, with the radar's own rotation period: the decoder adds no beam angle and repeats nothing.
-The moving beam and a marker that outlives a silent radar are drawn by the layers (`layers/radar_marker.py`): `tak_layer` pushes the beam
+The moving beam and a marker that outlives a silent radar are drawn by the layers (`layers/vendors/tak/radar_marker.py`): `tak_layer` pushes the beam
 (`TAK_RADAR_BEAM_HZ`, default 5), `sitaware_layer` draws it at the moment SitaWare fetches the feed.
 
 `aartos_bridge.py` + `aartos_json.py` split the same way `asterix_bridge.py`

@@ -70,7 +70,7 @@ a non-`land` NFFI track ported here would route correctly on the wire but
 be invisible to both C2 layers, the same gap found and fixed in the parent
 project the same day.
 
-## Added 2026-10-13: layers/nffi_layer.py (TAK users -> SitaWare force tracking) and what a live SitaWare 6.21 writes itself
+## Added 2026-10-13: layers/vendors/sitaware/nffi_layer.py (TAK users -> SitaWare force tracking) and what a live SitaWare 6.21 writes itself
 
 `nffi_layer.py` is the reverse direction of `nffi.py`: it writes the TAK users that `tak_bridge.py` publishes (`<ORG>/land/tak/**`,
 friendly tracks that carry a TAK device or platform) as NFFI XML to a SitaWare NFFI IP1 Client, connecting out to the port the client
