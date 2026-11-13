@@ -71,6 +71,20 @@ Boot it:
 4. The installer **powers the machine off** when it is done (on purpose: a reboot with the stick still in would start the erase again). Remove the stick, then power on. `--reboot-when-done` makes it reboot instead; only use it when the machine cannot boot the stick again.
 5. The machine needs a wired network with internet access during the install (the packages come from the Debian mirror). The netinst image carries no non-free firmware, so a network card that needs firmware will not work: use a different card or a firmware-enabled image.
 
+### One stick for many machines (`--generic`)
+
+A per-device stick holds that machine's host name and, for the installer, its disk, so you rewrite it for every machine. `--generic` (on `make-installer.sh` and on `make-seed.sh`) leaves both out, so one stick installs any number of machines:
+
+- **Name:** the machine is named after its first physical network card: the MAC address in lower case without colons (for example `a4bb6d0f12ab`). "First" means first in the kernel's interface name order, so on a machine with several cards read the name once it is up. The host name is easy to change later (`hostnamectl`). If your network trusts the host name for anything (certificates, DNS), set the real name after the install.
+- **Disk (installer only):** the one internal disk, meaning not USB-attached and not removable, so the boot stick is never picked. With no such disk, or with two or more, the install stops with an error and erases nothing; make a per-device installer (`--disk`) for that machine. The seed needs no disk: it only configures an image that is already installed.
+- **NetBird:** the setup key comes from `--netbird-key-file` and the management URL from `--netbird-url` (required with a key); nothing is built in. If you use NetBird at all: because many machines share the stick, use a reusable setup key with an expiry and a use count (a one-time key would work for one machine only). Whoever finds the stick can enrol machines until the key expires or runs out, so keep that short. The key is baked in when the stick is written: a new key or URL means writing the stick again.
+- **Certificates and other per-host secrets** are never on the stick.
+
+```
+provision/make-installer.sh --iso debian-13.5.0-amd64-netinst.iso --generic --ssh-key ~/.ssh/id_ed25519.pub --netbird-key-file nb.key --netbird-url https://netbird.example.org
+provision/make-seed.sh --generic --ssh-key ~/.ssh/id_ed25519.pub --netbird-key-file nb.key --netbird-url https://netbird.example.org
+```
+
 ### Several network cards, a proxy, or no direct internet
 
 The installer takes DHCP on the first network card that has a link. With `--ip` it sets that address on that card. It then installs packages from `deb.debian.org`. Three options change that for sites where it does not fit (all optional, all checked when the ISO is built):
