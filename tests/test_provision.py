@@ -137,3 +137,16 @@ def test_seed_console_password(files):
 def test_netbird_key_needs_a_url(files):
     r = run(SEED, "--hostname", "host-a", "--ssh-key", "op.pub", "--netbird-key-file", "nb.key", "--out", "x.iso", cwd=files)
     assert r.returncode == 2 and "--netbird-url is required" in r.stderr
+
+
+@pytest.mark.parametrize("args,word", [
+    (["--interface", "eth 0"], "--interface"),
+    (["--mirror", "https://mirror.example"], "--mirror"),
+    (["--mirror", "mirror.example", "--mirror-dir", "debian"], "--mirror-dir"),
+    (["--proxy", "http://user:pw@proxy.example:3128"], "--proxy"),
+    (["--proxy", "socks5://proxy.example"], "--proxy"),
+])
+def test_installer_refuses_bad_network_overrides(files, args, word):
+    (files / "fake.iso").write_text("not an iso")
+    r = run(INST, "--iso", "fake.iso", "--disk", "/dev/sda", "--hostname", "host-a", "--ssh-key", "op.pub", *args, cwd=files)
+    assert r.returncode == 2 and word in r.stderr

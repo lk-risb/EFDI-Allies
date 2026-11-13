@@ -45,6 +45,42 @@ Download the netinst ISO from Debian and check it against Debian's `SHA256SUMS` 
 
 **Warning: the installer erases `--disk` without asking.** The disk is a required argument on purpose: check that it is the right machine and the right disk. The layout follows EFDI-Docs: whole disk, LVM, one partition, SSH server and standard utilities only, IPv6 off.
 
+### Putting the installer on a USB stick and booting it
+
+`installer.iso` is a hybrid ISO: write it to the stick as it is (no unpacking, no "make bootable" step). **Writing erases the whole stick; the installer then erases the machine's disk.** Two different disks, check both.
+
+Linux or macOS (needs a stick of 2 GB or more):
+
+```bash
+lsblk -o NAME,SIZE,MODEL,TRAN          # find the stick: TRAN usb, the size you expect. macOS: diskutil list
+sudo dd if=installer.iso of=/dev/sdX bs=4M conv=fsync status=progress     # sdX = the STICK, not your own disk
+sync
+```
+
+Use the whole device (`/dev/sdX`), not a partition (`/dev/sdX1`). Pick the device from `lsblk` every time: the letter changes between plugs, and a wrong one wipes your workstation disk. On Windows write the ISO with Rufus in **DD Image mode**, or balenaEtcher. Delete `installer.iso` and the stick's contents after the install when it held a NetBird setup key.
+
+Boot it:
+
+1. Plug the stick into the target machine and open its one-time boot menu (usually F12, F10, F11 or Esc at power-on) and choose the stick. Choose the **UEFI** entry on a UEFI machine; the plain stick name is the BIOS/legacy entry.
+2. The boot menu shows "unattended install (ERASES THE DISK)" and starts it by itself after 10 seconds. From here nothing asks anything.
+3. **`--disk` is fixed when you build the ISO.** On a machine with several disks, or when the stick itself shows up as `/dev/sda`, the name you chose may point at the wrong disk. If unsure, boot a Debian live system once on that machine and run `lsblk` before you build the ISO.
+4. The installer **powers the machine off** when it is done (on purpose: a reboot with the stick still in would start the erase again). Remove the stick, then power on. `--reboot-when-done` makes it reboot instead; only use it when the machine cannot boot the stick again.
+5. The machine needs a wired network with internet access during the install (the packages come from the Debian mirror). The netinst image carries no non-free firmware, so a network card that needs firmware will not work: use a different card or a firmware-enabled image.
+
+### Several network cards, a proxy, or no direct internet
+
+The installer takes DHCP on the first network card that has a link. With `--ip` it sets that address on that card. It then installs packages from `deb.debian.org`. Three options change that for sites where it does not fit (all optional, all checked when the ISO is built):
+
+| Option | Use when |
+|---|---|
+| `--interface enp3s0` | the machine has several network cards and the installer must use one named card (name from `ip link` on a live system of the same hardware; names differ per machine type). Without it a cable in the wrong port gives the wrong address. |
+| `--mirror mirror.example.org` (`--mirror-dir /debian`) | the machine installs from your own Debian mirror (host name and optional `:port`, plain HTTP, no path; the path is `--mirror-dir`, default `/debian`). The installed system keeps using that mirror for `apt`. |
+| `--proxy http://proxy.example.org:3128` | the machine reaches the internet only through a proxy. No user name or password in the URL (it would be stored on the stick and on the machine). |
+
+**Machine with no internet at install time.** The installer cannot download packages, so the install fails or leaves a bare system. What works is a Debian mirror on the local network, which the machine does reach: set one up (for example `apt-mirror`, `aptly` or `apt-cacher-ng` on any server that has internet) holding Debian 13 `main` and `main/debian-installer`, and build the ISO with `--mirror <that host>`. The first boot's NetBird join and the Ansible run need the NetBird repository and your NetBird server, so leave out `--netbird-key-file` and join the mesh later, once the network exists. Installing from a full Debian DVD ISO with no mirror at all is a different preseed path; it is **not** supported or tested here.
+
+None of these three options was run on a real install. They change lines of the generated preseed (`d-i netcfg/choose_interface`, `d-i mirror/http/hostname`, `d-i mirror/http/directory`, `d-i mirror/http/proxy`); the build refuses malformed values and a unit test checks that.
+
 ### Secrets
 
 - The seed and the installer ISO hold the NetBird setup key when you give one. Treat the file as a secret and delete it after use. The first boot joins the mesh once and then removes the key and the copies cloud-init and the installer keep.
