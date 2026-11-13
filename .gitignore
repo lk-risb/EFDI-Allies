@@ -49,3 +49,8 @@ generated/
 # C2 settings and TAK credentials
 /c2.env
 /tak-certs/
+
+# Ansible: real inventory and plain secrets never go in git
+ansible/inventory/hosts.yml
+ansible/inventory/group_vars/allies/vault.yml
+ansible/.vault-pass

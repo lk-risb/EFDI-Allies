@@ -1,0 +1,20 @@
+- name: Clock is synchronised
+  ansible.builtin.command: chronyc tracking
+  register: chrony_tracking
+  changed_when: false
+  failed_when: "'Leap status     : Normal' not in chrony_tracking.stdout"
+
+- name: The virtualenv imports the packages
+  ansible.builtin.command: "{{ allies_repo_dir }}/.venv/bin/python -c 'import zenoh, google.protobuf'"
+  changed_when: false
+
+- name: Chosen services are running
+  ansible.builtin.command: "systemctl is-active efdi-allies@{{ item }}.service"
+  register: allies_active
+  changed_when: false
+  failed_when: allies_active.stdout != 'active'
+  loop: "{{ allies_services | default([]) }}"
+
+- name: Result
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} ready: {{ allies_services | default([]) }}"

@@ -1,0 +1,3 @@
+# Secrets. Copy to vault.yml, fill in, then encrypt:  ansible-vault encrypt inventory/group_vars/allies/vault.yml
+# Never commit the plain file (vault.yml is git-ignored). Nothing here is printed by the playbooks (no_log).
+vault_netbird_setup_key: "<NetBird setup key>"     # only when use_netbird is true

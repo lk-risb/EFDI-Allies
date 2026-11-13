@@ -1,0 +1,15 @@
+# Stand up (or re-run on) EFDI-Allies hosts: system, optional NetBird, the code and its virtualenv, one systemd service per bridge you choose.
+# Idempotent: running it again changes nothing that is already right.
+#   ansible-playbook playbooks/allies.yml --ask-vault-pass          all hosts
+#   ansible-playbook playbooks/allies.yml --limit ALLIES-01          one host
+#   ansible-playbook playbooks/allies.yml --check --diff             what it would change
+- name: Stand up EFDI-Allies hosts
+  hosts: allies
+  serial: "{{ allies_batch | default(10) }}"
+  max_fail_percentage: 20
+  roles:
+    - allies_base
+    - role: netbird
+      when: use_netbird | bool
+    - allies_app
+    - allies_verify

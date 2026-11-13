@@ -1,0 +1,24 @@
+- name: Refresh package lists and upgrade the system
+  become: true
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: full
+    cache_valid_time: 3600
+
+- name: Base packages
+  become: true
+  ansible.builtin.apt:
+    name: "{{ base_packages }}"
+    state: present
+
+- name: Hostname is the inventory name
+  become: true
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: Keep the clock right (a wrong clock breaks TLS to your TAK Server and Zenoh router)
+  become: true
+  ansible.builtin.service:
+    name: chrony
+    state: started
+    enabled: true

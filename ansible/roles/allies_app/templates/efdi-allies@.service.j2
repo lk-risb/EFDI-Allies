@@ -1,0 +1,18 @@
+[Unit]
+Description=EFDI-Allies %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ ansible_user }}
+WorkingDirectory={{ allies_repo_dir }}
+Environment=PATH={{ allies_repo_dir }}/.venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={{ allies_repo_dir }}/scripts/run-c2.sh %i
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

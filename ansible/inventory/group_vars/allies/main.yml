@@ -1,0 +1,21 @@
+# Non-secret settings for every host. Per-host values (name, address, services) live in the inventory.
+allies_repo_url: ""                           # REQUIRED: where the hosts clone EFDI-Allies from (your own mirror or the upstream URL)
+allies_repo_version: main                     # a tag when releases exist
+allies_user_home: "/home/{{ ansible_user }}"
+allies_repo_dir: "{{ allies_user_home }}/efdi-allies"
+allies_c2_env_src: ""                         # path on YOUR workstation to the c2.env for this site (kept out of git); empty = copy c2.env.example once and edit it on the host
+
+use_netbird: false                            # true when this host joins an EFDI NetBird mesh (then fill vault_netbird_setup_key)
+netbird_management_url: ""                    # REQUIRED when use_netbird is true: your NetBird management URL, https://...
+
+base_packages:
+  - ca-certificates
+  - curl
+  - git
+  - sudo
+  - openssl
+  - jq
+  - chrony
+  - python3
+  - python3-venv
+  - build-essential        # only the optional MGRS grid needs a compiler

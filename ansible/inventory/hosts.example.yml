@@ -1,0 +1,10 @@
+# Copy to inventory/hosts.yml (git-ignored) and edit. One line per host: add it, run the playbook.
+all:
+  children:
+    allies:
+      vars:
+        ansible_user: debian               # a user with sudo (the seed and the installer make it)
+      hosts:
+        ALLIES-01:
+          ansible_host: 10.0.0.211     # the host's address as you reach it
+          allies_services: [translator, tak-out]    # what to run here (names from scripts/run-c2.sh)

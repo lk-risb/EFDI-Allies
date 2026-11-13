@@ -1,0 +1,53 @@
+- name: The repository URL is set (group_vars/allies/main.yml)
+  ansible.builtin.assert:
+    that: allies_repo_url | length > 0
+    fail_msg: "allies_repo_url is empty: set it in inventory/group_vars/allies/main.yml"
+
+- name: Check out EFDI-Allies
+  ansible.builtin.git:
+    repo: "{{ allies_repo_url }}"
+    dest: "{{ allies_repo_dir }}"
+    version: "{{ allies_repo_version }}"
+    update: true
+
+- name: One-time setup (virtualenv and the protobuf bindings; safe to run again)
+  ansible.builtin.command:
+    argv: ["{{ allies_repo_dir }}/scripts/setup.sh"]
+    chdir: "{{ allies_repo_dir }}"
+    creates: "{{ allies_repo_dir }}/generated/sapient_msg"
+  register: allies_setup
+  changed_when: allies_setup.rc == 0 and allies_setup.stdout | length > 0
+
+- name: Your settings file, copied from your workstation (never in git)
+  ansible.builtin.copy:
+    src: "{{ allies_c2_env_src }}"
+    dest: "{{ allies_repo_dir }}/c2.env"
+    mode: "0600"
+  when: allies_c2_env_src | length > 0
+  no_log: true
+
+- name: Settings file from the example, once (then edit it on the host for TAK_HOST, certificates and the Zenoh router)
+  ansible.builtin.copy:
+    src: "{{ allies_repo_dir }}/c2.env.example"
+    dest: "{{ allies_repo_dir }}/c2.env"
+    remote_src: true
+    mode: "0600"
+    force: false
+  when: allies_c2_env_src | length == 0
+
+- name: One systemd unit for every bridge (efdi-allies@tak-out, efdi-allies@translator, ...)
+  become: true
+  ansible.builtin.template:
+    src: efdi-allies@.service.j2
+    dest: /etc/systemd/system/efdi-allies@.service
+    mode: "0644"
+  register: allies_unit
+
+- name: Start the services chosen for this host
+  become: true
+  ansible.builtin.systemd:
+    name: "efdi-allies@{{ item }}.service"
+    state: started
+    enabled: true
+    daemon_reload: "{{ allies_unit.changed }}"
+  loop: "{{ allies_services | default([]) }}"
