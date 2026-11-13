@@ -6,10 +6,10 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-for sub in (".", "control", "generated", "generated/protocols"):
+for sub in ("compose", "compose/control", "compose/generated", "compose/generated/protocols"):
     sys.path.insert(0, str(ROOT / sub))
 
-_spec = importlib.util.spec_from_file_location("tak_bridge", ROOT / "bridges/vendors/tak/tak_bridge.py")
+_spec = importlib.util.spec_from_file_location("tak_bridge", ROOT / "compose/bridges/vendors/tak/tak_bridge.py")
 bridge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bridge)
 
@@ -72,13 +72,6 @@ def test_a_tak_client_is_the_app6d_dismounted_individual_by_role_and_type():
     sitaware_layer._INDIVIDUAL_SCHEME = ""                                              # off (the default): the unit frame with team/crew
     assert sidc(dict(record, tak_role="Medic")) == "SFGPUSM---*A***"
     assert sidc(record) == "SFGPUH----*A***"
-
-
-def test_a_client_with_no_gps_fix_reports_0_0_and_is_not_a_track():
-    event = _event("a-f-G-U-C")
-    event.find("point").set("lat", "0.0")
-    event.find("point").set("lon", "0.0")
-    assert bridge._normalize_event(event) is None
 
 
 def test_a_client_with_no_gps_fix_reports_0_0_and_is_not_a_track():

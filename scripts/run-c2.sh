@@ -24,6 +24,7 @@ case "$what" in
     *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 envfile="${EFDI_C2_ENV:-$here/c2.env}"
+# shellcheck source=/dev/null
 if [[ -f "$envfile" ]]; then set -a; source "$envfile"; set +a; else echo "no settings file $envfile (copy c2.env.example): using the environment as it is" >&2; fi
 export PYTHONPATH="$base:$base/control:$base/generated${PYTHONPATH:+:$PYTHONPATH}"
 cd "$base"

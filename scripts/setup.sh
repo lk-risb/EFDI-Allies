@@ -10,5 +10,6 @@ rm -rf generated && mkdir generated
 mine=$(find protocols -name '*.proto' -not -path '*/sapient_msg/*' | sort)
 .venv/bin/python -m grpc_tools.protoc -I . --python_out=generated $mine
 v=protocols/vendors/sapient
-( cd "$v" && "$here/.venv/bin/python" -m grpc_tools.protoc -I . --python_out="$here/generated" $(find sapient_msg -name '*.proto' | sort) )
+mapfile -t flex < <(cd "$v" && find sapient_msg -name '*.proto' | sort)
+( cd "$v" && "$here/.venv/bin/python" -m grpc_tools.protoc -I . --python_out="$here/generated" "${flex[@]}" )
 echo "ready: generated/ built, packages in .venv. Put .venv/bin first on PATH (or: source .venv/bin/activate) before scripts/run-c2.sh."
