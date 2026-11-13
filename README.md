@@ -133,19 +133,17 @@ alongside this repo's root.
 
 ## Running
 
-Every translator publishes to Zenoh over a session opened by
-`open_session()` (each file's own thin wrapper over `zenoh.open()`) — set
-`ZENOH_LOCAL_ENDPOINT` (default `tcp/127.0.0.1:7448`) and, if your fabric
-requires it, wire your own credentials into `apply_zenoh_auth()` (a no-op stub
-in every file — this is the one place you're expected to fill in your own
-deployment's Zenoh auth). The topic namespace prefix defaults to `EFDI`;
-override with `PARTNER_NAMESPACE_PREFIX`. Every category/decoder in a file
-calls the same `open_session()`/`publish_dual()` or `publish_collection()`/
-`subscribe()` functions defined once near the top of that file — no
-per-category zenoh duplication, but still zero dependency on a second file
-or module. `fusion.py` follows the same rule: it duplicates its own
-`open_session()`/`publish_collection()` rather than importing them from
-`cat.py`.
+```
+scripts/setup.sh                 # once: packages into .venv, protobuf bindings into generated/
+. .venv/bin/activate
+cp c2.env.example c2.env         # your router, your namespace, your C2
+scripts/run-c2.sh translator     # every protocol route on one Zenoh session
+```
+
+Everything talks to a Zenoh router of your own: `ZENOH_LOCAL_ENDPOINT` (default `tcp/127.0.0.1:7448`). The data root is
+`<DATA_NAMESPACE_PREFIX>/<PARTNER_NAMESPACE>`; `POD_STATE_DIR` is where state is kept (without it, `/tmp`). For a TLS router give your own
+`ZENOH_TLS_CA`, `ZENOH_TLS_CERT`, `ZENOH_TLS_KEY`. The C2 bridges are started the same way (`scripts/run-c2.sh tak-out`,
+`sitaware-out`, ...); see [docs/c2-bridges.md](docs/c2-bridges.md), and [docs/adapting.md](docs/adapting.md) for what to change.
 
 ## The translator
 
@@ -162,7 +160,7 @@ python3 -m translator.main                 # every route found under protocols/
 python3 -m translator.main nffi cap        # only these
 ```
 
-`translator/fabric.py` is the one file that differs between repos: it holds this repo's Zenoh helpers (`ZENOH_LOCAL_ENDPOINT`, `PARTNER_NAMESPACE_PREFIX`,
+`translator/fabric.py` is the one file that differs between repos: it holds this repo's Zenoh helpers (`ZENOH_LOCAL_ENDPOINT`, `DATA_NAMESPACE_PREFIX`,
 mTLS through `EFDI_CERT_DIR`) and the checks a route may name (`own_force`, `cap_inactive`, `twin`, `ghost`). Sources other than a Zenoh key (`tcp_connect`, `tcp_listen`) are chosen from the route's environment, e.g. `SAPIENT_HOST`
 or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (`pip install -r requirements-test.txt`; `tests/conftest.py` builds the protobuf bindings into `generated/`). The tests are the same files as in EFDI-Core and EFDI-Edge.
 
@@ -212,7 +210,7 @@ python3 -m translator.main aartos
 ```
 
 If your own deployment's upstream router uses a different topic root than
-this pod (`PARTNER_NAMESPACE_PREFIX`, default `EFDI`), set
+this pod (`DATA_NAMESPACE_PREFIX`, default `EFDI`), set
 `AARTOS_ZENOH_UPSTREAM_ROOT` explicitly rather than relying on the
 default — it otherwise assumes the upstream pod shares this one's own
 root. `aartos_json.py` needs no host/port config of its own at all: it
