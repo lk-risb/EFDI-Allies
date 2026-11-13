@@ -6,10 +6,10 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-for sub in ("compose", "compose/control", "compose/generated", "compose/generated/protocols"):
+for sub in (".", "control", "generated", "generated/protocols"):
     sys.path.insert(0, str(ROOT / sub))
 
-_spec = importlib.util.spec_from_file_location("tak_bridge", ROOT / "compose/bridges/vendors/tak/tak_bridge.py")
+_spec = importlib.util.spec_from_file_location("tak_bridge", ROOT / "bridges/vendors/tak/tak_bridge.py")
 bridge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bridge)
 
