@@ -6,11 +6,14 @@
 # login stays off. Without it no account has a password. Keep the plain password in your password manager (a break-glass per site), never in a file here.
 # THE BOOTED INSTALLER ERASES --disk WITHOUT ASKING. The disk is a required argument on purpose: check it matches the machine.
 # Boot it from USB/CD and leave. It POWERS OFF when done (so it cannot erase itself again): remove the stick, power on. (--reboot-when-done: reboot instead.) Verify the netinst ISO against Debian's SHA256SUMS first.
+# --generic: ONE installer for many machines instead of --disk and --hostname. The machine is named after its first network card's MAC address, and the disk
+# is the one internal disk (not USB, not removable). With two internal disks it stops and erases nothing: make a per-device installer (--disk) for that one.
+# Use a reusable NetBird setup key with an expiry and a use count; the key is baked in when the ISO is written, so a new key means a new ISO.
 # The NetBird setup key is read from a file, ends up in the ISO (treat the ISO as a secret, delete it after use) and is removed by the first boot.
 # Use a ONE-TIME (or short-lived) setup key per host.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-iso=""; disk=""; host=""; pub=""; nbkey=""; nburl=""; tz="Etc/UTC"; out="installer.iso"; ip=""; gw=""; dns=""; pwhash=""; reboot_when_done=0; preseed_only=""; iface=""; mirror=""; mirror_dir="/debian"; proxy=""
+iso=""; disk=""; host=""; pub=""; nbkey=""; nburl=""; tz="Etc/UTC"; out="installer.iso"; ip=""; gw=""; dns=""; pwhash=""; reboot_when_done=0; generic=0; preseed_only=""; iface=""; mirror=""; mirror_dir="/debian"; proxy=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --iso) iso="$2"; shift 2 ;;
@@ -29,14 +32,20 @@ while [ $# -gt 0 ]; do
         --mirror-dir) mirror_dir="$2"; shift 2 ;;
         --proxy) proxy="$2"; shift 2 ;;
         --reboot-when-done) reboot_when_done=1; shift ;;
+        --generic) generic=1; shift ;;
         --preseed-only) preseed_only="$2"; shift 2 ;;
         --out) out="$2"; shift 2 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
 [ -n "$preseed_only" ] || [ -f "$iso" ] || { echo "--iso: netinst ISO not found" >&2; exit 2; }
-[[ "$disk" =~ ^/dev/[a-z0-9/_-]+$ ]] || { echo "--disk is required (for example /dev/sda or /dev/nvme0n1): it will be erased" >&2; exit 2; }
-[[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]] || { echo "--hostname: letters, digits and hyphens only" >&2; exit 2; }
+if [ "$generic" = 1 ]; then
+    [ -z "$disk$host" ] || { echo "--generic picks the disk and the host name itself: do not give --disk or --hostname" >&2; exit 2; }
+    host="generic"
+else
+    [[ "$disk" =~ ^/dev/[a-z0-9/_-]+$ ]] || { echo "--disk is required (for example /dev/sda or /dev/nvme0n1): it will be erased" >&2; exit 2; }
+    [[ "$host" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,62}$ ]] || { echo "--hostname: letters, digits and hyphens only" >&2; exit 2; }
+fi
 [ -f "$pub" ] || { echo "--ssh-key: public key file not found" >&2; exit 2; }
 key="$(head -n 1 "$pub")"
 [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9]+)\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]+)?$ ]] || { echo "--ssh-key: not a public key (give the .pub file; no quotes or odd characters in the comment)" >&2; exit 2; }
@@ -54,12 +63,13 @@ fi
 for c in $( [ -n "$preseed_only" ] && echo "python3 base64" || echo "xorriso cpio gzip python3 base64" ); do command -v "$c" >/dev/null 2>&1 || { echo "$c is required" >&2; exit 2; }; done
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 umask 077
-python3 - "$here" "$tmp/preseed.cfg" "$disk" "$host" "$key" "$tz" "$nburl" "$nbkey" "$ip" "$gw" "$dns" "$pwhash" "$proxy" <<'PY'
+python3 - "$here" "$tmp/preseed.cfg" "$disk" "$host" "$key" "$tz" "$nburl" "$nbkey" "$ip" "$gw" "$dns" "$pwhash" "$proxy" "$generic" <<'PY'
 import base64, ipaddress, pathlib, re, sys
 here, dest, disk, host, key, tz, url, nbkey, ip, gw, dns, pwhash = sys.argv[1:13]
 proxy = sys.argv[13] if len(sys.argv) > 13 else ""
+generic = len(sys.argv) > 14 and sys.argv[14] == "1"
 here = pathlib.Path(here)
-join = (here / "join-mesh.sh").read_text().replace("@HOSTNAME@", host).replace("@NETBIRD_URL@", url)
+join = (here / "join-mesh.sh").read_text().replace("@HOSTNAME@", "$(hostname)" if generic else host).replace("@NETBIRD_URL@", url)
 unit = (here / "efdi-join-mesh.service").read_text()
 b64 = lambda s: base64.b64encode(s.encode()).decode()
 if ip:
@@ -76,6 +86,11 @@ if proxy:
         sys.exit("--proxy: http://host[:port], no user name or password")
     proxy_step = ("printf 'Acquire::http::Proxy \"%s\";\\nAcquire::https::Proxy \"%s\";\\n' '" + proxy + "' '" + proxy
                   + "' > /target/etc/apt/apt.conf.d/80proxy; \\\n    ")
+# --generic: the installed machine is named after its first network card (late_command), and partman/early_command picks the one internal disk.
+generic_step = ""
+if generic:
+    generic_step = "echo '%s' | base64 -d > /tmp/efdi-hostname.sh; sh /tmp/efdi-hostname.sh ''; \\\n    " % b64((here / "generic-hostname.sh").read_text())
+    proxy_step = generic_step + proxy_step
 key_step = ""
 if nbkey:
     secret = pathlib.Path(nbkey).read_text().strip()
@@ -91,6 +106,9 @@ s = (here / "preseed.cfg.tmpl").read_text()
 for a, b in (("@PROXY_STEP@", proxy_step), ("@KEY_STEP@", key_step), ("@PASSWORD_CRYPTED@", crypted), ("@NETWORK@", network), ("@JOIN_B64@", b64(join)), ("@UNIT_B64@", b64(unit)), ("@DISK@", disk),
              ("@HOSTNAME@", host), ("@SSH_PUBKEY@", key), ("@TIMEZONE@", tz)):
     s = s.replace(a, b)
+if generic:
+    s = re.sub(r"^d-i (partman-auto/disk|grub-installer/bootdev) string .*\n", "", s, flags=re.M)
+    s += "\nd-i partman/early_command string echo '%s' | base64 -d > /tmp/pick-disk.sh; sh /tmp/pick-disk.sh\n" % b64((here / "pick-disk.sh").read_text())
 pathlib.Path(dest).write_text(s)
 PY
 # The installer POWERS OFF when it is done (default). The stick is still in and its boot menu starts the erase, so a reboot with the stick in would
@@ -129,4 +147,5 @@ xorriso -indev "$iso" -outdev "$out" -boot_image any replay -joliet on \
     -map "$tmp/initrd.new" /install.amd/initrd.gz -map "$tmp/grub.cfg" /boot/grub/grub.cfg -map "$tmp/isolinux.cfg" /isolinux/isolinux.cfg \
     -commit >/dev/null 2>&1 || { echo "writing the ISO failed" >&2; exit 1; }
 chmod 600 "$out"
-echo "installer written: $out (hostname $host, ERASES $disk${nbkey:+, contains a NetBird setup key: treat as a secret})"
+if [ "$generic" = 1 ]; then what="generic: named after its MAC, ERASES the one internal disk"; else what="hostname $host, ERASES $disk"; fi
+echo "installer written: $out ($what${nbkey:+, contains a NetBird setup key: treat as a secret})"

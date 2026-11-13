@@ -243,3 +243,103 @@ def test_pxe_refuses_bad_input(files, extra, word):
     flat = [x for kv in base.items() for x in kv]
     r = run(PXE, *flat, cwd=files)
     assert r.returncode == 2 and word in r.stderr
+
+
+# --- --generic: one stick for many machines (named by MAC, the one internal disk) ---
+PICK = ROOT / "provision" / "pick-disk.sh"
+GENHOST = ROOT / "provision" / "generic-hostname.sh"
+
+
+def _fake_disks(tmp_path, disks):
+    """disks: {name: (removable, path-contains-usb)}; returns env for pick-disk.sh and the file debconf-set writes to."""
+    sysblock, log = tmp_path / "sys-block", tmp_path / "set.log"
+    for name, (removable, usb) in disks.items():
+        real = tmp_path / "devices" / ("usb1" if usb else "pci0") / name
+        real.mkdir(parents=True)
+        (real / "removable").write_text("%d\n" % removable)
+        sysblock.mkdir(exist_ok=True)
+        (sysblock / name).symlink_to(real)
+    stub = tmp_path / "debconf-set"
+    stub.write_text('#!/bin/sh\necho "$1 $2" >> %s\n' % log)
+    stub.chmod(0o755)
+    lister = tmp_path / "list-devices"
+    lister.write_text("#!/bin/sh\n" + "".join("echo /dev/%s\n" % n for n in disks))
+    lister.chmod(0o755)
+    env = {"PATH": "/usr/bin:/bin", "EFDI_SYSFS": str(sysblock), "EFDI_LIST_DEVICES": str(lister), "EFDI_DEBCONF_SET": str(stub)}
+    return env, log
+
+
+def test_generic_picks_the_one_internal_disk_and_skips_the_boot_stick(tmp_path):
+    env, log = _fake_disks(tmp_path, {"sda": (1, True), "nvme0n1": (0, False)})
+    r = subprocess.run(["sh", str(PICK)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert log.read_text().splitlines() == ["partman-auto/disk /dev/nvme0n1", "grub-installer/bootdev /dev/nvme0n1"]
+
+
+@pytest.mark.parametrize("disks", [{"sda": (0, False), "sdb": (0, False)}, {"sda": (1, True)}, {"sda": (1, False)}])
+def test_generic_refuses_to_guess_the_disk(tmp_path, disks):
+    env, log = _fake_disks(tmp_path, disks)
+    r = subprocess.run(["sh", str(PICK)], env=env, capture_output=True, text=True)
+    assert r.returncode == 1 and "Refusing to erase" in r.stderr
+    assert not log.exists()
+
+
+def _fake_nics(tmp_path, nics):
+    net = tmp_path / "net"
+    for name, mac in nics.items():
+        (net / name).mkdir(parents=True)
+        (net / name / "address").write_text(mac + "\n")
+        if mac != "virtual":
+            (net / name / "device").mkdir()
+    return net
+
+
+def test_generic_hostname_is_the_first_physical_mac(tmp_path):
+    net = _fake_nics(tmp_path, {"docker0": "02:42:AA:BB:CC:DD", "enp3s0": "A4:BB:6D:0F:12:AB", "enp4s0": "11:22:33:44:55:66"})
+    (net / "docker0" / "device").rmdir()
+    target = tmp_path / "target" / "etc"
+    target.mkdir(parents=True)
+    (target / "hosts").write_text("127.0.0.1 localhost\n127.0.1.1 debian\n")
+    r = subprocess.run(["sh", str(GENHOST), "", str(tmp_path / "target")], env={"PATH": "/usr/bin:/bin", "EFDI_SYSNET": str(net)}, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (target / "hostname").read_text() == "a4bb6d0f12ab\n"
+    assert (target / "hosts").read_text() == "127.0.0.1 localhost\n127.0.1.1 a4bb6d0f12ab\n"
+
+
+def test_generic_hostname_fails_without_a_physical_card(tmp_path):
+    net = _fake_nics(tmp_path, {"lo": "00:00:00:00:00:00"})
+    (net / "lo" / "device").rmdir()
+    (tmp_path / "t" / "etc").mkdir(parents=True)
+    r = subprocess.run(["sh", str(GENHOST), "", str(tmp_path / "t")], env={"PATH": "/usr/bin:/bin", "EFDI_SYSNET": str(net)}, capture_output=True, text=True)
+    assert r.returncode == 1 and not (tmp_path / "t" / "etc" / "hostname").exists()
+
+
+def test_generic_installer_preseed_has_no_fixed_disk_or_name(files):
+    r = run(INST, "--generic", "--ssh-key", "op.pub", "--preseed-only", "p.cfg", cwd=files)
+    assert r.returncode == 0, r.stderr
+    p = (files / "p.cfg").read_text()
+    assert "partman-auto/disk" not in p and "grub-installer/bootdev" not in p
+    early = re.search(r"partman/early_command string echo '([A-Za-z0-9+/=]+)'", p)
+    assert early and b"list-devices" in base64.b64decode(early.group(1))
+    assert "efdi-hostname.sh ''" in p
+    join = base64.b64decode(re.search(r"echo '([A-Za-z0-9+/=]+)' \| base64 -d > /target/usr/local/sbin/efdi-join-mesh.sh", p).group(1)).decode()
+    assert '--hostname "$(hostname)"' in join
+
+
+@pytest.mark.parametrize("extra", [["--disk", "/dev/sda"], ["--hostname", "x-host"]])
+def test_generic_refuses_a_fixed_disk_or_name(files, extra):
+    for script, tail in ((INST, ["--preseed-only", "p.cfg"]), (SEED, [])):
+        if script is SEED and extra[0] == "--disk":
+            continue
+        r = run(script, "--generic", *extra, "--ssh-key", "op.pub", *tail, cwd=files)
+        assert r.returncode == 2 and "--generic" in r.stderr
+
+
+@needs_iso_tools
+def test_generic_seed_names_the_machine_at_first_boot(files):
+    r = run(SEED, "--generic", "--ssh-key", "op.pub", "--netbird-key-file", "nb.key", "--netbird-url", "https://nb.example.org", "--out", "seed.iso", cwd=files)
+    assert r.returncode == 0, r.stderr
+    data = read_iso_file(files / "seed.iso", "/user-data", files)
+    assert "preserve_hostname: true" in data and "manage_etc_hosts: false" in data
+    assert 'efdi-generic-hostname.sh, "", ""' in data and "/usr/local/sbin/efdi-generic-hostname.sh" in data
+    assert 'netbird up --hostname "$(hostname)"' in data and "hostname: generic" not in data
