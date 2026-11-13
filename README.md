@@ -8,6 +8,9 @@
 [![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![ATAK](https://img.shields.io/badge/ATAK-CoT-4c9a4c)](https://tak.gov/)
 [![SitaWare](https://img.shields.io/badge/SitaWare-NVG%202.0.2-6c5ce7)](https://systematic.com/)
+[![ASTERIX](https://img.shields.io/badge/ASTERIX-CAT%2034%2F48%2F62-0a7ea4)](https://www.eurocontrol.int/asterix)
+[![SAPIENT](https://img.shields.io/badge/SAPIENT-BSI%20Flex%20335-8a2be2)](https://www.gov.uk/government/publications/sapient-autonomy-and-sensor-integration)
+[![Secrets](https://img.shields.io/badge/secrets-gitleaks-blue)](SECURITY.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue)](https://www.apache.org/licenses/LICENSE-2.0)
 
 [![compile-check](https://github.com/lk-risb/EFDI-Allies/actions/workflows/compile-check.yml/badge.svg)](https://github.com/lk-risb/EFDI-Allies/actions/workflows/compile-check.yml)
