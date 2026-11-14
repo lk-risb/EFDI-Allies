@@ -742,7 +742,7 @@ def _nvg_shape_style(track: dict) -> str | None:
     if kind == "trail":
         return "stroke:{};stroke-opacity:0.8;stroke-width:2;fill:none".format(color)
     if kind == "border":
-        return "stroke:{};stroke-opacity:1;stroke-width:{};fill:none".format(color, 4 if level == "red" else 3)
+        return "stroke:{};stroke-opacity:1;stroke-width:{};fill:none".format(color, 3 if level == "red" else 2)
     if kind == "wash":
         return "stroke:{};stroke-opacity:0.33;stroke-width:1;fill:{};fill-opacity:{}".format(
             color, color, opacity)
