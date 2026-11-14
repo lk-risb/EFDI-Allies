@@ -1097,12 +1097,6 @@ def _uid_of(track: dict) -> str:
     return "unknown"
 
 
-def _aff_of(track: dict, topic: str) -> str:
-    parts = topic.split("/")
-    for p in parts:
-        if p in ("friendly", "hostile", "neutral", "unknown", "civ", "mil"):
-            return p if p in ("friendly", "hostile", "neutral") else "unknown"
-    return "unknown"
 
 
 class TrackFuser:
