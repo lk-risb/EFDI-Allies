@@ -54,3 +54,4 @@ generated/
 ansible/inventory/hosts.yml
 ansible/inventory/group_vars/allies/vault.yml
 ansible/.vault-pass
+state/
