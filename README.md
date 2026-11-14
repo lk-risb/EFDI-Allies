@@ -24,7 +24,7 @@ protobuf schemas behind them. Nothing here depends on EFDI's own deployment
 (namespace prefixes, credential files, process supervision, telemetry) —
 each `.py` file is self-contained.
 
-Adapting it to your own network: [docs/adapting.md](docs/adapting.md). Connecting your TAK and SitaWare: [docs/c2-bridges.md](docs/c2-bridges.md). New machine from bare hardware (Debian install, cloud-init seed, Ansible): [docs/provisioning.md](docs/provisioning.md).
+Adapting it to your own network: [docs/adapting.md](docs/adapting.md). Connecting your TAK and SitaWare: [docs/c2-bridges.md](docs/c2-bridges.md). New machine from bare hardware (Debian install, cloud-init seed, PXE) is its own project, EFDI-CLOUDINIT; Ansible: see `ansible/`.
 
 ## Layout
 
