@@ -25,7 +25,7 @@ case "$what" in
 esac
 envfile="${EFDI_C2_ENV:-$here/c2.env}"
 # shellcheck source=/dev/null
-if [[ -f "$envfile" ]]; then set -a; source "$envfile"; set +a; else echo "no settings file $envfile (copy c2.env.example): using the environment as it is" >&2; fi
+if [[ -f "$envfile" ]]; then . "$here/scripts/_env.sh"; efdi_load_env "$envfile"; else echo "no settings file $envfile (copy c2.env.example): using the environment as it is" >&2; fi
 export PYTHONPATH="$base:$base/control:$base/generated${PYTHONPATH:+:$PYTHONPATH}"
 cd "$base"
 exec python3 "$script" "${args[@]}" "$@"
