@@ -1716,6 +1716,11 @@ def track_to_cot(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> st
             for ring_lat, ring_lon in ring:
                 ET.SubElement(detail, "link", {"point": "{},{},{}".format(ring_lat, ring_lon, _hae(track))})
             ET.SubElement(detail, "__shapeExtras", {"cpvis": "false", "editable": "false"})
+            if style == "border":
+                # Hundreds of border lines each drew their own centre dot in WinTAK (seen 2026-11-16); ask the client to draw no
+                # label or centre marker for them. A guess from ATAK's drawing-tool details: check in WinTAK after "Clear content".
+                ET.SubElement(detail, "labels_on", {"value": "false"})
+                ET.SubElement(detail, "hideLabel")
             ET.SubElement(detail, "strokeColor", {"value": str(stroke)})
             ET.SubElement(detail, "strokeWeight", {"value": overlay_weight or ("4.0" if style == "border" and track.get("shape_color") == "red" else
                                                      {"wash": "1.0", "country": "2.0", "border": "3.0"}.get(style, "3.0"))})
