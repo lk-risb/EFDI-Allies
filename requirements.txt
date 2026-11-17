@@ -1,4 +1,4 @@
-# Runtime packages. Versions match EFDI-Core and EFDI-Edge.
+# Runtime packages. Versions match EFDI-Gateway and EFDI-Edge.
 eclipse-zenoh==1.9.0
 protobuf==7.35.1
 defusedxml==0.7.1

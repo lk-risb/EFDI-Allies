@@ -71,6 +71,6 @@ The bridges are Zenoh clients. `ZENOH_LOCAL_ENDPOINT` is your router (default `t
 
 Two bridges feeding the same TAK Server or SitaWare would draw every marker twice. Give each a `C2_FEED_PRIORITY` (a number): the lowest alive one feeds and the others stand by, so when it dies the next one takes over (the lease listens for 5 s before a new instance starts feeding; the takeover time itself is not measured). If an instance cannot see the others it feeds anyway: a blind C2 is worse than a doubly fed one (`protocols/vendors/random/feed_lease.py`).
 
-## What is shared with EFDI-Core
+## What is shared with EFDI-Gateway
 
-The files listed above are byte for byte the ones in EFDI-Core (`tools/shared-files.txt` there). A change to one is made in both repositories in the same pass. `scripts/run-c2.sh`, `scripts/tak-credentials.sh` and `c2.env.example` are shared too, and work the same in EFDI-Core (`scripts/run-c2.sh tak-out` there). Left out here on purpose: `tak_alert_layer.py` (GeoChat alerts from the Lithuanian air-raid sources) and everything that needs EFDI's admin console.
+The files listed above are byte for byte the ones in EFDI-Gateway (`tools/shared-files.txt` there). A change to one is made in both repositories in the same pass. `scripts/run-c2.sh`, `scripts/tak-credentials.sh` and `c2.env.example` are shared too, and work the same in EFDI-Gateway (`scripts/run-c2.sh tak-out` there). Left out here on purpose: `tak_alert_layer.py` (GeoChat alerts from the Lithuanian air-raid sources) and everything that needs EFDI's admin console.

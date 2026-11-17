@@ -59,16 +59,16 @@ protocols/
     it holds schemas not tied to one named source, always nested under
     vendors/ rather than at the top level. Mirrors EFDI's own
     compose/protocols/vendors/random/ and compose/schemas/vendors/random/.
-protocols/vendors/tak/cot.py        CoT XML → normalized tracks (pure decoder with `sniff`, route `cot.route.json`; same file as EFDI-Core)
-protocols/vendors/sitaware/nvg.py   NVG 2.0 XML → normalized tracks and overlay shapes (pure decoder with `sniff`, route `nvg.route.json`; same file as EFDI-Core)
-layers/vendors/      How things LOOK in a C2 system (pure: no sockets, no Zenoh; same files as EFDI-Core)
+protocols/vendors/tak/cot.py        CoT XML → normalized tracks (pure decoder with `sniff`, route `cot.route.json`; same file as EFDI-Gateway)
+protocols/vendors/sitaware/nvg.py   NVG 2.0 XML → normalized tracks and overlay shapes (pure decoder with `sniff`, route `nvg.route.json`; same file as EFDI-Gateway)
+layers/vendors/      How things LOOK in a C2 system (pure: no sockets, no Zenoh; same files as EFDI-Gateway)
   tak/tak_layer.py             Zenoh track → CoT XML (icons, shapes, remarks)
   tak/radar_marker.py          Radar beam angle and marker lifetime
   sitaware/sitaware_layer.py   Zenoh track → SitaWare NVG 2.0.2 items
   sitaware/nffi_layer.py       TAK users → NFFI feed for SitaWare force tracking
   sitaware/ffi_layer.py        The same feed as APP-11(D) FFI messages, the newer format
   sitaware/sitaware_profile.py SITAWARE_VERSION (6.21 or 6.22): the defaults of the SitaWare settings that differ between versions
-bridges/             Every CONNECTION, both ways (see docs/c2-bridges.md; same files as EFDI-Core)
+bridges/             Every CONNECTION, both ways (see docs/c2-bridges.md; same files as EFDI-Gateway)
   vendors/
     asterix/asterix_bridge.py    Relays a remote ASTERIX Zenoh feed onto a local one
     aaronia/aartos_bridge.py     Relays a remote AARTOS raw-sample Zenoh feed onto a local one
@@ -150,7 +150,7 @@ Everything talks to a Zenoh router of your own: `ZENOH_LOCAL_ENDPOINT` (default 
 
 ## The translator
 
-`translator/` is the one program that moves data between Zenoh and the protocol modules; it is the same `engine.py` and `main.py` as in EFDI-Core and
+`translator/` is the one program that moves data between Zenoh and the protocol modules; it is the same `engine.py` and `main.py` as in EFDI-Gateway and
 EFDI-Edge. A protocol module is pure: `decode(data, origin)` returns `[(record, hints)]`, the encoder is in the same file, and there is no Zenoh, socket,
 key, environment variable or state path in it. Its route (input key, output key, checks, message class) is a `<protocol>.route.json` beside it, and
 `translator/` finds routes by scanning `protocols/`, so a protocol is added by adding its folder; `translator/` is not edited.
@@ -165,7 +165,7 @@ python3 -m translator.main nffi cap        # only these
 
 `translator/fabric.py` is the one file that differs between repos: it holds this repo's Zenoh helpers (`ZENOH_LOCAL_ENDPOINT`, `DATA_NAMESPACE_PREFIX`,
 mTLS through `EFDI_CERT_DIR`) and the checks a route may name (`own_force`, `cap_inactive`, `twin`, `ghost`). Sources other than a Zenoh key (`tcp_connect`, `tcp_listen`) are chosen from the route's environment, e.g. `SAPIENT_HOST`
-or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (`pip install -r requirements-test.txt`; `tests/conftest.py` builds the protobuf bindings into `generated/`). The tests are the same files as in EFDI-Core and EFDI-Edge.
+or `SAPIENT_LISTEN_PORT`. Tests: `python3 -m pytest tests` (`pip install -r requirements-test.txt`; `tests/conftest.py` builds the protobuf bindings into `generated/`). The tests are the same files as in EFDI-Gateway and EFDI-Edge.
 
 **What you accept is your choice.** Out of the box the translator hides nothing: a hidden real target is worse than a duplicate marker. Switch
 duplicate handling on yourself with `TRANSLATOR_CHECKS`, for example `TRANSLATOR_CHECKS=twin,ghost`: `twin` drops a record without an ICAO address

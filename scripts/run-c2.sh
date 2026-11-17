@@ -9,7 +9,7 @@
 # EFDI_C2_ENV=path/to/file.env picks another settings file. Extra arguments go to the script (e.g. --verbose).
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-base="$here"; [[ -d "$here/compose/bridges" ]] && base="$here/compose"   # EFDI-Core keeps the code under compose/, EFDI-Allies at the top
+base="$here"; [[ -d "$here/compose/bridges" ]] && base="$here/compose"   # EFDI-Gateway keeps the code under compose/, EFDI-Allies at the top
 what="${1:-}"; shift || true
 case "$what" in
     tak-out)       script="bridges/vendors/tak/tak_bridge.py";         args=(--direction out) ;;

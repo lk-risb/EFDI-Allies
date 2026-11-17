@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BUILD = ROOT / "generated"        # where protocols/__init__.py looks for the bindings, as in EFDI-Core (compose/generated)
+BUILD = ROOT / "generated"        # where protocols/__init__.py looks for the bindings, as in EFDI-Gateway (compose/generated)
 
 
 def _protoc():

@@ -6,7 +6,7 @@ EFDI-Allies is the part of EFDI that a partner can run on their own. You point y
 
 ## What you need
 
-A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with venv (`scripts/setup.sh` installs `requirements.txt` and builds the protobuf bindings; `requirements-mgrs.txt` is the optional MGRS grid and needs a C compiler; tests: `requirements-test.txt`), and the C2 system you send to (TAK Server, SitaWare), if any. Everything else is configuration: the router address (`ZENOH_LOCAL_ENDPOINT`), your data namespace (`DATA_NAMESPACE_PREFIX`, `PARTNER_NAMESPACE`), your C2 address and certificates, a state directory (`POD_STATE_DIR`; without it state goes to `/tmp` and is lost on reboot). The same files run in EFDI-Core and EFDI-Edge; only the settings differ, and `translator/fabric.py` is the one file that is not byte for byte the same.
+A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with venv (`scripts/setup.sh` installs `requirements.txt` and builds the protobuf bindings; `requirements-mgrs.txt` is the optional MGRS grid and needs a C compiler; tests: `requirements-test.txt`), and the C2 system you send to (TAK Server, SitaWare), if any. Everything else is configuration: the router address (`ZENOH_LOCAL_ENDPOINT`), your data namespace (`DATA_NAMESPACE_PREFIX`, `PARTNER_NAMESPACE`), your C2 address and certificates, a state directory (`POD_STATE_DIR`; without it state goes to `/tmp` and is lost on reboot). The same files run in EFDI-Gateway and EFDI-Edge; only the settings differ, and `translator/fabric.py` is the one file that is not byte for byte the same.
 
 ## The pieces
 
@@ -81,9 +81,9 @@ These protect other people's data and your own. Weakening them makes your networ
 - **A failed read never means "empty".** Bridges that poll a feed must not retract markers when the fetch failed.
 - **Two bridges feeding one C2 need a priority.** Set `C2_FEED_PRIORITY` so only one draws at a time (see c2-bridges.md).
 
-## Keep in step with EFDI-Core
+## Keep in step with EFDI-Gateway
 
-The files listed in `tools/shared-files.txt` of EFDI-Core are byte for byte the same in both repositories. If you only run Allies, treat them as yours and change them freely. If you want updates from EFDI-Core later, keep your changes in your own module (a hook, a route file, a layer of your own) rather than in a shared file, so a new version can be copied over without a merge.
+The files listed in `tools/shared-files.txt` of EFDI-Gateway are byte for byte the same in both repositories. If you only run Allies, treat them as yours and change them freely. If you want updates from EFDI-Gateway later, keep your changes in your own module (a hook, a route file, a layer of your own) rather than in a shared file, so a new version can be copied over without a merge.
 
 ## What is not here
 
