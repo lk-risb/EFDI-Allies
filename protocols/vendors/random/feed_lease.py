@@ -1,7 +1,9 @@
 """One gateway at a time feeds each C2 instance; the others stand by with the full picture and take over when it goes.
 
 Every gateway that could feed a C2 instance (one TAK Server, say) announces itself with a Zenoh liveliness token
-`<its root>/_meta/c2-feeder/<target id>/<priority>-<gateway name>` and watches the same key of every other gateway. The feeder is the lowest
+`<prefix>/_lease/c2-feeder/<target id>/<priority>-<gateway name>` and watches the same key of every other gateway. The prefix is the parent of
+the gateway's root (`xx/org` for `xx/org/gateway4`), so the token is outside every gateway's own root: a gateway refuses writes into its own
+root from upstream (`pod-upstream-no-own-write`), and the swarm routers deny `**/_meta/**`; `<prefix>/_lease/**` is the one key both allow. The feeder is the lowest
 `<priority>-<name>` alive: the same answer on every gateway, with nothing to configure and no gateway marked as the main one. A token disappears
 when its gateway's service, router or link is gone, so the next one starts sending within the router's lease time.
 
@@ -16,6 +18,10 @@ only updates). Plain TCP has no such identity: there the id is the address, or `
 Fail open, on purpose: if the lease cannot be set up, or the gateways cannot see each other (a cut between sites), each one feeds. A C2 fed twice
 shows the same markers (same uid) and is still right; a C2 nobody feeds is blind. For the first SETTLE_S seconds a gateway only listens, so a
 restart does not send before it knows who else is there.
+
+The same lease decides which gateway translates a source (kind `translate`, `Leases`): two gateways that both receive one edge router or one peer
+would otherwise each re-key it under their own root, and every subscriber of the prefix would see it twice. The gateway that does not hold the
+lease stays subscribed (warm) and only skips the put, so it takes over within the router's lease time plus SETTLE_S.
 """
 from __future__ import annotations
 
@@ -52,12 +58,22 @@ def holder(candidates) -> str | None:
     return min(candidates) if candidates else None
 
 
+def lease_prefix(root: str) -> str:
+    """Where the tokens live: the parent of the gateway's root (`xx/org/gateway4` -> `xx/org`), shared by the gateways of one prefix."""
+    root = root.strip("/")
+    return root.rsplit("/", 1)[0] if "/" in root else root
+
+
+def safe_target(target: str) -> str:
+    """A source root such as `lt/sp/sp-rutc50-edge` as one key chunk."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", target.strip("/"))[:120] or "none"
+
+
 class FeedLease:
-    def __init__(self, session, root: str, target: str, name: str, now=time.monotonic, log=print) -> None:
+    def __init__(self, session, root: str, target: str, name: str, now=time.monotonic, log=print, kind: str = "c2-feeder") -> None:
         self.me = candidate(name)
-        self.root, self.target = root.strip("/"), target
-        self.key = "{}/_meta/c2-feeder/{}/{}".format(self.root, target, self.me)
-        self.watch = "**/_meta/c2-feeder/{}/*".format(target)
+        self.root, self.target, self.kind = root.strip("/"), target, kind
+        self.key, self.watch = self._keys(target)
         self._session, self._now, self._log = session, now, log
         self._alive: set[str] = set()
         self._lock = threading.Lock()
@@ -92,14 +108,17 @@ class FeedLease:
         with self._lock:
             self._alive.clear()
         self.target = target
-        self.key = "{}/_meta/c2-feeder/{}/{}".format(self.root, target, self.me)
-        self.watch = "**/_meta/c2-feeder/{}/*".format(target)
+        self.key, self.watch = self._keys(target)
         self._was = None
         if self._enabled:
             self._enabled = False
             self.start()
         else:
             self._started = self._now()
+
+    def _keys(self, target: str) -> tuple[str, str]:
+        base = "{}/_lease/{}/{}".format(lease_prefix(self.root), self.kind, target)
+        return "{}/{}".format(base, self.me), base + "/*"
 
     def on_token(self, key: str, alive: bool) -> None:
         name = key.rsplit("/", 1)[-1]
@@ -117,8 +136,27 @@ class FeedLease:
             mine = False                                   # still listening for who else is there
         if mine != self._was:
             self._was = mine
-            self._log("feed lease {}: {}".format(self.key.rsplit("/", 2)[-2], "this gateway feeds" if mine else "standing by, {} feeds".format(first or "nobody yet")), flush=True)
+            self._log("{} lease {}: {}".format(self.kind, self.key.rsplit("/", 2)[-2], "this gateway holds it" if mine else "standing by, {} holds it".format(first or "nobody yet")), flush=True)
         return mine
+
+
+class Leases:
+    """One lease per source, made on first use (a relay peer or an edge root appears at run time): `holding(target)` says whether this gateway
+    re-keys that source now. A new source is held back for SETTLE_S while this gateway listens for the others (fail open after that)."""
+
+    def __init__(self, session, root: str, kind: str = "translate", name: str | None = None, log=print) -> None:
+        self.session, self.root, self.kind, self.log = session, root.strip("/"), kind, log
+        self.name = name or self.root.rsplit("/", 1)[-1]
+        self._leases: dict[str, FeedLease] = {}
+        self._lock = threading.Lock()
+
+    def holding(self, target: str) -> bool:
+        target = safe_target(target)
+        with self._lock:
+            lease = self._leases.get(target)
+            if lease is None:
+                lease = self._leases[target] = FeedLease(self.session, self.root, target, self.name, log=self.log, kind=self.kind).start()
+        return lease.holding()
 
 
 def gate_for_sender(lease: FeedLease, sender, kind: str):

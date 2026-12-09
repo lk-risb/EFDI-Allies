@@ -34,14 +34,14 @@ def test_both_gateways_agree_on_one_feeder_and_the_other_takes_over(monkeypatch)
     clock = Clock()
     a, b = lease("gw-a", clock), lease("gw-b", clock)
     for one in (a, b):                                  # each sees the other's token
-        one.on_token("x/_meta/c2-feeder/abc123/" + a.me, True)
-        one.on_token("y/_meta/c2-feeder/abc123/" + b.me, True)
+        one.on_token("xx/org/_lease/c2-feeder/abc123/" + a.me, True)
+        one.on_token("xx/org/_lease/c2-feeder/abc123/" + b.me, True)
     assert not a.holding() and not b.holding()          # still listening
     clock.t = fl.SETTLE_S + 1
     assert a.holding() and not b.holding()
-    b.on_token("x/_meta/c2-feeder/abc123/" + a.me, False)      # gw-a is gone
+    b.on_token("xx/org/_lease/c2-feeder/abc123/" + a.me, False)      # gw-a is gone
     assert b.holding()
-    b.on_token("x/_meta/c2-feeder/abc123/" + a.me, True)       # and back: it feeds again, gw-b stands by
+    b.on_token("xx/org/_lease/c2-feeder/abc123/" + a.me, True)       # and back: it feeds again, gw-b stands by
     assert not b.holding()
 
 
@@ -112,7 +112,7 @@ def test_two_gateways_that_dial_one_tak_server_by_different_addresses_end_up_on_
         peer_fingerprint = None
 
     leases, senders = [], []
-    for name, address in (("gw-a", "192.0.2.10"), ("gw-b", "198.51.100.10")):
+    for name, address in (("gw-a", "192.0.2.41"), ("gw-b", "198.51.100.2")):
         one = fl.FeedLease(None, "xx/org/" + name, fl.target_id("tak", [(address, 8089)]), name, now=clock, log=lambda *a, **k: None)
         one._started = clock()
         leases.append(one)
