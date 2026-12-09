@@ -12,7 +12,8 @@ import threading
 from protocols.vendors.random.data_stats import record_out
 
 # one stats file per sender process (tak_layer, tak_alert_layer): processes sharing a file would overwrite each other
-_STATS_KEY = "egress-c2-tak-push-" + os.path.basename(sys.argv[0]).removesuffix(".py")
+# one counter file per process: TAK server rows run the same script once per row (TAK_ROW), and the files are overwritten, not summed
+_STATS_KEY = "egress-c2-tak-push-" + os.path.basename(sys.argv[0]).removesuffix(".py") + ("-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else "")
 RECONNECT_S    = 5
 SEND_TIMEOUT_S = 10
 TAK_QUEUE_MAX  = 10000   # bounded CoT backlog; drops oldest when a link stalls

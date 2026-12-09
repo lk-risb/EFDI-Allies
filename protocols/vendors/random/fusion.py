@@ -61,11 +61,13 @@ Twin suppression (duplicate suppression, whatever feeds it):
 
 Cross-source correlation (the C2 output only; partners still get every copy):
   The same target reported by two different sources (two radars with different protocols, a CoT unit and a SAPIENT sensor, an NVG
-  marker and a camera) is drawn once. CrossSourceIndex pairs tracks of the same dimension and different sources whose positions agree
-  after dead-reckoning (FUSION_MERGE_AIR_M / FUSION_MERGE_SURFACE_M), whose speed and heading agree and whose declared affiliations do
-  not conflict. Each source may contribute only ONE track to a group (a source does not report one target twice, so two tracks of one
-  source in the group are two targets), and no unrelated track may stand within 3 gates. The more independent sources agree, the sooner
-  the group is merged. An ICAO-keyed track stays; else the copy that declares more; the other goes on the twin topic.
+  marker and a camera) is drawn once. correlate.py decides which copies are one object (a two-model filter per copy, a gate in units of
+  each report's own position error, sensor and clock offsets learned per pair of air sources, a least-cost assignment of each source's
+  copies per tick). CrossSourceIndex adds the hard rules on top: the same dimension, different sources (at most one track per source per
+  object), no conflicting affiliation, identity, altitude, speed or heading, never two ICAO-keyed tracks, a hard distance cap, and no
+  merge while another copy of the same source fits almost as well. A group must hold FUSION_MERGE_CONFIRM_S over FUSION_MERGE_CONFIRM_N
+  reports (halved with three sources). An ICAO-keyed track stays; else the copy that declares more; the others go on the twin topic with
+  the offset to the combined position, which the layers apply to the kept marker; a release is announced too.
   FUSION_CROSS_SOURCE=0 turns it off.
 
 Echo filter - Recognise our own tracks (sensors, alert zones, markers) when a partner sends them back.
@@ -160,6 +162,7 @@ Run:
 """
 
 import argparse
+from collections import deque
 import json
 import math
 import os
@@ -177,6 +180,7 @@ from namespace_prefix import topic_root
 from protocols.vendors.random.gateway import open_session, publish_collection, subscribe
 from protocols.vendors.random import region_geometry
 from protocols.vendors.random.track_views import add_version, semantic_topic, strip_version
+from protocols.vendors.random.correlate import Correlator, Params
 
 TOPIC_ROOT = topic_root()
 
@@ -322,6 +326,7 @@ class TwinSuppressions:
         self._until: dict = {}
         self._military: dict = {}       # icao24 -> time the announcement runs out
         self._also: dict = {}           # kept uid -> {source of a merged copy: time the announcement runs out}
+        self._fused: dict = {}          # kept uid -> (dlat, dlon, ce_m, time the announcement runs out): move the marker to the combined position
         self._lock = threading.Lock()
 
     def on_sample(self, sample) -> None:
@@ -332,9 +337,20 @@ class TwinSuppressions:
             return
         if uid:
             with self._lock:
+                if body.get("release"):                     # the copy is its own object again: draw it now, not when the hold runs out
+                    self._until.pop(str(uid), None)
+                    if keeper and source:
+                        self._also.get(str(keeper), {}).pop(str(source)[:40], None)
+                    return
                 self._until[str(uid)] = time.time() + self._ttl
                 if keeper and source:
                     self._also.setdefault(str(keeper), {})[str(source)[:40]] = time.time() + self._ttl
+                    try:
+                        dlat, dlon, ce = float(body["fused_dlat"]), float(body["fused_dlon"]), float(body.get("fused_ce_m") or 0.0)
+                        if math.isfinite(dlat) and math.isfinite(dlon) and abs(dlat) < 0.02 and abs(dlon) < 0.05:
+                            self._fused[str(keeper)] = (dlat, dlon, ce, time.time() + self._ttl)
+                    except (KeyError, TypeError, ValueError):
+                        pass
 
     def on_military(self, sample) -> None:
         try:
@@ -364,6 +380,22 @@ class TwinSuppressions:
                 entries.pop(source)
             return sorted(entries)
 
+    def fused_position(self, track: dict, now: float | None = None) -> dict | None:
+        """The kept copy moved to the combined position of the copies merged into it: {"lat_deg", "lon_deg", "position_ce_m"}, or None
+        when nothing is merged into it. Fusion sends the offset (combined minus kept), applied to each new report of the kept copy."""
+        now = time.time() if now is None else now
+        uid = str(track.get("uid") or track.get("icao24") or "")
+        with self._lock:
+            entry = self._fused.get(uid)
+            if entry is None or entry[3] <= now or not self._also.get(uid):
+                self._fused.pop(uid, None)
+                return None
+        try:
+            lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return {"lat_deg": lat + entry[0], "lon_deg": lon + entry[1], "position_ce_m": entry[2]}
+
     def is_suppressed(self, track: dict, now: float | None = None) -> bool:
         if track.get("icao24") or not track.get("uid"):
             return False
@@ -374,19 +406,41 @@ class TwinSuppressions:
 
 # Cross-source correlation: one target reported by two feeds (two radars with different protocols, a CoT unit and a SAPIENT sensor, an NVG
 # marker and a camera) is drawn once on the C2s. The copy that declares less is announced on the twin topic, which the output layers already
-# honour; partners read the keys directly and still get every copy in every format. Conservative on purpose: different SOURCES only, the
-# same dimension, a position gate after dead-reckoning, speed and heading must agree when both give them, declared affiliations must not
-# conflict, and the pairing must be one-to-one (a copy that fits two candidates, or a candidate that fits two copies, merges nothing).
+# honour; partners read the keys directly and still get every copy in every format. Which copies are one object is decided by correlate.py
+# (filters, a gate in units of each report's error, sensor and clock offsets per source pair, least-cost assignment per tick); the rules
+# below are hard limits on top of it: different SOURCES only, the same dimension, declared affiliations, identities, altitudes and speeds must
+# not conflict, a hard distance cap, and an unambiguous pairing (another copy of the same source that fits almost as well merges nothing).
 CROSS_ENABLED = os.environ.get("FUSION_CROSS_SOURCE", "1") != "0"
-CROSS_AIR_M = float(os.environ.get("FUSION_MERGE_AIR_M", "100"))
-CROSS_SURFACE_M = float(os.environ.get("FUSION_MERGE_SURFACE_M", "25"))
+CROSS_AIR_M = float(os.environ.get("FUSION_MERGE_AIR_M", "1500"))              # hard cap: air copies further apart are never one object
+CROSS_SURFACE_M = float(os.environ.get("FUSION_MERGE_SURFACE_M", "150"))       # the same for land and sea
 CROSS_ALT_M = float(os.environ.get("FUSION_MERGE_ALT_M", "300"))               # two air tracks that both give an altitude and differ by more are two objects
-CROSS_CONFIRM_S = float(os.environ.get("FUSION_MERGE_CONFIRM_S", "10"))      # a pair must hold this long (and CROSS_CONFIRM_N reports) before it is merged
-CROSS_CONFIRM_N = int(os.environ.get("FUSION_MERGE_CONFIRM_N", "3"))
-_CROSS_CROWD = 3.0              # another track within this many gates of either copy means a formation: merge nothing
-CROSS_MAX_AGE_S = float(os.environ.get("FUSION_MERGE_MAX_AGE_S", "30"))
-_CROSS_HYSTERESIS = 2.0         # a standing pair stays one pair until the copies drift this many gates apart
-_CROSS_CELL = 0.05              # degrees; candidates come from the 5 x 5 cells around a track
+CROSS_CONFIRM_S = float(os.environ.get("FUSION_MERGE_CONFIRM_S", "5"))       # a pair must hold this long (and CROSS_CONFIRM_N reports) before it is merged
+CROSS_CONFIRM_N = int(os.environ.get("FUSION_MERGE_CONFIRM_N", "2"))          # (10 s / 3 before 2026-11-20: the error-based gate made the longer hold cost recall, not safety)
+CROSS_MAX_AGE_S = float(os.environ.get("FUSION_MERGE_MAX_AGE_S", "30"))      # a copy not heard for this long is forgotten
+CROSS_AMBIGUITY = float(os.environ.get("FUSION_MERGE_AMBIGUITY", "2.0"))     # d2: another copy of one source this close to the chosen one = ambiguous
+CROSS_TICK_S = float(os.environ.get("FUSION_MERGE_TICK_S", "1.0"))           # the assignment runs at most this often, over every copy reported since
+CROSS_CE_AIR_M = float(os.environ.get("FUSION_CE_AIR_M", "50"))              # position error (one sigma) of a copy that states none
+CROSS_CE_SURFACE_M = float(os.environ.get("FUSION_CE_SURFACE_M", "10"))
+CROSS_BIAS_AIR_M = float(os.environ.get("FUSION_BIAS_AIR_M", "300"))         # prior sensor offset between two air sources; 0 = none learned
+CROSS_BIAS_SURFACE_M = float(os.environ.get("FUSION_BIAS_SURFACE_M", "0"))   # land and sea units report GPS: no offset learned by default
+CROSS_CLOCK_S = float(os.environ.get("FUSION_CLOCK_SIGMA_S", "0.5"))         # prior clock offset between two sources; 0 = none learned
+CROSS_FUSED_MAX_M = float(os.environ.get("FUSION_FUSED_MAX_M", "1000"))      # the kept marker is moved to the combined position by at most this
+
+
+def _ce_sources(text: str) -> dict:
+    """FUSION_CE_SOURCES="adsb=30,radar-vilnius=150": a one-sigma position error per source, for feeds that state none."""
+    out = {}
+    for part in text.split(","):
+        name, _, value = part.partition("=")
+        try:
+            if name.strip() and float(value) > 0:
+                out[name.strip()] = float(value)
+        except ValueError:
+            continue
+    return out
+
+
+CROSS_CE_SOURCES = _ce_sources(os.environ.get("FUSION_CE_SOURCES", ""))
 _STATIC_TOPIC_PARTS = ("status", "strike", "event", "zone", "sensor", "alert", "weather", "route", "trail", "suppress")
 
 
@@ -428,37 +482,111 @@ def _altitude_m(track: dict):
     return None
 
 
-class CrossSourceIndex:
-    def __init__(self, enabled: bool = CROSS_ENABLED):
-        self._enabled = enabled
-        self._tracks: dict = {}        # uid -> entry
-        self._next_expire = 0.0
-        self._cells: dict = {}         # (dim, i, j) -> set(uid)
-        self._pairs: dict = {}         # loser uid -> keeper uid (hysteresis)
-        self._keepers: dict = {}       # keeper uid -> {loser uids}: the reverse of _pairs, so no decision scans every pair
-        self._pending: dict = {}       # (loser, keeper) -> [first seen, reports]: a pair is merged only after it has held
-        self._detail: dict = {}        # loser uid -> {"keeper": uid, "source": source of the loser} for the announcement
-        self._lock = threading.Lock()
+def _ce_of(track: dict, source: str):
+    """One-sigma horizontal position error in metres: the copy's own (`ce_m`/`ce`), a 95 % radius it states (ADS-B NACp, SAPIENT), the
+    source's configured value, or None (the dimension's default)."""
+    for key, scale in (("ce_m", 1.0), ("ce", 1.0), ("position_accuracy_m", 1 / 2.4477), ("position_uncertainty_m", 1 / 2.4477)):
+        value = track.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+            return float(value) * scale
+    return CROSS_CE_SOURCES.get(source)
 
-    @staticmethod
-    def _cell(dim, lat, lon):
-        return (dim, int(math.floor(lat / _CROSS_CELL)), int(math.floor(lon / _CROSS_CELL)))
+
+def _report_time(track: dict, now: float) -> float:
+    """The time the position is valid: the track's own `_ts` when it is plausible (within a minute behind, 5 s ahead), else arrival."""
+    ts = track.get("_ts")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and now - 60.0 <= ts <= now + 5.0:
+        return float(ts)
+    return now
+
+
+def _cross_veto(a, b):
+    """The hard rules: a reason when copies a and b can never be one object, whatever correlate.py computes."""
+    x, y = a.attrs, b.attrs
+    if x["dim"] != y["dim"]:
+        return "dimension"
+    if a.source == b.source:
+        return "same-source"                    # a source does not report one target twice
+    if x["aff"] and y["aff"] and x["aff"] != y["aff"]:
+        return "affiliation"
+    if x["keyed"] and y["keyed"]:
+        return "two-icao"                       # two ICAO-keyed aircraft are the ICAO fusion's business
+    if x["simulated"] != y["simulated"]:
+        return "simulated"
+    if x["dim"] == "air" and x["alt"] is not None and y["alt"] is not None and abs(x["alt"] - y["alt"]) > CROSS_ALT_M:
+        return "altitude"                       # a drone under an airliner is not the airliner
+    if any(x["ident"][k] != y["ident"][k] for k in x["ident"] if k in y["ident"]):
+        return "identity"                       # two different MMSI, call signs or registrations are two objects, however close
+    if x["speed_known"] and y["speed_known"] and abs(x["speed"] - y["speed"]) > max(5.0, 0.3 * max(x["speed"], y["speed"])):
+        return "speed"                          # a hovering or parked one beside a moving one is not the moving one
+    if x["heading"] is not None and y["heading"] is not None and x["speed"] > 2 and y["speed"] > 2 \
+            and _heading_diff(x["heading"], y["heading"]) > 45.0:
+        return "heading"
+    t = max(x["t"], y["t"])
+    la, lo = _extrapolate_pos(x["lat"], x["lon"], x["speed"], x["heading"], t - x["t"])
+    lb, ob = _extrapolate_pos(y["lat"], y["lon"], y["speed"], y["heading"], t - y["t"])
+    if _km(la, lo, lb, ob) * 1000.0 > (CROSS_AIR_M if x["dim"] == "air" else CROSS_SURFACE_M):
+        return "distance"
+    return None
+
+
+class CrossSourceIndex:
+    """Fusion side of cross-source correlation: observe() every track; it returns the uids of the copies merged into another source's
+    track (to announce on the twin topic). correlate.Correlator decides which copies are one object; this class adds the hard rules
+    (_cross_veto), the ambiguity rule, the confirmation hold and the choice of the kept copy."""
+
+    def __init__(self, enabled: bool = CROSS_ENABLED, trace_max: int = 0):
+        self._enabled = enabled
+        self._corr = Correlator(Params(default_ce_m={"air": CROSS_CE_AIR_M, "surface": CROSS_CE_SURFACE_M}, stale_s=CROSS_MAX_AGE_S,
+                                       bias_sigma_m={"air": CROSS_BIAS_AIR_M, "surface": CROSS_BIAS_SURFACE_M},
+                                       time_sigma_s=CROSS_CLOCK_S, trace_max=trace_max), veto=_cross_veto)
+        self._last_tick = -math.inf
+        self._rows: set = set()            # uids reported since the last review
+        self._pairs: dict = {}             # loser uid -> keeper uid (announced)
+        self._keepers: dict = {}           # keeper uid -> {loser uids}: the reverse of _pairs
+        self._pending: dict = {}           # loser uid -> [system, first seen, reports, last seen]: merged only after the pair has held
+        self._detail: dict = {}            # loser uid -> {"keeper": uid, "source": source of the loser} for the announcement
+        self.decisions: deque = deque(maxlen=1000)   # merge and release records, for the verbose log
+        self.released: dict = {}           # loser uid -> its last detail, released since the caller last drained it: draw them again now
+        self._lock = threading.Lock()
 
     def describe(self, uid: str) -> dict:
         """What the announcement of a merged copy says: the track it was merged into and the source it came from."""
         with self._lock:
             return dict(self._detail.get(str(uid), {}))
 
+    def fused(self, uid: str) -> dict:
+        """How far the combined position of a merged copy's group lies from the kept copy (degrees, capped), for the C2 marker."""
+        with self._lock:
+            keeper = self._pairs.get(str(uid))
+            name = self._corr.system_of.get(keeper) if keeper else None
+            if not name or keeper not in self._corr.entities:
+                return {}
+            t = max(self._corr.entities[k].t for k in self._corr.systems[name])
+            est = self._corr.estimate(name, t)
+            lat, lon = self._corr.position(keeper, t)
+            if _km(lat, lon, est["lat"], est["lon"]) * 1000.0 > CROSS_FUSED_MAX_M:
+                return {}
+            return {"fused_dlat": est["lat"] - lat, "fused_dlon": est["lon"] - lon, "fused_ce_m": round(est["ce_m"], 1)}
+
+    def trace(self) -> list:
+        """The correlator's trace records (kept only when trace_max > 0)."""
+        with self._lock:
+            return list(self._corr.trace)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"correlator": self._corr.snapshot(), "pairs": dict(self._pairs), "pending": dict(self._pending)}
+
     def forget(self, uid: str) -> None:
         with self._lock:
             self._drop(uid)
 
     def _drop(self, uid: str) -> None:
-        entry = self._tracks.pop(uid, None)
-        if entry:
-            self._cells.get(entry["cell"], set()).discard(uid)
-        self._pair_del(uid)
-        self._detail.pop(uid, None)
+        self._corr.forget(uid)
+        self._release_involving(uid)
+        self._pending.pop(uid, None)
+        self._rows.discard(uid)
 
     def observe(self, track: dict, now: float | None = None, topic: str | None = None) -> list:
         """The uids of loose copies that duplicate another source's track (to announce); empty most of the time."""
@@ -485,109 +613,105 @@ class CrossSourceIndex:
             heading = None if heading is None else float(heading)
         except (TypeError, ValueError):
             return []
-        entry = {"uid": uid, "seen": now, "lat": lat, "lon": lon, "speed": speed, "heading": heading, "dim": dim,
-                 "source": _source_of(topic), "aff": _affiliation_of(track, topic), "keyed": bool(track.get("icao24")),
-                 "rank": _rank(track, topic), "cell": self._cell(dim, lat, lon), "alt": _altitude_m(track),
-                 "speed_known": track.get("speed_ms") is not None, "ident": _identity_of(track)}
-        if not entry["source"]:
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90):
             return []
+        source = _source_of(topic)
+        if not source:
+            return []
+        t = _report_time(track, now)
+        attrs = {"dim": dim, "aff": _affiliation_of(track, topic), "keyed": bool(track.get("icao24")), "rank": _rank(track, topic),
+                 "alt": _altitude_m(track), "speed": speed, "speed_known": track.get("speed_ms") is not None, "heading": heading,
+                 "ident": _identity_of(track), "simulated": bool(track.get("simulated")), "lat": lat, "lon": lon, "t": t}
         with self._lock:
-            old = self._tracks.get(uid)
-            if old:
-                self._cells.get(old["cell"], set()).discard(uid)
-            self._tracks[uid] = entry
-            self._cells.setdefault(entry["cell"], set()).add(uid)
-            self._expire(now)
-            return self._decide(entry, now)
+            if self._corr.ingest(uid, source, dim, t, lat, lon, ce=_ce_of(track, source),
+                                 course=heading if track.get("speed_ms") is not None else None,
+                                 speed=speed if heading is not None and track.get("speed_ms") is not None else None, attrs=attrs):
+                self._rows.add(uid)
+            if now - self._last_tick >= CROSS_TICK_S:
+                self._last_tick = now
+                before = len(self._corr.entities)
+                changed = self._corr.tick(now)
+                if len(self._corr.entities) != before:          # the tick dropped stale copies: release their pairs
+                    for gone in [k for k in list(self._pairs) + list(self._keepers) if k not in self._corr.entities]:
+                        self._release_involving(gone)
+                        self._pending.pop(gone, None)
+                self._review(now, self._rows | set(changed))
+                self._rows = set()
+            keeper = self._pairs.get(uid) or (uid if uid in self._keepers else None)
+            return sorted(self._keepers.get(keeper, ())) if keeper else []
 
-    def _expire(self, now: float) -> None:
-        # At most once a minute. (It used to run whenever the track count was a multiple of 64: at a steady count such as 8,000 that is every
-        # report, a full scan each time; measured 1.4 ms per report at 4,000 targets, ~100 us once fixed.)
-        if now < self._next_expire:
+    # The review after each tick: which merged copies are announced.
+
+    def _review(self, now: float, touched: set) -> None:
+        corr = self._corr
+        names = {corr.system_of.get(k) for k in touched} - {None}
+        for k in touched:
+            name = corr.system_of.get(k)
+            if name is None or len(corr.systems[name]) < 2:
+                self._release_involving(k)
+                self._pending.pop(k, None)
+        for name in sorted(names):
+            if name in corr.systems:
+                self._review_system(name, now, touched)
+
+    def _ambiguous(self, members: list) -> bool:
+        """Another copy of one member's source fits a second member almost as well as that member does: two targets, or one, cannot be
+        told apart (a pair, a convoy): merge nothing."""
+        corr = self._corr
+        inside = {m.key for m in members}
+        for a in members:
+            for b in members:
+                if a is b or a.source == b.source:
+                    continue
+                d_ab = corr.pair_d2(a, b)
+                for key in corr._near(a):
+                    x = corr.entities.get(key)
+                    if x is None or key in inside or x.source != b.source or _cross_veto(a, x):
+                        continue
+                    if corr.pair_d2(a, x) < d_ab + CROSS_AMBIGUITY:
+                        return True
+        return False
+
+    def _review_system(self, name: str, now: float, touched: set) -> None:
+        corr = self._corr
+        members = [corr.entities[k] for k in sorted(corr.systems[name])]
+        uids = {m.key for m in members}
+        if self._ambiguous(members):
+            for m in members:
+                if m.key in self._pairs or m.key in self._keepers:
+                    self.decisions.append({"stage": "release", "a": m.key, "b": name, "test": "ambiguous", "pass": False})
+                self._release_involving(m.key)
+                self._pending.pop(m.key, None)
             return
-        self._next_expire = now + 60.0
-        for stale in [k for k, v in self._pending.items() if now - v[2] > CROSS_MAX_AGE_S]:
-            self._pending.pop(stale, None)
-        for uid in [u for u, e in self._tracks.items() if now - e["seen"] > 3600]:
-            self._drop(uid)
-
-    def _close(self, a: dict, b: dict, now: float, scale: float = 1.0) -> bool:
-        if a["dim"] != b["dim"] or a["source"] == b["source"] or abs(a["seen"] - b["seen"]) > CROSS_MAX_AGE_S:
-            return False
-        if now - a["seen"] > CROSS_MAX_AGE_S or now - b["seen"] > CROSS_MAX_AGE_S:
-            return False
-        if a["aff"] and b["aff"] and a["aff"] != b["aff"]:
-            return False
-        if a["keyed"] and b["keyed"]:
-            return False                        # two ICAO-keyed aircraft are the ICAO fusion's business
-        if a["dim"] == "air" and a.get("alt") is not None and b.get("alt") is not None and abs(a["alt"] - b["alt"]) > CROSS_ALT_M:
-            return False                        # a drone under an airliner is not the airliner: same place, different height
-        if any(a["ident"][k] != b["ident"][k] for k in a["ident"] if k in b["ident"]):
-            return False                        # two different MMSI, call signs or registrations are two objects, however close
-        if a["speed_known"] and b["speed_known"] and abs(a["speed"] - b["speed"]) > max(5.0, 0.3 * max(a["speed"], b["speed"])):
-            return False                        # a hovering or parked one beside a moving one is not the moving one
-        la, lo = _extrapolate_pos(a["lat"], a["lon"], a["speed"], a["heading"], now - a["seen"])
-        lb, ob = _extrapolate_pos(b["lat"], b["lon"], b["speed"], b["heading"], now - b["seen"])
-        gate = (CROSS_AIR_M if a["dim"] == "air" else CROSS_SURFACE_M) * scale
-        if _km(la, lo, lb, ob) * 1000.0 > gate:
-            return False
-        if a["heading"] is not None and b["heading"] is not None and a["speed"] > 2 and b["speed"] > 2:
-            if _heading_diff(a["heading"], b["heading"]) > 45.0 or abs(a["speed"] - b["speed"]) > max(5.0, 0.3 * max(a["speed"], b["speed"])):
-                return False
-        return True
-
-    def _candidates(self, entry: dict, now: float, scale: float = 1.0) -> list:
-        _, ci, cj = entry["cell"]
-        found = []
-        for di in range(-2, 3):
-            for dj in range(-2, 3):
-                for uid in self._cells.get((entry["dim"], ci + di, cj + dj), ()):
-                    other = self._tracks.get(uid)
-                    if other and uid != entry["uid"] and self._close(entry, other, now, scale):
-                        found.append(other)
-        return found
-
-    @staticmethod
-    def _keeper(a: dict, b: dict) -> tuple:
-        """(keeper, loser): an ICAO-keyed track always stays; else the copy that declares more; ties go to the smaller uid."""
-        if a["keyed"] != b["keyed"]:
-            return (a, b) if a["keyed"] else (b, a)
-        return (a, b) if (-a["rank"], a["uid"]) <= (-b["rank"], b["uid"]) else (b, a)
-
-    def _cluster(self, entry: dict, now: float, scale: float = 1.0) -> dict | None:
-        """The tracks that look like one target: everything that agrees with `entry` (or with a member) in position, speed, heading and
-        affiliation. Valid only when each member comes from a DIFFERENT source (a source does not report one target twice: two tracks
-        of one source in the group are two targets), at most one is ICAO-keyed, and no other track stands within 3 gates of a member
-        (a pair, a convoy). None means 'not decidable': merge nothing."""
-        members = {entry["uid"]: entry}
-        frontier = [entry]
-        while frontier:
-            current = frontier.pop()
-            for other in self._candidates(current, now, scale):
-                if other["uid"] not in members:
-                    members[other["uid"]] = other
-                    frontier.append(other)
-                    if len(members) > 8:
-                        return None
-        if len(members) < 2:
-            return members
-        sources = [m["source"] for m in members.values()]
-        if len(set(sources)) != len(sources) or sum(1 for m in members.values() if m["keyed"]) > 1:
-            return None
-        for member in members.values():
-            _, ci, cj = member["cell"]
-            gate = (CROSS_AIR_M if member["dim"] == "air" else CROSS_SURFACE_M) * _CROSS_CROWD * max(1.0, scale / _CROSS_CROWD)
-            la, lo = _extrapolate_pos(member["lat"], member["lon"], member["speed"], member["heading"], now - member["seen"])
-            for di in range(-2, 3):
-                for dj in range(-2, 3):
-                    for uid in self._cells.get((member["dim"], ci + di, cj + dj), ()):
-                        other = self._tracks.get(uid)
-                        if not other or uid in members or now - other["seen"] > CROSS_MAX_AGE_S:
-                            continue
-                        lb, ob = _extrapolate_pos(other["lat"], other["lon"], other["speed"], other["heading"], now - other["seen"])
-                        if _km(la, lo, lb, ob) * 1000.0 <= gate:
-                            return None
-        return members
+        held = [m for m in members if m.key in self._keepers and m.key not in self._pairs]
+        keeper = held[0] if len(held) == 1 else min(members, key=lambda m: (not m.attrs["keyed"], -m.attrs["rank"], m.key))
+        need_s, need_n = (CROSS_CONFIRM_S, CROSS_CONFIRM_N) if len(members) == 2 else (CROSS_CONFIRM_S / 2, max(1, CROSS_CONFIRM_N - 1))
+        for loser in [k for k in self._keepers.get(keeper.key, set()) if k not in uids]:
+            self._release(loser)
+        for m in members:
+            uid = m.key
+            if m is keeper or m.attrs["keyed"]:
+                if uid in self._pairs:
+                    self._release(uid)
+                continue
+            if uid in self._pairs:
+                if self._pairs[uid] != keeper.key:
+                    self._pair_set(uid, keeper.key)          # the group stands, its kept copy changed
+                    self._detail[uid] = {"keeper": keeper.key, "source": m.source}
+                continue
+            record = self._pending.get(uid)
+            if record is None or record[0] != name or now - record[3] > CROSS_MAX_AGE_S:
+                record = self._pending[uid] = [name, now, 0, now]
+            if touched & uids:                                 # one more report in which the group still agrees
+                record[2] += 1
+                record[3] = now
+            if now - record[1] < need_s or record[2] < need_n:
+                continue
+            self._pending.pop(uid, None)
+            self._pair_set(uid, keeper.key)
+            self._detail[uid] = {"keeper": keeper.key, "source": m.source}
+            self.decisions.append({"stage": "merge", "a": uid, "b": keeper.key, "test": "confirm", "value": round(corr.pair_d2(m, keeper), 3),
+                                   "limit": corr.p.new_cost, "pass": True, "sources": sorted(x.source for x in members)})
 
     def _pair_del(self, loser: str) -> None:
         keeper = self._pairs.pop(loser, None)
@@ -604,8 +728,18 @@ class CrossSourceIndex:
         self._keepers.setdefault(keeper, set()).add(loser)
 
     def _release(self, loser_uid: str) -> None:
+        if loser_uid in self._pairs:
+            self.released[loser_uid] = dict(self._detail.get(loser_uid, {}))
         self._pair_del(loser_uid)
         self._detail.pop(loser_uid, None)
+
+    def drain_released(self) -> list:
+        """The losers released since the last call (once each), as (uid, {"keeper", "source"}): announce them so a layer stops holding
+        them back at once."""
+        with self._lock:
+            out = sorted((uid, detail) for uid, detail in self.released.items() if uid not in self._pairs)
+            self.released = {}
+            return out
 
     def _release_involving(self, uid: str) -> None:
         losers = set(self._keepers.get(uid, ()))
@@ -613,41 +747,6 @@ class CrossSourceIndex:
             losers.add(uid)
         for loser in losers:
             self._release(loser)
-
-    def _decide(self, entry: dict, now: float) -> list:
-        """Corroboration decides: the more independent sources agree on one target, the sooner it is merged (3 sources: half the hold time);
-        anything that makes the group ambiguous releases it, so the C2s show every track again."""
-        standing = entry["uid"] in self._pairs or entry["uid"] in self._keepers
-        members = self._cluster(entry, now, _CROSS_HYSTERESIS if standing else 1.0)
-        if members is None or len(members) < 2:
-            self._release_involving(entry["uid"])
-            return []
-        held = {k for k in members if k in self._keepers and k not in self._pairs}
-        keeper = (members[next(iter(held))] if len(held) == 1
-                  else min(members.values(), key=lambda m: (not m["keyed"], -m["rank"], m["uid"])))
-        sources = len(members)
-        need_s, need_n = (CROSS_CONFIRM_S, CROSS_CONFIRM_N) if sources == 2 else (CROSS_CONFIRM_S / 2, max(1, CROSS_CONFIRM_N - 1))
-        out = []
-        for member in members.values():
-            uid = member["uid"]
-            if member is keeper or member["keyed"]:
-                continue
-            if self._pairs.get(uid) in members:             # a standing pair stays while the group holds
-                out.append(uid)
-                continue
-            key = (uid, keeper["uid"])
-            record = self._pending.get(key)
-            if record is None or now - record[2] > CROSS_MAX_AGE_S:      # a record gone stale starts again
-                record = self._pending[key] = [now, 0, now]
-            record[1] += 1                                  # one more report in which the group still agrees
-            record[2] = now
-            if now - record[0] < need_s or record[1] < need_n:
-                continue
-            self._pending.pop(key, None)
-            self._pair_set(uid, keeper["uid"])
-            self._detail[uid] = {"keeper": keeper["uid"], "source": member["source"]}
-            out.append(uid)
-        return out
 
 
 OCCUPIED_TOPIC = "{}/land/deepstate/status/occupied".format(TOPIC_ROOT)
@@ -1122,7 +1221,7 @@ class TrackFuser:
         self._suppress_sent: dict[str, float] = {}
         # Loose copies of an ICAO-keyed aircraft (see "Twin suppression" above) and when each was last announced
         self._twins = TwinIndex()
-        self._cross = CrossSourceIndex()      # the same target from two sources (see "Cross-source correlation")
+        self._cross = CrossSourceIndex(trace_max=2000 if verbose else 0)    # the same target from two sources (see "Cross-source correlation")
         self._twin_sent: dict[str, float] = {}
         # Russian-held territory (rings, announced by the DeepState bridge), to put a strike told only by its place on the right side
         self._occupied: list = []
@@ -1385,9 +1484,16 @@ class TrackFuser:
                 if now - self._twin_sent.get(uid, 0) < _SUPPRESS_REFRESH_S:
                     continue
                 self._twin_sent[uid] = now
-            self._session.put(twin_topic(TOPIC_ROOT, uid), json.dumps({"uid": uid, "ts": now, **self._cross.describe(uid)}).encode())
+            self._session.put(twin_topic(TOPIC_ROOT, uid), json.dumps({"uid": uid, "ts": now, **self._cross.describe(uid),
+                                                                       **self._cross.fused(uid)}).encode())
             if self._verbose:
                 print("twin held back: {}".format(uid), flush=True)
+        for uid, detail in self._cross.drain_released():
+            with self._lock:
+                self._twin_sent.pop(uid, None)
+            self._session.put(twin_topic(TOPIC_ROOT, uid), json.dumps({"uid": uid, "ts": now, "release": True, **detail}).encode())
+        while self._verbose and self._cross.decisions:
+            print("cross-source " + json.dumps(self._cross.decisions.popleft(), sort_keys=True), flush=True)
 
     def on_adsb(self, sample):
         topic = str(sample.key_expr)

@@ -564,7 +564,7 @@ def main_in(argv=None):
 
 
 _LAST_FETCH: dict[str, float] = {}            # client address -> time of its last GET of the feed
-_LATENCY = StageReporter("sitaware_layer")     # started in run_out; the console's Latency panel shows it. SitaWare's own fetch interval comes on top.
+_LATENCY = StageReporter(os.environ.get("SITAWARE_LATENCY_NAME") or "sitaware_layer")     # started in run_out; the console's Latency panel shows it. SitaWare's own fetch interval comes on top.
 
 # ---------------------------------------------------------------------------------------------------------------------------------
 # Out: EFDI tracks -> the NVG 2.0.2 feed SitaWare polls (--direction out). How a marker looks is layers/.../sitaware_layer.py; this

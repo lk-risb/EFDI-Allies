@@ -21,6 +21,7 @@ their own direct sources.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import os
@@ -82,6 +83,59 @@ def _domain_from_cot(cot_type: str) -> str:
 def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
     record = cot.normalize(event, _TAK_SOURCE, "tak_server", _TAK_DEFAULT_DOMAIN)
     return None if record is None else (_topic_for_record(record), record)
+
+
+_ROW_SUFFIX = "-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else ""   # one stats file per TAK server row (admin_control)
+
+
+def _server_tags(cert_der: bytes | None, host: str) -> list[str]:
+    """Which TAK Server a TAK-ingress track came from (`_tak_server`): the dialled host and, with TLS, its certificate (the same from
+    every gateway whatever address it dials). No port: the in and out legs of one server may use different ports and TLS settings
+    (TAK_INGEST_PORT/TAK_INGEST_TLS), and two servers on one host are then treated as one (never relayed to each other: the safe
+    side). Hashed: the tag rides in the JSON view."""
+    tags = [hashlib.sha256("host:{}".format(str(host).lower()).encode()).hexdigest()[:16]]
+    if cert_der:
+        tags.append(hashlib.sha256(cert_der).hexdigest()[:16])
+    return tags
+
+
+class TakEchoGuard:
+    """Which TAK-ingress tracks may go out on one TAK connection. A TAK user is relayed to the OTHER TAK servers, never back to its own:
+    a track is the own server's when its `_tak_server` tags share one with this connection (its dialled hosts, and its certificate
+    `sender.peer_fingerprint` once known), a uid once seen from the own server is never sent back (federated servers carry the same
+    user), and a foreign user waits HOLD_S first so its federated twin can show up as ours. Untagged, or TLS before the handshake
+    (own certificate unknown) = not sent (the old rule)."""
+
+    HOLD_S = 5.0
+    MAX_UIDS = 50000
+
+    def __init__(self, sender, hosts, tls: bool):
+        self._sender = sender
+        self._tls = tls
+        self._hosts = {t for h, _ in hosts for t in _server_tags(None, h)}
+        self._own_uids: set[str] = set()
+        self._first: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, track: dict, now: float | None = None) -> bool:
+        if track.get("_ingress") != "tak_server":
+            return True
+        fingerprint = getattr(self._sender, "peer_fingerprint", None)
+        own = self._hosts | ({fingerprint[:16]} if fingerprint else set())
+        tags = track.get("_tak_server")
+        tags = set(tags) if isinstance(tags, list) else set()
+        uid = str(track.get("uid") or "")
+        now = time.time() if now is None else now
+        with self._lock:
+            if len(self._first) > self.MAX_UIDS or len(self._own_uids) > self.MAX_UIDS:
+                self._first.clear()
+                self._own_uids.clear()
+            if tags & own:
+                self._own_uids.add(uid)
+                return False
+            if not tags or (self._tls and not fingerprint) or uid in self._own_uids:
+                return False
+            return now - self._first.setdefault(uid, now) >= self.HOLD_S
 
 
 def _topic_for_record(record: dict[str, object]) -> str:
@@ -263,13 +317,14 @@ def run(args) -> None:
                 args.tls_server_name,
             )
             mode = "mTLS" if args.tls else "TCP"
+            server_tags = _server_tags(sock.getpeercert(binary_form=True) if args.tls else None, host)
             print("TAK {} connected → {}:{}".format(mode, host, args.port), flush=True)
             text_buffer = [""]
             while True:
                 chunk = sock.recv(_READ_CHUNK)
                 if not chunk:
                     break
-                record_in("c2-tak-pull-tak_bridge", len(chunk))
+                record_in("c2-tak-pull-tak_bridge" + _ROW_SUFFIX, len(chunk))
                 text_buffer[0] += chunk.decode("utf-8", errors="replace")
                 for xml in _extract_events(text_buffer):
                     elem = _parse_event_xml(xml)
@@ -299,6 +354,7 @@ def run(args) -> None:
                         normalized[1]["emergency_str"] = emergencies[str(normalized[1].get("uid"))]
                     if normalized is not None:
                         topic, record = normalized
+                        record["_tak_server"] = server_tags     # the out leg to this same server must not send it back (TakEchoGuard)
                         with known_lock:
                             known[str(record.get("uid"))] = (topic, record, time.time())
                         publish_dual(session, topic, record, NormalizedTrack, zenoh)
@@ -483,12 +539,12 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         if track is None:
             return
         # TAK Server connections are bidirectional. Never send a TAK-ingress
-        # track straight back into the server TCP connection; SitaWare (via the
-        # NVG layer) still receives it normally.
-        if track.get("_ingress") == "tak_server" and getattr(
-            sender, "drop_tak_ingress", False
-        ):
-            return
+        # track straight back into its own server; other TAK servers and SitaWare
+        # (via the NVG layer) still receive it (TakEchoGuard).
+        if track.get("_ingress") == "tak_server" and getattr(sender, "drop_tak_ingress", False):
+            guard = getattr(sender, "echo_guard", None)
+            if guard is None or not guard.allow(track):
+                return
         if src == "dronuradaras.lt" and track.get("_delete"):
             uid = _uid(track)
             xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
@@ -755,6 +811,7 @@ def run_out(args):
             time.sleep(RECONNECT_S)
     from protocols.vendors.random.feed_lease import FeedLease, gate_for_sender, target_id
     sender.gate = gate_for_sender(FeedLease(session, TOPIC_ROOT, target_id("tak", hosts), TOPIC_ROOT.rsplit("/", 1)[-1]).start(), sender, "tak")
+    sender.echo_guard = TakEchoGuard(sender, hosts, tls)
     _start_dr_thread(sender)
     _LATENCY.start(session)
     subs = []
