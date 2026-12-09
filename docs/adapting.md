@@ -12,29 +12,29 @@ A Zenoh router of your own (`zenohd`, any 1.x), Python 3 with venv (`scripts/set
 
 | Piece | Where | What it does | Change it when |
 |---|---|---|---|
-| Protocols | `protocols/vendors/<vendor>/<protocol>.py` | Pure decoders (and encoders) for one wire format: bytes in, tracks out. No Zenoh, sockets, keys or paths. | you have a format that is not here, or yours differs |
-| Routes | `protocols/vendors/<vendor>/<protocol>.route.json` | Data, not code: which key or socket to read, which protocol decodes it, where the result goes, which checks run. | you want another input, output key or check |
-| Translator | `translator/` | The one program that runs routes (`engine.py`, `main.py`, `checks.py`). | rarely; see below |
-| Fusion | `protocols/vendors/random/fusion.py` | Joins reports of the same target, drops your own tracks coming back, holds back duplicates. | you have a different merge policy |
-| Layers | `layers/vendors/tak`, `layers/vendors/sitaware` | How a track looks in a C2: icons, colours, shapes, remarks. Pure functions. | you want your own symbology or remarks |
-| Bridges | `bridges/vendors/tak`, `sitaware`, `nffi` | Every connection to the C2, both ways. | your C2 connects differently |
+| Protocols | `transformer/protocols/vendors/<vendor>/<protocol>.py` | Pure decoders (and encoders) for one wire format: bytes in, tracks out. No Zenoh, sockets, keys or paths. | you have a format that is not here, or yours differs |
+| Routes | `transformer/protocols/vendors/<vendor>/<protocol>.route.json` | Data, not code: which key or socket to read, which protocol decodes it, where the result goes, which checks run. | you want another input, output key or check |
+| Transformer | `transformer/` | The one program that runs routes (`engine.py`, `main.py`, `checks.py`). | rarely; see below |
+| Fusion | `c2/protocols/vendors/random/fusion.py` | Joins reports of the same target, drops your own tracks coming back, holds back duplicates. | you have a different merge policy |
+| Layers | `transformer/layers/vendors/tak`, `transformer/layers/vendors/sitaware` | How a track looks in a C2: icons, colours, shapes, remarks. Pure functions. | you want your own symbology or remarks |
+| Bridges | `c2/bridges/vendors/tak`, `sitaware`, `nffi` | Every connection to the C2, both ways. | your C2 connects differently |
 
 ## Run it
 
 ```
-scripts/setup.sh                  # once: packages into .venv, protobuf bindings into generated/
+scripts/setup.sh                  # once: packages into .venv, protobuf bindings into transformer/generated/
 . .venv/bin/activate
-cp c2.env.example c2.env          # edit it: your router, your namespace, your C2
-scripts/run-c2.sh translator      # every route under protocols/ on one Zenoh session
-scripts/run-c2.sh translator cat48@zenoh   # one route, from one source
-scripts/run-c2.sh tak-out         # Zenoh tracks -> your TAK Server
+cp c2/c2.env.example c2/c2.env         # edit it: your router, your namespace, your C2
+c2/run-c2.sh translator      # every route under transformer/protocols/ on one Zenoh session
+c2/run-c2.sh translator cat48@zenoh   # one route, from one source
+c2/run-c2.sh tak-out         # Zenoh tracks -> your TAK Server
 ```
 
-The code needs `PYTHONPATH=.:control:generated` (`scripts/run-c2.sh` sets it). Tests: `python3 -m pytest tests -q`.
+The code needs `transformer/`, `transformer/control` and `transformer/generated` on `PYTHONPATH` (`c2/run-c2.sh` sets it). Tests: `python3 -m pytest transformer/tests c2/tests -q`.
 
 ## Settings you must make yourself
 
-Nothing in the code assumes a country, a host name or a time zone. Set these in `c2.env`:
+Nothing in the code assumes a country, a host name or a time zone. Set these in `c2/c2.env`:
 
 | Setting | Meaning |
 |---|---|
@@ -47,23 +47,23 @@ Nothing in the code assumes a country, a host name or a time zone. Set these in 
 
 ## Add a protocol
 
-A protocol is a folder under `protocols/vendors/`. Nothing in `translator/` is edited.
+A protocol is a folder under `transformer/protocols/vendors/`. Nothing in the engine (`transformer/engine.py`) is edited.
 
-1. Write `protocols/vendors/<vendor>/<name>.py` with `decode(data: bytes, origin: str) -> list[(record, hints)]`. The `hints` say what the record says about itself (domain, affiliation, entity). A stream protocol also has `split_frames(buffer)`, and may keep per-stream state in `new_decoder(options)`. Put the encoder (`encode(...)`) in the same file. Keep the file free of Zenoh, sockets, keys, environment variables and state paths: if you need one, it belongs in the route file or the engine.
-2. Write `<name>.route.json` beside it. Copy a short one, for example `protocols/vendors/nffi/ffi.route.json`: `input` (a key or a `tcp_connect` / `tcp_listen` / `udp_listen` source), `protocol` (the module), `output` (key template), `stages` (checks) and the protobuf `message` when there is one. One file may hold many alike routes: `{"defaults": …, "routes": […]}`, with `<N>` filled from each route's `vars` (this is how the ASTERIX categories work).
+1. Write `transformer/protocols/vendors/<vendor>/<name>.py` with `decode(data: bytes, origin: str) -> list[(record, hints)]`. The `hints` say what the record says about itself (domain, affiliation, entity). A stream protocol also has `split_frames(buffer)`, and may keep per-stream state in `new_decoder(options)`. Put the encoder (`encode(...)`) in the same file. Keep the file free of Zenoh, sockets, keys, environment variables and state paths: if you need one, it belongs in the route file or the engine.
+2. Write `<name>.route.json` beside it. Copy a short one, for example `transformer/protocols/vendors/nffi/ffi.route.json`: `input` (a key or a `tcp_connect` / `tcp_listen` / `udp_listen` source), `protocol` (the module), `output` (key template), `stages` (checks) and the protobuf `message` when there is one. One file may hold many alike routes: `{"defaults": …, "routes": […]}`, with `<N>` filled from each route's `vars` (this is how the ASTERIX categories work).
 3. Add a `sniff(data, key, route)` function if the format can arrive on a key you do not control: it lets a relay recognise your bytes.
-4. Write a test in `tests/` that decodes a sample and checks the record. A decoder that has never seen a real capture says so in its docstring.
-5. `python3 translator/main.py <name>` runs it.
+4. Write a test in `transformer/tests/` that decodes a sample and checks the record. A decoder that has never seen a real capture says so in its docstring.
+5. `c2/run-c2.sh translator <name>` runs it.
 
 A protocol emits only what its source sends. What a C2 shows on top (beams, keepalives, marker lifetime) belongs in the layer.
 
 ## Change how a C2 looks
 
-Edit the layer, not the bridge: `layers/vendors/tak/tak_layer.py` (CoT) or `layers/vendors/sitaware/sitaware_layer.py` (NVG). They are pure, so a test can call them with a dict. If you only need to change or hide some tracks, do not edit them: use a hook.
+Edit the layer, not the bridge: `transformer/layers/vendors/tak/tak_layer.py` (CoT) or `transformer/layers/vendors/sitaware/sitaware_layer.py` (NVG). They are pure, so a test can call them with a dict. If you only need to change or hide some tracks, do not edit them: use a hook.
 
 ## Change or hold back tracks without editing code
 
-- **Hook:** `TAK_OUT_HOOK=my_module:my_function` (or `SITAWARE_OUT_HOOK`, or `C2_OUT_HOOK` for both). The function gets a copy of the track and returns it changed, or `None` to keep it off the C2. A delete never goes through it. A hook that raises keeps the track off. See `protocols/vendors/random/track_hook.py`.
+- **Hook:** `TAK_OUT_HOOK=my_module:my_function` (or `SITAWARE_OUT_HOOK`, or `C2_OUT_HOOK` for both). The function gets a copy of the track and returns it changed, or `None` to keep it off the C2. A delete never goes through it. A hook that raises keeps the track off. See `transformer/protocols/vendors/random/track_hook.py`.
 - **Release rules:** `${POD_STATE_DIR}/integrations/release/rules.json` lists which source (`_src` prefix) may go to which C2. No rule means everywhere; an empty list holds it back.
 
 ## Things named after EFDI's own feeds

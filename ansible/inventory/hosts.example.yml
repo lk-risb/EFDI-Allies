@@ -7,4 +7,4 @@ all:
       hosts:
         ALLIES-01:
           ansible_host: 10.0.0.211     # the host's address as you reach it
-          allies_services: [translator, tak-out]    # what to run here (names from scripts/run-c2.sh)
+          allies_services: [translator, tak-out]    # what to run here (names from c2/run-c2.sh)

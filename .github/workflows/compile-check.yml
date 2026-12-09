@@ -17,16 +17,17 @@ jobs:
           python-version: "3.12"
       - name: Compile bridge, layer, and protocol modules
         run: |
-          python3 -m compileall -q bridges layers protocols translator
-      - name: Translator tests
+          python3 -m compileall -q transformer c2
+      - name: Tests (the transformer, then the C2 part)
         run: |
           pip install -q pytest defusedxml protobuf grpcio-tools eclipse-zenoh
-          python3 -m pytest tests -q
+          python3 -m pytest transformer/tests -q
+          python3 -m pytest c2/tests -q
       - name: Compile all Protobuf contracts
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq protobuf-compiler
-          VENDOR_ROOT="protocols/vendors/sapient"
+          VENDOR_ROOT="transformer/protocols/vendors/sapient"
           # every route names its message class (module:Class): the matching .proto must exist
           python3 - <<'PY'
           import glob, json, os, sys
@@ -43,22 +44,22 @@ jobs:
                       yield from messages(value)
 
           missing = set()
-          for route_file in glob.glob("protocols/vendors/*/*.route.json"):
+          for route_file in glob.glob("transformer/protocols/vendors/*/*.route.json"):
               with open(route_file, encoding="utf-8") as handle:
                   for message in messages(json.load(handle)):
                       module = message.split(":")[0].rsplit(".", 1)[-1].removesuffix("_pb2")
-                      schema = "protocols/vendors/random/proto/{}.proto".format(module)
+                      schema = "transformer/protocols/vendors/random/proto/{}.proto".format(module)
                       if not os.path.exists(schema):
                           missing.add("{} (from {})".format(schema, route_file))
           if missing:
               sys.exit("Missing matching schema:\n" + "\n".join(sorted(missing)))
           PY
           mapfile -t schemas < <(
-            find protocols -type f -name '*.proto' \
-              -not -path "$VENDOR_ROOT/sapient_msg/*" -print | sort
+            find transformer/protocols -type f -name '*.proto' \
+              -not -path "$VENDOR_ROOT/sapient_msg/*" -print | sed 's|^transformer/||' | sort
           )
           test "${#schemas[@]}" -gt 0
-          protoc -I . \
+          protoc -I transformer \
             --descriptor_set_out=/tmp/efdi-allies-protocols.pb \
             --include_imports \
             "${schemas[@]}"

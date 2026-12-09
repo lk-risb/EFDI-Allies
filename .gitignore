@@ -48,6 +48,7 @@ generated/
 
 # C2 settings and TAK credentials
 /c2.env
+/c2/c2.env
 /tak-certs/
 
 # Ansible: real inventory and plain secrets never go in git
