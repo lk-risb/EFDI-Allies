@@ -26,6 +26,7 @@ esac
 envfile="${EFDI_C2_ENV:-$here/c2.env}"
 # shellcheck source=/dev/null
 if [[ -f "$envfile" ]]; then . "$here/scripts/_env.sh"; efdi_load_env "$envfile"; else echo "no settings file $envfile (copy c2.env.example): using the environment as it is" >&2; fi
-export PYTHONPATH="$base:$base/control:$base/generated${PYTHONPATH:+:$PYTHONPATH}"
+# translator/ and translator/generated: EFDI-Allies keeps protocols/ inside translator/ (2026-11-19); paths that do not exist are ignored.
+export PYTHONPATH="$base:$base/translator:$base/control:$base/translator/control:$base/generated:$base/translator/generated${PYTHONPATH:+:$PYTHONPATH}"
 cd "$base"
 exec python3 "$script" "${args[@]}" "$@"

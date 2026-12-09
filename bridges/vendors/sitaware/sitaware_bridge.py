@@ -844,6 +844,9 @@ def make_handler(
         also = _twins.also_reported_by(track)
         if also:
             track["also_reported_by"] = also        # another source reported this target and was merged into it: say so on the marker
+            fused = _twins.fused_position(track)
+            if fused:
+                track.update(fused)                 # drawn at the copies' combined position (weighted by their errors), not the kept copy's own
         item_stale_s = stale_s if stale_s is not None else STALE_S
         try:                                    # a publisher may ask for longer for what it re-sends rarely
             wanted = float(track.get("stale_s"))

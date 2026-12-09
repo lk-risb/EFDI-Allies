@@ -1343,6 +1343,8 @@ def _build_remarks(track: dict, cot_type: str) -> str:
     also = track.get("also_reported_by")
     if also:
         line = "ALSO REPORTED BY: {} (merged into this marker)".format(", ".join(str(a) for a in also))
+        if track.get("position_ce_m"):
+            line += "; position combined from all reports, error {:.0f} m".format(float(track["position_ce_m"]))
         text = (text + "\n" + line) if text else line
     derived = track.get("derived")
     if derived:

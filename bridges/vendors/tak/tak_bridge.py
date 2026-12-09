@@ -370,7 +370,7 @@ _marker_seen: dict[str, float] = {}      # uid -> when a marker (not a trail) wa
 _trail_sent: dict[str, float] = {}       # trail uid -> when it was last sent
 # The trail table survives a restart: a layer that forgot its trails could never retract the lines it had
 # already drawn, and they stayed on the clients for good.
-_TRAIL_STATE = os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "tak-layer-trails.json")
+_TRAIL_STATE = os.environ.get("TAK_TRAIL_STATE") or os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "tak-layer-trails.json")
 _TRAIL_STATE_EVERY_S = 30.0
 _trail_saved_at = 0.0
 
@@ -449,7 +449,7 @@ def _start_dr_thread(sender):
     threading.Thread(target=_loop, daemon=True).start()
 
 
-_LATENCY = StageReporter("tak_layer")      # started in main(); published to <root>/_meta/latency/tak_layer for the console's Latency panel
+_LATENCY = StageReporter(os.environ.get("TAK_LATENCY_NAME") or "tak_layer")      # started in main(); published to <root>/_meta/latency/tak_layer for the console's Latency panel
 
 
 def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STALE_S):
@@ -531,6 +531,9 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         also = _twins.also_reported_by(track)
         if also:
             track["also_reported_by"] = also        # another source reported this target and was merged into it: say so on the marker
+            fused = _twins.fused_position(track)
+            if fused:
+                track.update(fused)                 # drawn at the copies' combined position (weighted by their errors), not the kept copy's own
         # ATC towers / ground vehicles show up in ADS-B with "TWR", "GND" etc.
         # Reclassify as neutral ground radar/radio station instead of aircraft.
         if _is_adsb_surface_vehicle(track):
