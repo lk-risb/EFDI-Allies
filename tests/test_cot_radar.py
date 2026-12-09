@@ -160,7 +160,7 @@ def test_a_radar_silent_past_the_hold_is_no_longer_repeated(monkeypatch):
 def test_peer_source_is_shown_in_capitals_next_to_the_protocol():
     from layers.vendors.tak import tak_layer as tl
     assert tl._shown_source("peer-pl-ASTERIX") == "PEER-PL-ASTERIX"
-    assert tl._shown_source("peer-ro-demo-SAPIENT") == "PEER-RO-DEMO-SAPIENT"
+    assert tl._shown_source("peer-xx-demo-SAPIENT") == "PEER-XX-DEMO-SAPIENT"
     assert tl._shown_source("efdi-ASTERIX") == "efdi-ASTERIX"       # ours stays as it is
 
 

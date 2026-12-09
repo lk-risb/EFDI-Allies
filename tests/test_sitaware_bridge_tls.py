@@ -70,10 +70,10 @@ def test_another_certificate_is_not_accepted_by_a_pin(server, monkeypatch, tmp_p
 
 
 def test_a_full_url_in_the_api_path_is_refused_and_never_logged(monkeypatch):
-    monkeypatch.setattr(bridge, "_BASE_URL", "https://192.0.2.10")
+    monkeypatch.setattr(bridge, "_BASE_URL", "https://192.0.2.6")
     secret = "https://sw.example/track-server/rest/v1/nvg/SECRETKEY"
     with pytest.raises(RuntimeError) as err:
-        bridge._http_get("https://192.0.2.10" + secret)
+        bridge._http_get("https://192.0.2.6" + secret)
     assert "SITAWARE_API_PATH must be a path" in str(err.value) and "SECRETKEY" not in str(err.value)
 
 

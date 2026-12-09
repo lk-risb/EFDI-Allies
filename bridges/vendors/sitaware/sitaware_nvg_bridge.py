@@ -11,7 +11,7 @@ colour (`shape_style: "overlay"`, which tak_layer.py draws as a drawing-tool sha
 Config is a mode-0600 JSON file written by the admin API (zenoh-admin/api/sitaware_nvg_import.py), re-read every
 cycle so rows added or switched off in the WebUI take effect without a restart:
 
-    {"targets": [{"id": "...", "name": "sw-a-partner", "url": "https://.../export2.0/<id>",
+    {"targets": [{"id": "...", "name": "sw-partner", "url": "https://.../export2.0/<id>",
                   "enabled": true, "tls_verify": true, "ca_file": "/path/to/ca.pem", "shapes": false}]}
 
 `ca_file` (optional) is a PEM bundle that signed that SitaWare's certificate: the proper answer when its CA is not
