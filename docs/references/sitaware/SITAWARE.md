@@ -88,5 +88,5 @@ path.
 
 SitaWare 6.21 did not draw the numeric APP-6D dismounted individual sent in the NVG feed (it drew a `?`), and a TAK user in the NVG feed is
 a plain unit frame there. The NFFI route (`../../../layers/vendors/sitaware/nffi_layer.py`, see `../nffi/NFFI.md`) makes SitaWare draw the user in its force
-tracking instead. `sitaware_layer.py` keeps the NVG route for a newer SitaWare: `SITAWARE_TAK_USERS_NVG` says whether it draws the TAK
-users (unset: yes, unless the NFFI feed is configured). Whether 6.22 draws the numeric individual is not checked.
+tracking instead. Force tracking goes only that way: the NVG route for TAK users was removed (on SitaWare 6.22 its APP-6D person symbol
+drew a `?` too), so `sitaware_layer.py` never puts a TAK user in the NVG feed.

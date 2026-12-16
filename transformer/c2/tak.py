@@ -36,7 +36,6 @@ from translator.c2 import first_match, key_matches
 
 TRAIL_SUFFIX = "-TRAIL"
 RADAR_STATUS_KEY = "land/*/radar/*/radar/**"                 # the gateway's radar status subscription, relative to the root
-MAX_EVENT_BYTES = 4 * 1024 * 1024                            # a stream with no </event> this long is not CoT: drop it rather than grow
 
 
 def _env_float(name: str, default: float) -> float:
@@ -212,30 +211,11 @@ class TakSink:
 
 # --- TAK Server -> records ---
 
-def split_events(buffer: bytearray) -> list[bytes]:
-    """Whole <event>...</event> frames off the front of a TAK stream buffer, each exactly as received (an XML prolog between events is dropped)."""
-    frames = []
-    while True:
-        start = buffer.find(b"<event")
-        if start < 0:
-            del buffer[:-64]                         # keep a tail that may hold the start of "<event"
-            return frames
-        end = buffer.find(b"</event>", start)
-        if end < 0:
-            del buffer[:start]
-            if len(buffer) > MAX_EVENT_BYTES:
-                del buffer[:]
-            return frames
-        stop = end + len(b"</event>")
-        frames.append(bytes(buffer[start:stop]))
-        del buffer[:stop]
-
-
 class CotStream:
     """cot.py as a stream protocol: TAK Server sends events back to back on one connection, cot.py reads one event."""
 
     decode = staticmethod(cot.decode)
-    split_frames = staticmethod(split_events)
+    split_frames = staticmethod(cot.split_frames)
 
 
 def open_tak(host: str, port: int, tls: bool, cert: str | None, key: str | None, ca: str | None, server_name: str | None) -> socket.socket:

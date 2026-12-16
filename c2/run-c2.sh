@@ -9,7 +9,7 @@
 # EFDI_C2_ENV=path/to/file.env picks another settings file. Extra arguments go to the script (e.g. --verbose).
 set -euo pipefail
 own="$(cd "$(dirname "$0")" && pwd)"                    # EFDI-Allies: c2/, EFDI-Gateway: scripts/
-here="$(cd "$own/.." && pwd)"                           # the repository root; transformer/ (the shared program) lies here
+here="$(cd "$own/.." && pwd -P)"                           # the repository root; transformer/ (the shared program) lies here
 base="$here/c2"; [[ -d "$here/compose/bridges" ]] && base="$here/compose"   # the C2 code: EFDI-Allies c2/, EFDI-Gateway compose/
 what="${1:-}"; shift || true
 case "$what" in

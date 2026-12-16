@@ -3,14 +3,19 @@
 
 `decode(data, origin)` is the translator contract: one CoT event in, `[(record, hints)]` out (hints: domain, affiliation, entity, which the route
 turns into the object key). Only atoms (a-<affiliation>-...: a position or a marker) with a real position are tracks; tasking, deletion, drawings and
-chat are not. The frame is parsed without resolving entities or DTDs. A frame this pod itself exported (detail/efdi role fabric-export) is dropped so
+chat are not. `drawing(event)` (opt-in, the TAK bridge's own feed) reads a drawing-tool shape as an overlay track and `deleted_uid(event)` a delete. The frame is parsed without resolving entities or DTDs. A frame this pod itself exported (detail/efdi role fabric-export) is dropped so
 it cannot come back as a second object. `normalize` is also what the TAK bridge uses for its own inbound feed.
 
 `sniff(data, key, route)` says whether a payload is a CoT event, so the relay can start the route for a peer that sends CoT.
+
+`split_frames(buffer)` takes whole events off a byte stream (TAK Server's stream, a sensor's TCP stream, a datagram with several events).
+`new_decoder(options)`: with the `sensor` option (route `cot-in`, CoT straight from a sensor) the origin is the sensor's name and goes in front of
+every uid, so two sensors that number their tracks alike never share a marker.
 """
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -22,6 +27,8 @@ from defusedxml.common import DefusedXmlException
 
 DEFAULT_DOMAIN = "air"
 _COT_ROOT = re.compile(rb"\s*(<\?xml[^>]*\?>\s*)?<event[\s>]")
+MAX_EVENT_BYTES = 4 * 1024 * 1024                            # a stream with no </event> this long is not CoT: drop it rather than grow
+UNNAMED_SENSOR = "cot-in"                                    # what a sensor with no allow-list name is called: never its address
 
 
 def _base(source: str, uid: str, **fields) -> dict[str, object]:
@@ -155,10 +162,21 @@ def _entity_from_cot(domain: str, cot_type: str, detail: dict[str, object]) -> s
             return "uav"
         return "aircraft"
     if domain == "land":
+        # what TAK says the thing is: a device (phone, drone tablet, WinTAK laptop) is an "eud" unless its role or own type says HQ or
+        # vehicle; a placed marker goes by its type (2525B: G-U-H HQ component, G-E-V vehicle, G-E-S sensor, G-E equipment, G-I installation)
+        parts = cot_upper.split("-")
+        if parts[2:5] == ["G", "U", "H"] or str(detail.get("tak_role") or "").strip().lower() == "hq":
+            return "hq"
         if "-E-V" in cot_upper or "VEHICLE" in json.dumps(detail).upper():
             return "vehicle"
+        if any(detail.get(key) for key in ("tak_platform", "tak_device", "tak_team", "tak_role")):
+            return "eud"
         if "-E-S" in cot_upper or "SENSOR" in json.dumps(detail).upper():
             return "sensor"
+        if parts[2:4] == ["G", "E"]:
+            return "equipment"
+        if parts[2:4] == ["G", "I"]:
+            return "installation"
         return "unit"
     if domain == "sea":
         return "vessel"
@@ -279,6 +297,103 @@ def normalize(event: ET.Element, source: str = "cot", ingress: str = "cot", defa
     return record
 
 
+DRAWING_TYPES = ("u-d-f", "u-d-r", "u-d-c-c", "u-d-c-e")     # line/polygon/freehand, rectangle, circle, ellipse (u-d-f-m is a u-d-f)
+OVERLAY_HINTS = {"domain": "land", "affiliation": "unknown", "entity": "overlay"}
+DRAWING_LIFE_S = 86400.0      # a drawing lives until it is deleted: TAK's stale is not its life (iTAK sends start + 2 min, already past)
+
+
+def _argb(value: str | None) -> tuple[str | None, float | None]:
+    """TAK's colour (a signed 32-bit ARGB integer) as (#RRGGBB, opacity 0-1), or (None, None)."""
+    try:
+        number = int(float(value)) & 0xFFFFFFFF
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    return "#{:06X}".format(number & 0xFFFFFF), round(((number >> 24) & 0xFF) / 255, 3)
+
+
+def _link_points(detail: ET.Element | None) -> list:
+    from protocols.vendors.random.shapes import thin, valid_point
+    points = []
+    for item in detail if detail is not None else []:
+        if _local_name(item.tag) != "link" or not item.get("point"):
+            continue
+        parts = item.get("point", "").split(",")
+        lat, lon = _to_float(parts[0]), _to_float(parts[1]) if len(parts) > 1 else None
+        if valid_point(lon, lat):
+            points.append([round(lon, 6), round(lat, 6)])
+    return thin(points)
+
+
+def drawing(event: ET.Element, source: str = "tak", ingress: str = "tak_server") -> dict[str, object] | None:
+    """A TAK drawing-tool shape (DRAWING_TYPES) as an overlay track: the same record the NVG import makes for a SitaWare drawing
+    (`geometry`, `shape_style: overlay`, the user's own `shape_*` colours), so both C2s draw it with no new code in the layers. A
+    circle, ellipse or rectangle becomes a closed ring. None for anything else, and for a drawing this system itself exported (the
+    fabric-export marker), so EFDI's own zones and borders never come back. Opt-in: `decode` still reads atoms only."""
+    from protocols.vendors.random.shapes import centre, ellipse_ring, valid_point
+    if _is_fabric_reflection(event):
+        return None
+    cot_type = _text(event.get("type")) or ""
+    if not (cot_type.startswith("u-d-f") or cot_type in DRAWING_TYPES):
+        return None
+    uid = _text(event.get("uid"))
+    if not uid:
+        return None
+    detail = _child(event, "detail")
+    if cot_type.startswith("u-d-c-"):
+        point, ellipse = _child(event, "point"), _child(_child(detail, "shape"), "ellipse")
+        if point is None or ellipse is None:
+            return None
+        lat, lon = _to_float(point.get("lat")), _to_float(point.get("lon"))
+        major, minor = _to_float(ellipse.get("major")), _to_float(ellipse.get("minor"))
+        ring = ellipse_ring(lon, lat, major, minor if minor else major, _to_float(ellipse.get("angle")) or 0.0) \
+            if valid_point(lon, lat) and major else None
+        if ring is None:
+            return None
+        geometry = {"type": "Polygon", "coordinates": [ring]}
+    else:
+        points = _link_points(detail)
+        closed = cot_type == "u-d-r" or (len(points) >= 4 and points[0] == points[-1])
+        if closed and len(points) >= 3:
+            ring = points if points[0] == points[-1] else points + [points[0]]
+            geometry = {"type": "Polygon", "coordinates": [ring]}
+        elif len(points) >= 2 and not closed:
+            geometry = {"type": "LineString", "coordinates": points}
+        else:
+            return None
+    coordinates = geometry["coordinates"][0] if geometry["type"] == "Polygon" else geometry["coordinates"]
+    anchor = centre(coordinates)
+    detail_map = _describe_detail(detail)
+    record = _base(source, uid, _ingress=ingress, type="tak_overlay", sidc="", cot_type=cot_type,
+                   callsign=_text(str(detail_map.get("callsign") or ""), 128) or uid,
+                   lon_deg=anchor[0], lat_deg=anchor[1], geometry=geometry, shape_style="overlay")
+    stale = _parse_time(_text(event.get("stale")))
+    record["stale_s"] = max(DRAWING_LIFE_S, (stale - time.time()) if stale else 0.0)
+    for name, colour_key, opacity_key in (("strokeColor", "shape_stroke", "shape_stroke_opacity"),
+                                          ("fillColor", "shape_fill", "shape_fill_opacity")):
+        element = _child(detail, name)
+        colour, opacity = _argb(element.get("value")) if element is not None else (None, None)
+        if name == "strokeColor" and colour and opacity == 0:
+            opacity = 1.0                          # iTAK sends its default black as 0: a line the user sees, never an invisible one
+        if colour and opacity and (geometry["type"] == "Polygon" or name == "strokeColor"):   # a line, or a 0 fill, has no fill
+            record[colour_key], record[opacity_key] = colour, opacity
+    element = _child(detail, "strokeWeight")
+    weight = _to_float(element.get("value")) if element is not None else None
+    if weight is not None and 0 < weight <= 50:
+        record["shape_stroke_width"] = round(weight, 1)
+    return record
+
+
+def deleted_uid(event: ET.Element) -> str | None:
+    """The uid a TAK delete (t-x-d-d) removes, or None: the link that names it, as a TAK client sends when a user deletes a shape."""
+    if (_text(event.get("type")) or "") != "t-x-d-d":
+        return None
+    detail = _child(event, "detail")
+    for item in detail if detail is not None else []:
+        if _local_name(item.tag) == "link" and item.get("uid"):
+            return _text(item.get("uid"))
+    return None
+
+
 def decode(data: bytes, origin: str = "") -> list:
     """[(record, hints)] for one CoT event; [] when it is not a track."""
     event = _parse_event_xml(data.decode("utf-8", "replace"))
@@ -293,3 +408,51 @@ def decode(data: bytes, origin: str = "") -> list:
 def sniff(data: bytes, key: str = "", route: dict | None = None) -> bytes | None:
     """The bytes as this protocol's route reads them when `data` is a CoT event (root element event), else None."""
     return data if _COT_ROOT.match(data[:512]) else None
+
+
+def split_frames(buffer: bytearray) -> list[bytes]:
+    """Whole <event>...</event> frames off the front of a CoT stream buffer, each exactly as received (an XML prolog between events is dropped)."""
+    frames = []
+    while True:
+        start = buffer.find(b"<event")
+        if start < 0:
+            del buffer[:-64]                         # keep a tail that may hold the start of "<event"
+            return frames
+        end = buffer.find(b"</event>", start)
+        if end < 0:
+            del buffer[:start]
+            if len(buffer) > MAX_EVENT_BYTES:
+                del buffer[:]
+            return frames
+        stop = end + len(b"</event>")
+        frames.append(bytes(buffer[start:stop]))
+        del buffer[:stop]
+
+
+def _is_address(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
+class _Decoder:
+    """A route's decoder. Without options it is `decode`. With `sensor` the origin names the sensor (the listener's allow-list name, or the
+    key segment): `_src` is `cot:<name>` and the uid is `<name>-<uid>`. An address is never put in a record: an unnamed sensor is UNNAMED_SENSOR."""
+
+    def __init__(self, options: dict) -> None:
+        self.sensor = str(options.get("sensor", "")).lower() in ("1", "true", "yes")
+
+    def decode(self, data: bytes, origin: str = "") -> list:
+        if not self.sensor:
+            return decode(data, origin)
+        name = origin if origin and not _is_address(origin) else UNNAMED_SENSOR
+        out = decode(data, "cot:" + name)
+        for record, _hints in out:
+            record["uid"] = "{}-{}".format(name, record["uid"])
+        return out
+
+
+def new_decoder(options: dict) -> _Decoder:
+    return _Decoder(options)

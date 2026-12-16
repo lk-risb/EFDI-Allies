@@ -1,7 +1,7 @@
 # c2: the C2 layer over Zenoh
 
 Every connection to a C2 system, both ways, and the track fusion in front of it. How a marker looks is not here: the TAK and SitaWare layers
-(`tak_layer.py`, `radar_marker.py`, `sitaware_layer.py`, `sitaware_profile.py`) are part of the transformer (`../transformer/layers/`), and
+(`tak_layer.py`, `radar_marker.py`, `sitaware_layer.py`) are part of the transformer (`../transformer/layers/`), and
 this part imports them from there. The files are the same as in EFDI-Gateway (`compose/`).
 
 ```text
@@ -74,10 +74,9 @@ explicitly; it otherwise assumes the upstream pod shares this one's root. The de
 A TAK client's position reaches SitaWare Headquarters by one of two routes, chosen by a setting, so a SitaWare upgrade needs no new code.
 `nffi_layer.py` sends the TAK users as NFFI force tracks to an NFFI IP1 Client created in SitaWare's NFFI and FFI Manager; it connects
 out to that client's port (`NFFI_LAYER_CONNECT=host:port`). It is the route confirmed on SitaWare 6.21, which draws a user from the
-15-character letter SIDC only (friendly ground unit, Team echelon, infantry). The SitaWare layer can draw the same users in the NVG feed,
-where the APP-6D dismounted individual is possible for a SitaWare that draws it (6.22 or later perhaps; not checked here).
-`SITAWARE_TAK_USERS_NVG=true|false` chooses whether the NVG feed draws the TAK users; unset, it draws them unless the NFFI feed is
-configured, so a user is never drawn twice. `NFFI_LAYER_VERSION` (1.3 by default, the version 6.21 writes; 1.4) and `NFFI_LAYER_FRAMING`
+15-character letter SIDC only (friendly ground unit, Team echelon, infantry). Force tracking goes to SitaWare through NFFI/FFI only: the
+NVG feed never carries a TAK user, so a user is never drawn twice (the NVG route was removed; on SitaWare 6.22 its APP-6D person symbol was a
+`?`). Without an NFFI or FFI layer, SitaWare shows no TAK users. `NFFI_LAYER_VERSION` (1.3 by default, the version 6.21 writes; 1.4) and `NFFI_LAYER_FRAMING`
 (`ip1` by default, SitaWare's own 16-byte header in front of each document) are there for a version that differs. `tak_bridge.py` repeats
 a client's last position every `TAK_INGEST_REPUBLISH_S` seconds (30) until its stale time, because TAK sends one only every few minutes.
 `ffi_layer.py` is the same feed as APP-11(D) FFI messages (tried on SitaWare 6.21: the IP1 Client takes them and draws the letter symbol; the numeric

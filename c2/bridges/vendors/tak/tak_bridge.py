@@ -88,6 +88,44 @@ def _normalize_event(event: ET.Element) -> tuple[str, dict[str, object]] | None:
 _ROW_SUFFIX = "-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else ""   # one stats file per TAK server row (admin_control)
 
 
+def _overlay_topic() -> str:
+    """Where a TAK user's drawing goes: land/unknown/overlay, as a SitaWare drawing (nvg.hints_for). Never _topic_for_record: u-d-f
+    would read as an air track ("f" in the domain place)."""
+    h = cot.OVERLAY_HINTS
+    return "{}/{}/{}/{}/{}/{}".format(TOPIC_ROOT, h["domain"], _TAK_SOURCE, _TAK_PROTOCOL, h["affiliation"], h["entity"])
+
+
+def _ingest_drawing(session, elem, server_tags, known, known_lock, verbose: bool = False) -> None:
+    """A TAK drawing-tool shape is published as an overlay track (SitaWare draws it; TakEchoGuard keeps it out of the same TAK) and
+    repeated like a position until its CoT stale time; a TAK delete of it retracts it everywhere."""
+    from protocols.vendors.random.track_views import semantic_topic, view_key
+    shape = cot.drawing(elem, _TAK_SOURCE, "tak_server")
+    if shape is not None:
+        shape["_tak_server"] = server_tags
+        topic = _overlay_topic()
+        with known_lock:
+            known[str(shape["uid"])] = (topic, shape, time.time())
+            _save_drawings(known)
+        publish_dual(session, topic, shape, NormalizedTrack, zenoh)
+        if verbose:
+            print("TAK DRAWING {} uid={} {}".format(topic, shape["uid"], shape["geometry"]["type"]), flush=True)
+        return
+    gone = cot.deleted_uid(elem)
+    if not gone:
+        return
+    with known_lock:
+        held = known.get(gone)
+        if held is None or not held[1].get("geometry"):
+            return                                   # only drawings are retracted here: a position expires by its stale time
+        known.pop(gone, None)
+        _save_drawings(known)                    # at once: a restart in the next 30 s must not bring a deleted drawing back
+    topic, shape, _ = held
+    session.put(view_key(semantic_topic(topic, shape), "json"),
+                json.dumps({"uid": shape["uid"], "_delete": True, "_ts": time.time(), "_src": shape.get("_src")}).encode())
+    if verbose:
+        print("TAK DRAWING DELETED uid={}".format(gone), flush=True)
+
+
 def _server_tags(cert_der: bytes | None, host: str) -> list[str]:
     """Which TAK Server a TAK-ingress track came from (`_tak_server`): the dialled host and, with TLS, its certificate (the same from
     every gateway whatever address it dials). No port: the in and out legs of one server may use different ports and TLS settings
@@ -236,6 +274,47 @@ _REPUBLISH_S = float(os.environ.get("TAK_INGEST_REPUBLISH_S", "30"))
 _DEFAULT_STALE_S = 300.0
 
 
+# TAK Server never sends a stored drawing again, so the drawings this input heard are kept in a file and read back at start: a restart
+# (an update) otherwise forgot every TAK drawing until its author sent it again (2026-12-16). Positions are not kept: TAK repeats them.
+_DRAWING_STATE = os.environ.get("TAK_DRAWING_STATE") or os.path.join(
+    os.environ.get("POD_STATE_DIR") or "/tmp",
+    "tak-ingest-drawings{}.json".format("-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else ""))
+
+
+def _save_drawings(known: dict, path: str = "") -> None:
+    """Write the remembered drawings (entries with a geometry) atomically, readable by the service group only."""
+    path = path or _DRAWING_STATE
+    rows = [[uid, topic, record, received] for uid, (topic, record, received) in known.items() if record.get("geometry")]
+    tmp = path + ".tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(rows, handle)
+        os.replace(tmp, path)
+    except OSError as exc:
+        print("TAK drawing state not saved: {}".format(exc), flush=True)
+
+
+def _load_drawings(known: dict, now: float, path: str = "") -> int:
+    """Put the saved drawings that are not stale yet back into `known`; a missing or broken file is an empty one."""
+    try:
+        with open(path or _DRAWING_STATE, encoding="utf-8") as handle:
+            rows = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    count = 0
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            uid, topic, record, received = row
+            alive = isinstance(record, dict) and record.get("geometry") and received + float(record.get("stale_s") or 0) > now
+        except (TypeError, ValueError):
+            continue
+        if alive:
+            known[str(uid)] = (str(topic), record, float(received))
+            count += 1
+    return count
+
+
 def _due_republish(known: dict, now: float) -> list:
     """(topic, record) of every remembered client position that is not stale yet, as a fresh sample: TAK sends a position only every
     few minutes, and the layers (and the NFFI feed) expire what they have not seen for a short while, so what TAK last said is
@@ -287,6 +366,9 @@ def run(args) -> None:
 
     known: dict = {}                   # uid -> (topic, record, received at), repeated until the CoT's own stale time
     known_lock = threading.Lock()
+    loaded = _load_drawings(known, time.time())
+    if loaded:
+        print("TAK drawings read back from {}: {}".format(_DRAWING_STATE, loaded), flush=True)
     emergencies: dict = {}             # client uid -> its open emergency, until TAK cancels it
 
     def republish():
@@ -294,6 +376,7 @@ def run(args) -> None:
             time.sleep(_REPUBLISH_S)
             with known_lock:
                 due = _due_republish(known, time.time())
+                _save_drawings(known)
             for topic, record in due:
                 try:
                     publish_dual(session, topic, record, NormalizedTrack, zenoh)
@@ -361,6 +444,8 @@ def run(args) -> None:
                         if args.verbose:
                             print("TAK PUB {} uid={} type={}".format(
                                 topic, record.get("uid"), record.get("cot_type", "")), flush=True)
+                    else:
+                        _ingest_drawing(session, elem, server_tags, known, known_lock, args.verbose)
                     elem.clear()
         except KeyboardInterrupt:
             break

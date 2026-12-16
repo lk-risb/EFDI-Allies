@@ -8,7 +8,7 @@ nffi14, one NFFIMessage with one track each, each behind a 16-byte IP1 header); 
 What a particular C2 system needs (SitaWare's IP1 Client form, the tested version) is in that system's bridge
 (bridges/vendors/sitaware/sitaware_bridge.py), not here.
 
-What is sent: the friendly unit tracks of TAK clients, which tak_bridge.py publishes under <ORG>/land/tak/**/friendly/unit/** (only a
+What is sent: the friendly unit tracks of TAK clients, which tak_bridge.py publishes under <ORG>/land/tak/**/friendly/<eud|hq|vehicle>/** (only a
 track that reports its TAK device, platform, team or role, so a marker a user placed is not a force track; how the position was
 made, GPS or typed in by hand, does not matter, only a position of exactly 0,0 is dropped). The NFFI fields follow the NC3A schema:
   trackSource   system EFDI-<this pod's namespace>, subsystem TAK, country NFFI_COUNTRY, transponderId the TAK uid

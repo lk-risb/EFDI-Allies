@@ -43,35 +43,35 @@ def test_the_connection_defaults_to_the_tak_layer_one_and_tak_ingest_overrides_i
     assert seen == {"port": 9000, "tls": False}
 
 
-def test_a_tak_client_is_the_app6d_dismounted_individual_by_role_and_type():
+def test_a_tak_client_is_the_app6d_dismounted_individual_in_ffi_and_never_in_the_nvg_feed(monkeypatch):
     from layers.vendors.sitaware import sitaware_layer
+    from protocols.vendors.random import ground_unit
     xml = ('<event version="2.0" uid="A1" type="{}" how="m-g" time="2026-10-13T13:00:00Z" start="2026-10-13T13:00:00Z" '
            'stale="2026-10-13T13:05:00Z"><point lat="54.7" lon="25.3" hae="1" ce="1" le="1"/>'
            '<detail><takv device="Pixel" platform="ATAK-CIV"/><contact callsign="Alpha"/><__group name="Cyan" role="{}"/></detail></event>')
-    sitaware_layer._INDIVIDUAL_SCHEME = "app6d"
-    sidc = sitaware_layer._friendly_unit_sidc
     topic, record = bridge._normalize_event(ET.fromstring(xml.format("a-f-G-U-C", "HQ")))
     assert record["tak_role"] == "HQ" and record["tak_team"] == "Cyan" and record["callsign"] == "Alpha"
-    assert sidc(record) == "10032700001100004600"                                  # set 27, military, individual
-    assert sidc(dict(record, tak_role="Medic")) == "10032700001101024600"
-    assert sidc(dict(record, tak_role="RTO")) == "10032700001101044600"
-    assert sidc(dict(record, tak_role="Sniper")) == "10032700001102094600"
-    assert sidc(dict(record, tak_role="Forward Observer")) == "10032700001102024600"
-    assert sidc(dict(record, tak_role="Team Lead")) == "10032700001100004600"
-    assert sidc(dict(record, tak_role=None, cot_type="a-f-G-U-C-I")) == "10032700001101014600"
-    assert sidc(dict(record, tak_role=None, cot_type="a-f-G-U-C-R")) == "10032700001101034600"
-    assert len(sidc(record)) == 20 and sidc(record).isdigit()
+    # the person symbol FFI carries (ffi_layer, FFI_LAYER_SYMBOL_STANDARD=APP-6(D)): set 27, military, individual
+    individual = lambda r: ground_unit.tak_individual_sidc(r.get("cot_type"), r.get("tak_role"))
+    assert individual(record) == "10032700001100004600"
+    assert individual(dict(record, tak_role="Medic")) == "10032700001101024600"
+    assert individual(dict(record, tak_role="RTO")) == "10032700001101044600"
+    assert individual(dict(record, tak_role="Sniper")) == "10032700001102094600"
+    assert individual(dict(record, tak_role="Forward Observer")) == "10032700001102024600"
+    assert individual(dict(record, tak_role="Team Lead")) == "10032700001100004600"
+    assert individual(dict(record, tak_role=None, cot_type="a-f-G-U-C-I")) == "10032700001101014600"
+    assert individual(dict(record, tak_role=None, cot_type="a-f-G-U-C-R")) == "10032700001101034600"
     assert sitaware_layer._callsign(record, "U") == "Alpha (Cyan)" and sitaware_layer._callsign(dict(record, _ingress="x"), "U") == "Alpha"
-    # the numeric SIDC goes out under the APP-6D scheme, and a TAK marker that is no client keeps the unit frame
-    item = sitaware_layer.track_to_nvg_item(record, sidc(record), "2525b")
-    assert 'symbol="app6d:1003270000110000' in item[1]
+    # force tracking goes to SitaWare through NFFI/FFI only: the NVG feed leaves a TAK user out, whatever the environment says
+    monkeypatch.setenv("SITAWARE_TAK_USERS_NVG", "true")
+    monkeypatch.setenv("SITAWARE_TAK_INDIVIDUAL_SCHEME", "2525d")
+    assert sitaware_layer._left_out_of_nvg(dict(record, _ingress="tak_server"))
+    sidc = sitaware_layer._friendly_unit_sidc
     marker = dict(record, tak_platform=None, tak_device=None, tak_role=None, tak_team=None)
+    assert not sitaware_layer._left_out_of_nvg(dict(marker, _ingress="tak_server"))   # a placed marker stays in the feed
     assert sidc(marker) == "SFGPU-----*A***" and sidc(dict(marker, cot_type="a-f-G-U-C-I-Z")) == "SFGPUCIZ--*A***"
     assert sidc({"uid": "nffi", "cot_type": "a-f-G-U-C-I"}) == "SFGPU-----*****"       # not from TAK: as before
-    assert sitaware_layer._cot_type_for_sidc(sidc(record)) == "a-f-G"
-    sitaware_layer._INDIVIDUAL_SCHEME = ""                                              # off (the default): the unit frame with team/crew
-    assert sidc(dict(record, tak_role="Medic")) == "SFGPUSM---*A***"
-    assert sidc(record) == "SFGPUH----*A***"
+    assert sidc(dict(record, tak_role="Medic")) == "SFGPUSM---*A***" and sidc(record) == "SFGPUH----*A***"
 
 
 def test_a_client_with_no_gps_fix_reports_0_0_and_is_not_a_track():

@@ -224,7 +224,7 @@ def test_key_matching_follows_zenoh_wildcards():
 
 
 def test_tak_stream_is_cut_into_whole_events_unchanged():
-    from translator.c2.tak import split_events
+    from protocols.vendors.tak.cot import split_frames as split_events
     one, two = cot_event("A", "a-f-G", 54.0, 25.0, "a"), cot_event("B", "a-f-G", 54.1, 25.1, "b")
     buffer = bytearray(one + two[:40])
     frames = split_events(buffer)

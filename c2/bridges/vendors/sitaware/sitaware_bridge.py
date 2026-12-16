@@ -850,7 +850,7 @@ def make_handler(
         item_stale_s = stale_s if stale_s is not None else STALE_S
         try:                                    # a publisher may ask for longer for what it re-sends rarely
             wanted = float(track.get("stale_s"))
-            if math.isfinite(wanted) and 1 <= wanted <= 3600:
+            if math.isfinite(wanted) and 1 <= wanted <= 10800:   # up to 3 h, like tak_layer._track_stale_s
                 item_stale_s = wanted
         except (TypeError, ValueError):
             pass
