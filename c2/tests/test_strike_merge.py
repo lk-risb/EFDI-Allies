@@ -52,8 +52,7 @@ def test_fusion_announces_a_military_aircraft_so_the_layers_hold_back_its_civil_
     from protocols.vendors.random import fusion
     fuser = fusion.TrackFuser.__new__(fusion.TrackFuser)        # only what on_any_track uses
     fuser._lock, fuser._session, fuser._verbose = fusion.threading.RLock(), mock.Mock(), False
-    fuser._twins, fuser._strikes, fuser._twin_sent = fusion.TwinIndex(), fusion.StrikeIndex(), {}
-    fuser._cross = fusion.CrossSourceIndex()
+    fuser._merge, fuser._strikes, fuser._twin_sent = fusion.TrackMerge(), fusion.StrikeIndex(), {}
 
     def sample(topic, track):
         return mock.Mock(key_expr=topic, payload=json.dumps(track).encode())
@@ -71,8 +70,7 @@ def test_a_hostile_strike_told_only_by_its_place_lands_friendly_in_occupied_terr
     from protocols.vendors.random import fusion
     fuser = fusion.TrackFuser.__new__(fusion.TrackFuser)
     fuser._lock, fuser._session, fuser._verbose = fusion.threading.RLock(), mock.Mock(), False
-    fuser._twins, fuser._strikes, fuser._twin_sent = fusion.TwinIndex(), fusion.StrikeIndex(), {}
-    fuser._cross = fusion.CrossSourceIndex()
+    fuser._merge, fuser._strikes, fuser._twin_sent = fusion.TrackMerge(), fusion.StrikeIndex(), {}
     fuser._occupied, fuser._occupied_seen = [], 0.0
     root = fusion.TOPIC_ROOT
     topic = root + "/land/geoconfirmed/event/hostile/incident/event/GC-AAAA/tracks/v1"

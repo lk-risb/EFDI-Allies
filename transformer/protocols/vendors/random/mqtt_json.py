@@ -72,7 +72,7 @@ def to_payload(track: dict) -> dict | None:
     without a usable position."""
     try:
         lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None

@@ -110,7 +110,7 @@ def _unknown_air_sidc(track: dict) -> str:
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "SUAPMFQ---*****"
-    if track.get("icao24"):
+    if track.get("icao24") or track.get("peer_icao24"):
         return _civil_air_sidc(track)           # same aircraft dangausakis reports as civil; see tak_layer
     # No transponder identity and no class: a plain unknown air track. Not "military fixed wing" -- nothing in the source says that,
     # and an aircraft whose transponder is off is exactly an unidentified one.
@@ -661,7 +661,7 @@ def _nvg_modifiers(track: dict, label: str) -> str:
         ("MMSI", "mmsi"),
         ("SQ", "squawk"),
     ):
-        value = _nvg_text(track.get(key), 48)
+        value = _nvg_text(track.get(key) or track.get("peer_" + key), 48)      # a peer's ids carry the prefix
         if value and key == "_src":
             value = _shown_source(value)
         if value:

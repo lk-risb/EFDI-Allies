@@ -31,6 +31,7 @@ def test_the_same_c2_has_the_same_id_on_every_gateway(monkeypatch):
 
 def test_both_gateways_agree_on_one_feeder_and_the_other_takes_over(monkeypatch):
     monkeypatch.delenv("C2_FEED_PRIORITY", raising=False)
+    monkeypatch.setenv("EFDI_LEASE_MEMBERS", "gw-a,gw-b")
     clock = Clock()
     a, b = lease("gw-a", clock), lease("gw-b", clock)
     for one in (a, b):                                  # each sees the other's token
@@ -136,3 +137,23 @@ def test_a_fixed_feed_id_is_never_replaced_by_the_certificate(monkeypatch):
     lease = fl.FeedLease(None, "r/gw", fl.target_id("tak", [("x", 1)]), "gw", log=lambda *a, **k: None)
     fl.gate_for_sender(lease, Sender(), "tak")()
     assert lease.target == "tak-vilnius"
+
+
+def test_a_token_from_a_gateway_that_is_not_a_member_is_ignored(monkeypatch):
+    monkeypatch.setenv("EFDI_LEASE_MEMBERS", "gw-a,gw-b")
+    clock = Clock()
+    a = lease("gw-a", clock)
+    a.on_token("xx/org/_lease/c2-feeder/t/0000-intruder", True)     # anything that may declare liveliness under the prefix
+    clock.t += 10
+    assert a.holding()
+
+
+def test_without_a_member_list_no_other_token_counts(monkeypatch):
+    monkeypatch.delenv("EFDI_LEASE_MEMBERS", raising=False)
+    monkeypatch.setenv("EFDI_GATEWAY_SYNC_PATH", "/nonexistent/gateway-sync.json")
+    monkeypatch.setenv("POD_STATE_DIR", "/nonexistent")
+    clock = Clock()
+    a = lease("gw-a", clock)
+    a.on_token("xx/org/_lease/c2-feeder/t/0000-gw-b", True)
+    clock.t += 10
+    assert a.holding()                                               # fails open: feeds like a gateway that cannot see the others

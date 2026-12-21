@@ -41,7 +41,7 @@ def _find_point_feature(node, depth: int, budget: list[int]):
             if isinstance(coords, list) and len(coords) >= 2:
                 try:
                     lon, lat = float(coords[0]), float(coords[1])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     lon = lat = None
                 if lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
                     alt = None                      # RFC 7946: the third coordinate is the altitude in metres (the encoder below writes `geo_alt_m` there)
@@ -64,7 +64,7 @@ def to_feature(track: dict) -> dict | None:
     """The reverse of `normalize`: a GeoJSON Point Feature ([lon, lat, altitude]) carrying the track id as `_id`. None without a usable position."""
     try:
         lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None

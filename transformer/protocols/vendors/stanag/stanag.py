@@ -432,6 +432,9 @@ def _4607_decode_platform_location(data: bytes, pos: int) -> tuple[dict, int]:
     return out, pos + 23
 
 
+_4607_MAX_REPORTS = 10_000          # per message; a real dwell reports hundreds
+
+
 def _4607_decode_target_report(data: bytes, pos: int, mask: int) -> tuple[dict, int]:
     out: dict = {}
 
@@ -542,9 +545,13 @@ def _4607_decode_dwell(data: bytes, pos: int) -> tuple[dict, list[dict], int]:
     if bit("mdv"):
         dwell["mdv_ms"] = round(_4607_speed_deci(data[pos]), 1); pos += 1
 
+    # The count is the sender's word: with an empty existence mask a report takes no bytes, and 92 bytes made 65,535 of them.
     targets = []
     for _ in range(target_count):
+        start = pos
         report, pos = _4607_decode_target_report(data, pos, mask)
+        if pos == start or len(targets) >= _4607_MAX_REPORTS:
+            break
         targets.append(report)
     return dwell, targets, pos
 
@@ -634,7 +641,8 @@ def _4607_decode_packet(data: bytes) -> tuple[dict, list[dict]] | None:
         elif seg_type == _4607_PLATFORM_LOCATION_SEGMENT:
             _ploc, _ = _4607_decode_platform_location(data, body)
         elif seg_type == _4607_DWELL_SEGMENT:
-            dwell, targets, _ = _4607_decode_dwell(data, body)
+            dwell, targets, _ = _4607_decode_dwell(data[:seg_end], body)          # its own segment, never the next one's bytes
+            targets = targets[:_4607_MAX_REPORTS - len(tracks)]
             for report in targets:
                 track = {
                     "_ts": time.time(),

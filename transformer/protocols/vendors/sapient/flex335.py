@@ -451,6 +451,18 @@ def _clean_class(value: str) -> str:
     return " ".join(value.lower().replace("_", " ").replace("-", " ").split())
 
 
+_ASSOCIATIONS = {1: "no_relation", 2: "parent", 3: "child", 4: "sibling"}
+
+
+def _association(node_id: str, object_id: str, relation) -> dict:
+    """One entry of an associated_detection list. The relation is named when the node gives one: only an entry without it says that the two
+    detections are one object."""
+    out = {"node_id": node_id, "object_id": object_id}
+    if relation:
+        out["association_type"] = _ASSOCIATIONS.get(relation, "relation_{}".format(relation))
+    return out
+
+
 def _modality(track: dict) -> str:
     """The `modality` topic segment, taken from the node's own registration.
 
@@ -851,7 +863,7 @@ class SapientDecoder:
             ad_node = _text(_first(ad_fields, 2, 2))
             ad_object = _text(_first(ad_fields, 3, 2))
             if ad_node and ad_object:
-                associated_detections.append({"node_id": ad_node, "object_id": ad_object})
+                associated_detections.append(_association(ad_node, ad_object, _first(ad_fields, 4, 0)))
         if associated_detections:
             track["sapient_associated_detections"] = associated_detections
 
@@ -952,7 +964,7 @@ class SapientDecoder:
             ad_node = _text(_first(ad_fields, 2, 2))
             ad_object = _text(_first(ad_fields, 3, 2))
             if ad_node and ad_object:
-                associated_detections.append({"node_id": ad_node, "object_id": ad_object})
+                associated_detections.append(_association(ad_node, ad_object, _first(ad_fields, 4, 0)))
         if associated_detections:
             track["sapient_associated_detections"] = associated_detections
 

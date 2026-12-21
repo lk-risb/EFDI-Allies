@@ -6,6 +6,7 @@ import json
 import struct
 import time
 
+from protocols.vendors.random import finite, identity
 from protocols.vendors.random.data_stats import record_out
 
 
@@ -53,6 +54,17 @@ def source_track_to_message(message_class, track: dict):
 #   .../aircraft/proto/tracks      EFDI's own protobuf, full per-protocol detail
 #   .../aircraft/native/tracks     original wire bytes, nothing lost
 _FORMATS = ("json", "sapient", "proto", "raw", "asterix")
+_FIXED = frozenset({"status", "strike", "event", "zone", "sensor", "alert", "weather", "route", "trail", "suppress"})      # never a moving object
+
+
+def about(topic: str) -> dict:
+    """What an object key <root>/<dimension>/<source>/<modality>/<affiliation>/<entity>/... says of its track: the arguments of
+    track_merge.About."""
+    parts = str(topic or "").split("/")
+    at = next((i for i, part in enumerate(parts) if part in ("air", "land", "sea", "space")), len(parts))
+    return {"dimension": "".join(parts[at:at + 1]), "source": "".join(parts[at + 1:at + 2]),
+            "affiliation": next((part for part in parts if part in ("friendly", "hostile", "neutral")), ""),
+            "uav": any(part in ("uav", "drone") for part in parts), "fixed": any(part in _FIXED for part in parts[1:])}
 
 
 _VERSION_TAIL = "tracks/v1"
@@ -312,6 +324,9 @@ def publish_dual(
     never stop the others being delivered. Failures print, they do not raise.
     """
     from protocols.vendors.random.track_generation import stamp
+    if not finite.usable(track):
+        return
+    identity.normalize(track)
     stamp(track)      # a recycled radar track number is a new target, not the old one moving
     key = semantic_topic(topic, track)
 
@@ -400,6 +415,9 @@ def publish_collection(
     variant: identity stays in the payload while JSON, SAPIENT and protocol
     protobuf remain separate sibling keys with one encoding per key.
     """
+    if not finite.usable(track):
+        return
+    identity.normalize(track)
     key = strip_version(topic)
     if key.rsplit("/", 1)[-1] in _FORMATS:
         key = key.rsplit("/", 1)[0]

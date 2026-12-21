@@ -377,7 +377,7 @@ def decode(data: bytes, origin: str = "", parse=None, domain=None) -> list[tuple
 
 encode = build_nffi        # the encoder of this protocol sits in the same file
 
-_ROOT_ELEMENT = re.compile(rb"^\s*(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)", re.S)
+_ROOT_ELEMENT = re.compile(rb"^\s*(?:\xef\xbb\xbf)?\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--(?:[^-]|-(?!->))*-->\s*)*<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)", re.S)
 
 
 def sniff(data: bytes, key: str = "", route: dict | None = None) -> bytes | None:

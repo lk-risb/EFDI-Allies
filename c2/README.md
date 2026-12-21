@@ -19,7 +19,7 @@ bridges/vendors/
 layers/vendors/sitaware/
   nffi_layer.py                TAK users -> NFFI feed for SitaWare force tracking
   ffi_layer.py                 the same feed as APP-11(D) FFI messages
-protocols/vendors/random/      fusion.py and correlate.py (multi-source track correlation), feed_lease.py (one feeder per C2 system),
+protocols/vendors/random/      fusion.py (the fusion service; its rules are in ../transformer: track_merge.py), feed_lease.py (one feeder per C2 system),
                                release_rules.py, sapient_fallback.py, latency_report.py, track_hook.py, poll_runner.py, region_geometry.py
 tests/                         this part's tests (they put ../transformer on the path, see tests/conftest.py)
 ```

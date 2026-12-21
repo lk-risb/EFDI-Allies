@@ -46,7 +46,7 @@ from zoneinfo import ZoneInfo
 
 
 from namespace_prefix import topic_root
-from protocols.vendors.random import ground_unit
+from protocols.vendors.random import ground_unit, identity
 from protocols.vendors.random.airframe import is_rotorcraft
 
 
@@ -162,7 +162,7 @@ def _unknown_air_type(track: dict) -> str:
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         return "a-u-A-M-F-Q"
-    if track.get("icao24"):
+    if track.get("icao24") or track.get("peer_icao24"):
         # Mode-S traffic with no declared affiliation, from a partner feed: the same aircraft that
         # dangausakis reports as civil. One type for it, or the marker flips between the two feeds.
         return _CIV_AIR_TYPE
@@ -616,6 +616,8 @@ def shape_cots(track: dict, cot_type: str, stale_s: float = COT_STALE_S) -> list
 def _uid(track: dict) -> str:
     # Use the stable radio identifier — source-agnostic so the same
     # aircraft/vessel reported by multiple APIs merges to one ATAK point.
+    # Spelling too (identity.py): a peer's or an older edge's track may not have been cleaned when it was published.
+    track = identity.normalize(dict(track))
     for key, id_prefix in (
         ("icao24",    "ICAO"),   # same address across ADS-B aggregators
         ("mmsi",      "MMSI"),   # same MMSI from all AIS feeds
@@ -625,6 +627,8 @@ def _uid(track: dict) -> str:
         ("uid",       "UID"),
     ):
         v = track.get(key)
+        if key == "sensor_id" and track.get("object_id") and track.get("uid"):
+            continue             # a target that names its sensor (SAPIENT): by the sensor, all targets of one sensor were one marker
         if v:
             return "EFDI-{}-{}".format(id_prefix, str(v).upper())
     src = track.get("_src", "efdi")
@@ -705,8 +709,8 @@ def _build_remarks_base(track: dict, cot_type: str) -> str:
             _r("TRK (track #)", track["track_num"], ident_l)
         if cs_disp:
             ident_l.append("CS (callsign): {}".format(cs_disp))
-        _r("REG (registration)",  (track.get("registration") or "").strip().upper() or None, ident_l)
-        _r("ICAO (hex address)",  (track.get("icao24")       or "").strip().upper() or None, ident_l)
+        _r("REG (registration)",  (track.get("registration") or track.get("peer_registration") or "").strip().upper() or None, ident_l)
+        _r("ICAO (hex address)",  (track.get("icao24") or track.get("peer_icao24") or "").strip().upper() or None, ident_l)
         _r("FLAG (country)",  track.get("origin_country"), ident_l)
         opr = (track.get("operating_as") or track.get("painted_as") or "").strip()
         _r("OPR (operator)",  opr or None, ident_l)

@@ -26,12 +26,14 @@ lease stays subscribed (warm) and only skips the put, so it takes over within th
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
 import time
 
 SETTLE_S = float(os.environ.get("C2_FEED_SETTLE_S", "5"))
+MEMBERS_EVERY_S = 10.0          # how often the member list is read again (holding() runs for every sample)
 
 
 def target_id(kind: str, hosts: list) -> str:
@@ -58,6 +60,27 @@ def holder(candidates) -> str | None:
     return min(candidates) if candidates else None
 
 
+def members() -> set[str] | None:
+    """The gateways whose tokens count (lower case): `EFDI_LEASE_MEMBERS` (comma separated), else the Gateway Sync member list. None when
+    neither exists. A token from any other name is ignored: anything that can declare liveliness under the prefix (a trusted upstream, a
+    partner) could otherwise make this gateway stand by and silence its feed. Without a list no other token counts, so this gateway
+    feeds, like a gateway that cannot see the others."""
+    listed = os.environ.get("EFDI_LEASE_MEMBERS", "")
+    if listed.strip():
+        return {n.strip().lower() for n in listed.split(",") if n.strip()}
+    state = os.environ.get("POD_STATE_DIR", "")
+    for path in (os.environ.get("EFDI_GATEWAY_SYNC_PATH", ""), os.path.join(state, "zenoh", "gateway-sync.json") if state else "",
+                 "/zenoh-config/gateway-sync.json"):
+        if path and os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    return {str(m.get("name", "")).lower() for m in json.load(handle).get("members") or [] if isinstance(m, dict)}
+            except (OSError, ValueError, AttributeError) as exc:
+                print("feed lease: cannot read the member list {} ({}): no other gateway counts, this one feeds".format(path, type(exc).__name__), flush=True)
+                return None
+    return None
+
+
 def lease_prefix(root: str) -> str:
     """Where the tokens live: the parent of the gateway's root (`xx/org/gateway4` -> `xx/org`), shared by the gateways of one prefix."""
     root = root.strip("/")
@@ -81,6 +104,9 @@ class FeedLease:
         self._enabled = False
         self._was = None
         self._handles = []
+        self._members = members
+        self._listed: set[str] | None = None
+        self._listed_at: float | None = None
 
     def start(self) -> "FeedLease":
         try:
@@ -90,6 +116,13 @@ class FeedLease:
             self._handles.append(live.declare_subscriber(self.watch, lambda sample: self.on_token(str(sample.key_expr), sample.kind == zenoh.SampleKind.PUT), history=True))
             self._enabled = True
             self._log("feed lease: {} (watching {})".format(self.key, self.watch), flush=True)
+            listed = self._members()
+            if listed is not None and self.me.split("-", 1)[-1].lower() not in listed:
+                # Gateway Sync names members by certificate CN, the lease by namespace: they must be the same name (gatewayN), or no
+                # gateway counts the others' tokens and every one of them feeds, translates and writes history.
+                self._log("WARNING {} lease: this gateway's name {} is not on the member list {} (set EFDI_LEASE_MEMBERS or give the "
+                          "identity certificate the namespace as CN): the other gateways will not count its token".format(
+                              self.kind, self.me.split("-", 1)[-1], sorted(listed)), flush=True)
         except Exception as exc:  # noqa: BLE001 - no lease means this gateway feeds, as before
             self._log("feed lease not available, feeding regardless: {}: {}".format(type(exc).__name__, exc), flush=True)
         self._started = self._now()
@@ -121,17 +154,30 @@ class FeedLease:
         return "{}/{}".format(base, self.me), base + "/*"
 
     def on_token(self, key: str, alive: bool) -> None:
+        """Every token is kept, member or not; `rivals` applies the member list. Filtering here lost the delete of a gateway that had just
+        left the list (this one then stood by for good) and the token of one that joined later (both then fed)."""
         name = key.rsplit("/", 1)[-1]
         with self._lock:
             (self._alive.add if alive else self._alive.discard)(name)
+        if alive and name != self.me and name not in self.rivals():
+            self._log("{} lease: token {} does not count (not a member gateway)".format(self.kind, name), flush=True)
+
+    def rivals(self) -> set[str]:
+        """The other member gateways alive on this lease."""
+        now = self._now()
+        if self._listed_at is None or now - self._listed_at >= MEMBERS_EVERY_S:
+            self._listed, self._listed_at = self._members(), now
+        listed = self._listed or set()
+        with self._lock:
+            return {n for n in self._alive if n != self.me and n.split("-", 1)[-1].lower() in listed}
 
     def holding(self) -> bool:
         """True when this gateway is the one that feeds now."""
         if not self._enabled:
             return True
-        with self._lock:
-            mine = holder(self._alive | {self.me}) == self.me
-            first = holder(self._alive - {self.me})
+        others = self.rivals()
+        mine = holder(others | {self.me}) == self.me
+        first = holder(others)
         if mine and self._started is not None and self._now() - self._started < SETTLE_S:
             mine = False                                   # still listening for who else is there
         if mine != self._was:

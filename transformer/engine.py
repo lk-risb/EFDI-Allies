@@ -16,6 +16,8 @@ import json
 import os
 import time
 
+from protocols.vendors.random import finite, identity
+
 # protocols/ sits inside translator/ (EFDI-Allies, since 2026-11-19) or beside it (EFDI-Gateway and EFDI-Edge: compose/protocols).
 _HERE = os.path.dirname(os.path.abspath(__file__))
 PROTOCOLS_DIR = next((d for d in (os.path.join(_HERE, "protocols"), os.path.join(os.path.dirname(_HERE), "protocols")) if os.path.isdir(d)),
@@ -104,7 +106,9 @@ def process(route: dict, key: str, data: bytes, root: str, stages: dict, protoco
     origin = origin_of(route, key, root)
     out = []
     for record, hints in protocol.decode(data, origin):
-        hints = dict(hints)
+        if not finite.usable(record):
+            continue
+        record, hints = identity.normalize(record), dict(hints)
         for name in route.get("transforms", []):
             changed = (transforms or {})[name](record, hints)
             if changed is None:
@@ -114,7 +118,10 @@ def process(route: dict, key: str, data: bytes, root: str, stages: dict, protoco
             if any(stages[name](record) for name in route.get("stages", [])):
                 continue                                     # a stage said drop
             hints.setdefault("entity", record.pop("_entity", "unit"))
-            spec = route["outputs"][hints["event"]] if "outputs" in route else {"key": route["output"], "publish": "dual"}
+            spec = route["outputs"][hints["event"]] if "outputs" in route else {"key": route["output"], "publish": "dual", "kind": route.get("kind")}
+            record.pop("_kind", None)                        # what measured it is ours to say (track_merge.py), never the data's
+            if spec.get("kind"):
+                record["_kind"] = spec["kind"]
             if "native" in hints or hints.get("json_only"):
                 spec = dict(spec, **({"_frame": hints.pop("native")} if "native" in hints else {}), **({"json_only": True} if hints.pop("json_only", False) else {}))
             topic = spec.get("key", "").format(root=root, **hints)
@@ -298,8 +305,13 @@ class TcpSource:
     def handle(self, decoder, buffer: bytearray, data: bytes, origin: str, reply) -> None:
         with self.lock:
             for frame in frames_of(self.route, self.protocol, buffer, data, decoder, carry=self.kind != "udp_listen"):
-                for topic, record, spec in process(self.route, origin, frame, self.root, self.stages, decoder, specs=True, transforms=self.transforms):
-                    publish(self.session, topic, record, spec, self.message, self.io["publish_dual"], frame=frame, reply=reply)
+                try:
+                    for topic, record, spec in process(self.route, origin, frame, self.root, self.stages, decoder, specs=True, transforms=self.transforms):
+                        publish(self.session, topic, record, spec, self.message, self.io["publish_dual"], frame=frame, reply=reply)
+                except OSError:
+                    raise                                    # the peer is gone (a reply could not be sent)
+                except Exception as exc:  # noqa: BLE001 — one bad message must not end a sensor's connection or this thread
+                    print("{} error from {}: {}: {}".format(self.name, origin, type(exc).__name__, exc), flush=True)
 
     def feed(self, sock, origin: str, reply) -> None:
         import threading
