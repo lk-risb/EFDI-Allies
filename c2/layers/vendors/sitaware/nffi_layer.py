@@ -51,7 +51,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from namespace_prefix import topic_root
-from protocols.vendors.random import fusion, ground_unit
+from protocols.vendors.random import fusion, ground_unit, release_rules, track_hook
 from protocols.vendors.random.data_stats import record_out
 from protocols.vendors.random.gateway import open_session, subscribe
 
@@ -186,30 +186,31 @@ class NffiFeed:
     def __init__(self, builder=None, stale_s: float | None = None):
         self._build = builder or track_message          # ffi_layer.py passes its own message builder
         self._stale_s = STALE_S if stale_s is None else stale_s
-        self._tracks: dict = {}                 # uid -> (time last reported, message)
+        self._tracks: dict = {}                 # uid -> (time last reported, message, track)
         self._clients: list = []
         self._lock = threading.Lock()
         self.gate = None                        # callable -> bool; False = another gateway feeds this SitaWare now (feed_lease.py)
 
     def update(self, track: dict, now: float | None = None) -> None:
         now = time.time() if now is None else now
-        message = self._build(track, now)
         uid = str(track.get("uid") or "")
+        shown = track_hook.apply("SITAWARE", track) if release_rules.allowed(track, "sitaware") else None
+        message = self._build(shown, now) if shown else None
         with self._lock:
             if track.get("_delete"):
                 self._tracks.pop(uid, None)
                 return
             if message is None:
                 return
-            self._tracks[uid] = (now, message)
+            self._tracks[uid] = (now, message, track)
         self._send(message)
 
     def messages(self, now: float | None = None) -> list:
         now = time.time() if now is None else now
         with self._lock:
-            for uid in [u for u, (seen, _) in self._tracks.items() if now - seen > self._stale_s]:
+            for uid in [u for u, (seen, _, track) in self._tracks.items() if now - seen > self._stale_s or not release_rules.allowed(track, "sitaware")]:
                 self._tracks.pop(uid)
-            return [message for _, message in self._tracks.values()]
+            return [message for _, message, _ in self._tracks.values()]
 
     def _send(self, data: bytes) -> None:
         if self.gate is not None and not self.gate():

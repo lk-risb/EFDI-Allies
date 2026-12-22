@@ -151,6 +151,14 @@ def _velocity(tracking: dict) -> tuple[float | None, float | None]:
     return round(speed, 3), round(heading, 2)
 
 
+def _position(entry: dict) -> tuple[float, float] | None:
+    try:
+        lat, lon = float(entry["latitude"]), float(entry["longitude"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (lat, lon) if -90 <= lat <= 90 and -180 <= lon <= 180 else None
+
+
 def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
     """Map one AARTOS Tracking entry onto the fabric's canonical track dict.
 
@@ -160,9 +168,10 @@ def tracking_to_track(tracking: dict, ref_ts: float) -> dict | None:
     """
     if not tracking.get("positionValid"):
         return None
-    lat, lon = tracking.get("latitude"), tracking.get("longitude")
-    if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+    position = _position(tracking)
+    if position is None:
         return None
+    lat, lon = position
 
     track_id = tracking.get("trackID")
     alert = str(tracking.get("alertLevel") or "unknown").lower()
@@ -267,9 +276,10 @@ def _key_segment(value: str) -> str:
 # per-vendor schema for this — matching cat.py's own field names is what lets
 # it render with zero tak_layer.py changes.
 def antenna_to_site(antenna: dict, ref_ts: float) -> dict | None:
-    lat, lon = antenna.get("latitude"), antenna.get("longitude")
-    if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+    position = _position(antenna)
+    if position is None:
         return None
+    lat, lon = position
     antenna_id = antenna.get("antennaID")
     if antenna_id is None:
         return None

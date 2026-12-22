@@ -34,7 +34,6 @@ from sapient_msg.bsi_flex_335_v2_0.location_pb2 import (
     LocationDatum,
 )
 from sapient_msg.bsi_flex_335_v2_0.sapient_message_pb2 import SapientMessage
-from sapient_msg.bsi_flex_335_v2_0.status_report_pb2 import StatusReport
 
 
 MAX_FRAME_BYTES = 1_048_576
@@ -477,7 +476,7 @@ def _modality(track: dict) -> str:
     rather than every node collapsing into one segment.
     """
     types = track.get("sapient_node_types") or []
-    return str(types[0]) if types else "unknown"
+    return str(types[0]) if types else "node"         # not "unknown": that word in a key is a side
 
 
 def hints_for_track(track: dict) -> dict:
@@ -1273,199 +1272,6 @@ def track_to_sapient(track: dict, node_id: str = "") -> SapientMessage | None:
 
     from protocols.vendors.random.dropped_fields import note
     note("sapient", [key for key in track if key not in _SAPIENT_CARRIED])
-    return message
-
-
-def _envelope(node_id: str = "") -> SapientMessage:
-    message = SapientMessage()
-    message.timestamp.FromNanoseconds(int(time.time() * 1e9))
-    message.node_id = node_id or _NODE_ID
-    return message
-
-
-def registration_to_sapient(
-    node_type: int,
-    icd_version: str,
-    name: str = "",
-    capabilities: list[dict] | None = None,
-    config_data: list[dict] | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/Registration announcing this pod as a SAPIENT node."""
-    message = _envelope(node_id)
-    reg = message.registration
-    reg.node_definition.add().node_type = node_type
-    reg.icd_version = icd_version
-    if name:
-        reg.name = name
-    for cap in capabilities or ():
-        entry = reg.capabilities.add()
-        entry.category = cap.get("category", "")
-        entry.type = cap.get("type", "")
-        if cap.get("value") is not None:
-            entry.value = str(cap["value"])
-        if cap.get("units"):
-            entry.units = cap["units"]
-    for cfg in config_data or ():
-        entry = reg.config_data.add()
-        entry.manufacturer = cfg.get("manufacturer", "EFDI")
-        entry.model = cfg.get("model", "EFDI")
-        if cfg.get("serial_number"):
-            entry.serial_number = cfg["serial_number"]
-        if cfg.get("hardware_version"):
-            entry.hardware_version = cfg["hardware_version"]
-        if cfg.get("software_version"):
-            entry.software_version = cfg["software_version"]
-    return message
-
-
-def status_report_to_sapient(
-    state: int,
-    mode: str,
-    lat: float | None = None,
-    lon: float | None = None,
-    alt_m: float | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/StatusReport announcing this pod's own health."""
-    message = _envelope(node_id)
-    report = message.status_report
-    report.report_id = _ulid()
-    report.system = state
-    report.info = StatusReport.INFO_NEW
-    report.mode = mode
-    if lat is not None and lon is not None:
-        location = report.node_location
-        location.x = float(lon)
-        location.y = float(lat)
-        if alt_m is not None:
-            location.z = float(alt_m)
-        location.coordinate_system = LocationCoordinateSystem.LOCATION_COORDINATE_SYSTEM_LAT_LNG_DEG_M
-        location.datum = LocationDatum.LOCATION_DATUM_WGS84_G
-    return message
-
-
-def alert_to_sapient(
-    alert_type: int,
-    status: int,
-    description: str = "",
-    lat: float | None = None,
-    lon: float | None = None,
-    priority: int = 0,
-    confidence: float | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/Alert reporting this pod's own alert condition."""
-    message = _envelope(node_id)
-    alert = message.alert
-    alert.alert_id = _ulid()
-    alert.alert_type = alert_type
-    alert.status = status
-    if description:
-        alert.description = description
-    if lat is not None and lon is not None:
-        location = alert.location
-        location.x = float(lon)
-        location.y = float(lat)
-        location.coordinate_system = LocationCoordinateSystem.LOCATION_COORDINATE_SYSTEM_LAT_LNG_DEG_M
-        location.datum = LocationDatum.LOCATION_DATUM_WGS84_G
-    if priority:
-        alert.priority = priority
-    if confidence is not None:
-        alert.confidence = max(0.0, min(1.0, float(confidence)))
-    return message
-
-
-def registration_ack_to_sapient(
-    destination_id: str, accepted: bool = True, reasons: list[str] | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a proper protobuf SapientMessage/RegistrationAck.
-
-    Prefer this over the hand-rolled `registration_ack()` wire-encoder below
-    when the caller already has a real Zenoh/protobuf runtime available; the
-    hand-rolled encoder exists only so the TCP listener can ack a peer before
-    a Zenoh session might even be open.
-    """
-    message = _envelope(node_id)
-    message.destination_id = destination_id
-    ack = message.registration_ack
-    ack.acceptance = accepted
-    for reason in reasons or ():
-        ack.ack_response_reason.append(reason)
-    return message
-
-
-def task_ack_to_sapient(
-    destination_id: str, task_id: str, status: int, reasons: list[str] | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/TaskAck (accept/reject/complete/fail a tasking command)."""
-    message = _envelope(node_id)
-    message.destination_id = destination_id
-    ack = message.task_ack
-    ack.task_id = task_id
-    ack.task_status = status
-    for reason in reasons or ():
-        ack.reason.append(reason)
-    return message
-
-
-def alert_ack_to_sapient(
-    destination_id: str, alert_id: str, status: int, reasons: list[str] | None = None,
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/AlertAck (accept/reject/cancel an alert)."""
-    message = _envelope(node_id)
-    message.destination_id = destination_id
-    ack = message.alert_ack
-    ack.alert_id = alert_id
-    ack.alert_ack_status = status
-    for reason in reasons or ():
-        ack.reason.append(reason)
-    return message
-
-
-def error_to_sapient(packet: bytes, error_messages: list[str], node_id: str = "") -> SapientMessage:
-    """Build a SapientMessage/Error reporting a malformed message this pod received."""
-    message = _envelope(node_id)
-    error = message.error
-    error.packet = packet
-    for text in error_messages:
-        error.error_message.append(text)
-    return message
-
-
-def task_to_sapient(
-    destination_id: str,
-    task_id: str,
-    control: int,
-    task_name: str = "",
-    command_request: str = "",
-    mode_change: str = "",
-    node_id: str = "",
-) -> SapientMessage:
-    """Build a SapientMessage/Task tasking a sensor node.
-
-    Covers the top-level task envelope and the scalar Command variants
-    (request, mode_change); the pointing/movement/filter sub-messages
-    (LookAt, MoveTo, Patrol, Follow, region class/behaviour filters) are not
-    modelled — EFDI is a fusion/aggregation node, not a sensor tasking
-    authority, so those deeper tasking paths are out of scope here.
-    """
-    message = _envelope(node_id)
-    message.destination_id = destination_id
-    task = message.task
-    task.task_id = task_id
-    task.control = control
-    if task_name:
-        task.task_name = task_name
-    if command_request or mode_change:
-        command = task.command
-        if command_request:
-            command.request = command_request
-        elif mode_change:
-            command.mode_change = mode_change
     return message
 
 

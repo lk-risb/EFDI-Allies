@@ -250,3 +250,35 @@ def test_4609_a_flipped_bit_is_refused_and_two_places_are_not_mixed():
     assert decoder.decode(bytes(bad), "x") == []
     mixed = stanag._4609_encode_st0601({"sensor_lon_deg": 10.0, "frame_center_lat_deg": 54.0, "frame_center_lon_deg": 25.0})
     assert decoder.decode(mixed, "x")[0][0]["lon_deg"] == pytest.approx(25.0, abs=1e-4)
+
+
+def test_a_direction_finder_is_not_taken_for_the_mlat_that_fusion_redraws():
+    """"ASTERIX CAT-20" is also how "ASTERIX CAT-205" begins: its positions reached no map."""
+    from layers.vendors.tak import tak_layer
+    held = [n for n in (20, 48, 205, 21, 62) if tak_layer._is_unfused_sensor_track({"_src": "ASTERIX CAT-{} Ed.1.0".format(n)}, "air/r/x")]
+    assert held == [20, 48]
+
+
+@pytest.mark.parametrize("kind", [1, 5, 13], ids=["mission", "job definition", "platform location"])
+def test_4607_a_cut_off_extra_segment_does_not_drop_the_targets(kind):
+    dwell = {"dwell_index": 1, "dwell_time_s": 1.0, "sensor_lat_deg": 54.0, "sensor_lon_deg": 25.0, "sensor_alt_m": 9000.0, "dwell_area_center_lat_deg": 54.0,
+             "dwell_area_center_lon_deg": 25.0, "dwell_area_range_half_extent_km": 5.0, "dwell_area_angle_half_extent_deg": 10.0}
+    target = {"target_report_index": 1, "lat_deg": 54.1, "lon_deg": 25.1, "target_classification_code": 2}
+    packet = bytearray(stanag._4607_encode_packet({"platform_id": "P", "job_id": 1}, dwell, [target]) + bytes([kind]) + (7).to_bytes(4, "big") + b"\0\0")
+    packet[2:6] = len(packet).to_bytes(4, "big")
+    assert len(stanag.new_decoder({"variant": "4607"}).decode(bytes(packet), "x")) == 1
+
+
+@pytest.mark.parametrize("lat,shown", [("54.7", 2), ("no", 1), (None, 1), (float("nan"), 1), (54.7, 2)])
+def test_aartos_a_position_sent_as_text_is_read_and_a_bad_one_costs_only_itself(monkeypatch, lat, shown):
+    monkeypatch.setattr(aartos_json, "_identities", {})
+    trackings = [{"trackID": n, "trackValid": True, "positionValid": True, "latitude": la, "longitude": lo} for n, la, lo in ((1, lat, "25.3"), (2, 54.2, 25.9))]
+    out = aartos_json.decode(json.dumps({"startTime": 100.0, "data": {"trackings": trackings}}).encode(), "h1")
+    assert len([r for r, _ in out if r.get("lat_deg")]) == shown
+
+
+def test_a_suspect_unit_keeps_its_kind_on_the_way_out():
+    from layers.vendors.tak import tak_layer
+    kind = tak_layer._tak_type("a-h-G")
+    assert [kind({"cot_type": t}) for t in ("a-s-G-U-C-I", "a-j-G-U-C", "a-h-G-U-C", "a-u-A")] == ["a-h-G-U-C-I", "a-h-G-U-C", "a-h-G-U-C", "a-h-G"]
+    assert tak_layer._tak_type("a-f-G")({"cot_type": "a-a-G-U-C"}) == "a-f-G-U-C"

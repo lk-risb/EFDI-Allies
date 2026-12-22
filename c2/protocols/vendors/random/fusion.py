@@ -285,6 +285,7 @@ class EchoFilter:
         self._ids: dict = {}
         self._names: dict = {}
         self._cells: dict = {}
+        self._arrived: dict = {}          # uids this decoder let in: their tracks come back through on_sample, and are not ours
         self._lock = threading.Lock()
 
     def on_sample(self, sample) -> None:
@@ -302,6 +303,8 @@ class EchoFilter:
         ids = {str(data[k]).upper() for k in ("sensor_id", "uid") if data.get(k)}
         names = {str(data[k]).strip().lower() for k in ("sensor_name", "callsign") if data.get(k)}
         with self._lock:
+            if now - self._arrived.get(str(data.get("uid") or "").upper(), float("-inf")) <= self._ttl:
+                return
             if data.get("sensor_id") and data.get("lat_deg") is not None and data.get("lon_deg") is not None:
                 self._cells[self._cell(data["lat_deg"], data["lon_deg"])] = now
             for identifier in ids:
@@ -310,9 +313,13 @@ class EchoFilter:
                 if len(name) >= MIN_NAME_LEN and name not in _GENERIC_NAMES:
                     self._names[name] = now
             for table in (self._ids, self._names):
-                if len(table) > _MAX_REMEMBERED:        # forget the oldest first
-                    for stale in sorted(table, key=table.get)[:len(table) - _MAX_REMEMBERED]:
-                        del table[stale]
+                self._forget_oldest(table)
+
+    @staticmethod
+    def _forget_oldest(table: dict) -> None:
+        if len(table) > _MAX_REMEMBERED:
+            for stale in sorted(table, key=table.get)[:len(table) - _MAX_REMEMBERED]:
+                del table[stale]
 
     @staticmethod
     def _cell(lat, lon) -> tuple:
@@ -348,7 +355,13 @@ class EchoFilter:
             ids = [i for i, seen in self._ids.items() if now - seen <= self._ttl and len(i) >= MIN_ID_LEN]
             names = {n for n, seen in self._names.items() if now - seen <= self._ttl}
         texts = {uid} | {label.upper() for label in labels}
-        return any(i in text for i in ids for text in texts) or bool(labels & names) or self._at_a_sensor(record, now)
+        if any(i in text for i in ids for text in texts) or labels & names or self._at_a_sensor(record, now):
+            return True
+        if uid:
+            with self._lock:
+                self._arrived[uid] = now
+                self._forget_oldest(self._arrived)
+        return False
 
 
 # --- Marker memory ---

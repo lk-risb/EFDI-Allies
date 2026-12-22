@@ -201,3 +201,12 @@ def test_a_sensors_own_position_is_not_published(number, frame):
 def test_a_hidden_radars_height_is_not_published():
     (_, record, _), = published(34, "220015e91007090101f4000200009626c16c11c71c")
     assert "site_alt_m" not in record and "lat_deg" not in record
+
+
+@pytest.mark.parametrize("code,feet", [(0x248, 5000), (0x362, 10000), (0x661, 35000)])
+@pytest.mark.parametrize("fspec,read", [("8110", lambda d: cat._cat20_decode_cat020_record(d, 0)), ("810110", lambda d: cat._cat48_decode_cat048_record(d, 0, None, None))],
+                         ids=["cat20", "cat48"])
+def test_mode_c_height_skips_the_two_spare_bits(fspec, read, code, feet):
+    """I020/100 and I048/100 are the same item: V, G, two spare bits, then the twelve pulses."""
+    record, end = read(bytes.fromhex(fspec + "0102" + "%04x" % code + "0000"))
+    assert record["mode_c_alt_ft"] == feet and end == len(fspec) // 2 + 6

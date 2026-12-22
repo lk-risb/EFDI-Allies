@@ -3,8 +3,8 @@
 
 A SitaWare Headquarters can publish chosen layers as an NVG 2.0 export at a long unguessable URL
 (.../track-server/rest/v1/nvg/export2.0/<id>). This bridge polls any number of such URLs and puts every
-point (a unit or marker with an APP-6 symbol) on the fabric as a track, the same way sitaware_bridge.py does
-for the REST feed, so tak_layer and sitaware_layer carry it on. Polygons and lines (areas, boundaries, routes) are
+point (a unit or marker with an APP-6 symbol) on the fabric as a track, and tak_layer and
+sitaware_layer carry it on. Polygons and lines (areas, boundaries, routes) are
 imported only on a target that has `"shapes": true`: each becomes a track with geometry and the partner's own stroke and fill
 colour (`shape_style: "overlay"`, which tak_layer.py draws as a drawing-tool shape); otherwise they are counted, not published.
 

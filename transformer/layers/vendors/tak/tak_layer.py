@@ -223,7 +223,7 @@ def _sensor_alert_cot_type(track: dict) -> str:
 # EFDI-RAD-<sac/sic/num> raw but EFDI-ICAO-<hex> once identified, so letting
 # both through really would draw the same contact twice.
 #
-_RAW_SENSOR_SOURCE_PREFIXES = ("ASTERIX CAT-48", "ASTERIX CAT-20")
+_RAW_SENSOR_SOURCE_PREFIXES = ("ASTERIX CAT-48 ", "ASTERIX CAT-20 ")       # with the space: CAT-205 is another category
 
 
 def _is_unfused_sensor_track(track: dict, key: str) -> bool:
@@ -241,9 +241,11 @@ def _is_unfused_sensor_track(track: dict, key: str) -> bool:
 # no separate fused entries needed. They also catch SAPIENT, which
 # do not go through the radar fusion path.
 def _tak_type(default: str):
-    """The CoT type a TAK track arrived with (a-x-G-..., checked), else the default."""
-    return lambda track: (track.get("cot_type") if re.fullmatch(r"a-[fhnu]-G(-[A-Za-z0-9]+)*", str(track.get("cot_type") or ""))
-                          else default)
+    """The kind a TAK track arrived with (a-x-G-..., checked), on the default's side: suspect, joker and faker are drawn as hostile."""
+    def resolve(track):
+        kind = re.fullmatch(r"a-[a-z]-(G(?:-[A-Za-z0-9]+)*)", str(track.get("cot_type") or ""))
+        return default[:4] + kind.group(1) if kind else default
+    return resolve
 
 
 _TOPIC_COT = {
@@ -252,7 +254,9 @@ _TOPIC_COT = {
     # Raw CAT-48 / CAT-20 are dropped by _RAW_SENSOR_SOURCES check in make_handler.
     "air/**/civ/aircraft/**":    (_wing(_CIV_AIR_TYPE),  AIR_STALE_S),
     "air/**/mil/aircraft/**":    (_wing(_MIL_AIR_TYPE),  AIR_STALE_S),
-    "air/**/unknown/**":         (_unknown_air_type, AIR_STALE_S),
+    # The side is the second or third segment. `**` would also match a TYPE that is unknown, and draw hostile and friendly aircraft as unknown too.
+    "air/*/unknown/**":          (_unknown_air_type, AIR_STALE_S),
+    "air/*/*/unknown/**":        (_unknown_air_type, AIR_STALE_S),
     # LAND — full affiliation matrix for SitaWare / NFFI
     "land/**/civ/vehicle/**":    ("a-f-G-E-V-C", LAND_STALE_S),
     "land/**/neutral/station/**":("a-n-G-E-S",   LAND_STALE_S),   # ground sensor equipment, as sitaware_layer's SNGPES
@@ -653,6 +657,14 @@ def _cot_uid(uid: str) -> str:
 
 
 def _callsign(track: dict, uid: str) -> str:
+    """The name on the map (also the SitaWare layer's). A target a radar injects for a test, and one of ours playing the enemy, say so in front."""
+    name = _plain_name(track, uid)
+    if track.get("simulated") or track.get("test_target"):
+        return name if re.match(r"SIM\b", name) else "SIM " + name
+    return "EXERCISE " + name if track.get("exercise") else name
+
+
+def _plain_name(track: dict, uid: str) -> str:
     # Named vessels, satellites, and sensors
     for key in ("name", "ship_name", "sat_name", "sensor_name"):
         v = track.get(key)
@@ -1366,6 +1378,8 @@ def _build_remarks(track: dict, cot_type: str) -> str:
     """The remarks text, plus a line when this object was translated from a feed that was already a common format (details of the original may
     be missing). Also used by the SitaWare layer, so both C2s show it."""
     text = _build_remarks_base(track, cot_type)
+    if track.get("exercise"):
+        text = "[EXERCISE]\n" + text
     also = track.get("also_reported_by")
     if also:
         line = "ALSO REPORTED BY: {} (merged into this marker)".format(", ".join(str(a) for a in also))

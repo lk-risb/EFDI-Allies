@@ -178,7 +178,8 @@ _TOPIC_SIDC = {
     "air/**/hostile/bomb/**":        "SHAPWB----*****",   # NEPTUN guided (glide) bombs
     "air/**/trail/**":               "SHAP------*****",   # threat paths: only the line is drawn, see track_to_nvg_item
     "air/**/neutral/aircraft/**":    _wing("SNAPMF----*****", True),
-    "air/**/unknown/**":             _unknown_air_sidc,
+    "air/*/unknown/**":              _unknown_air_sidc,      # the side only, never a type that is unknown (see tak_layer._TOPIC_COT)
+    "air/*/*/unknown/**":            _unknown_air_sidc,
     # Equipment/Vehicle/Civilian — NOT "UCV", which is Unit/Combat/Aviation and
     # renders every civilian car as a rotary-wing aviation unit. Matches the
     # a-f-G-E-V-C that tak_layer sends for the same track.

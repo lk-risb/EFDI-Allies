@@ -45,7 +45,7 @@ def _ffi_time(when: float) -> str:
 
 def _ffi_location(lat: float, lon: float) -> str:
     def part(value: float, width: int):
-        degrees, minutes = divmod(abs(value) * 60.0, 60.0)
+        degrees, minutes = divmod(round(abs(value) * 60.0, 3), 60.0)      # rounded first, or 59.9996 is written as 60.000
         return "{:0{}d}".format(int(degrees), width), "{:06.3f}".format(minutes)
     lat_d, lat_m = part(lat, 2)
     lon_d, lon_m = part(lon, 3)

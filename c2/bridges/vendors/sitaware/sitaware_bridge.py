@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""sitaware_bridge.py — SitaWare REST API → Zenoh bridge.
+"""sitaware_bridge.py — the NVG feed SitaWare polls, and SitaWare's symbol codes.
 
-Polls a SitaWare Headquarters server for unit positions and publishes each unit
-as a JSON track to the EFDI Zenoh fabric so tak_layer.py can forward it to ATAK.
+--direction out (the only direction): serves EFDI tracks as one NVG 2.0.2 document. Settings: SITAWARE_HQ_NVG_*.
+SitaWare -> EFDI is sitaware_nvg_bridge.py (NVG export URLs) and the nffi/ffi bridges. HQ has no REST list of unit positions.
 
-SitaWare uses MIL-STD-2525C / NATO APP-6 SIDC codes (15-char symbol ID) to
-describe each unit's affiliation, battle dimension, and type.  This bridge maps
-SIDCs to the correct Zenoh topic path so tak_layer.py assigns the right CoT type.
-
+SitaWare uses MIL-STD-2525C / NATO APP-6 SIDC codes (15-char symbol ID); sidc_to_topic() maps one to its Zenoh topic.
 SIDC affiliation (char 2):
     F / A         → friendly   → a-f-
     H / S / J / K → hostile    → a-h-  (Suspect/Joker/Faker render hostile-side in 2525C)
@@ -33,40 +30,6 @@ Checked against a live SitaWare Headquarters 6.21 (docs/references/nffi/NFFI.md)
   NFFI_LAYER_C2=sitaware (the default). Version 6.21 takes NFFI 1.3 and the letter symbol (APP-6(B)): drawn as "?" in NVG and as a plain
   frame in FFI for the numeric APP-6(D) individual. 6.22 is not measured. A SitaWare layer holding the tracks this pod sent sends them back
   and the decoders drop them (fusion.is_own_force_track); a layer of real force tracks is the better source layer.
-
-Configuration (compose/.env):
-    SITAWARE_URL=https://10.0.0.1          # base URL of SitaWare server (LAN, primary)
-    SITAWARE_URL_FALLBACK=https://100.x.x.x  # optional second base URL (e.g. NetBird mesh IP)
-    SITAWARE_URL_TAILSCALE=https://100.x.x.x  # optional third base URL (Tailscale mesh IP)
-    SITAWARE_USER=admin                    # basic-auth username
-    SITAWARE_PASS=secret                   # basic-auth password
-    SITAWARE_SOURCE=efdi-live              # source tag written into _src field
-    SITAWARE_API_PATH=/deployment/path     # required deployment-specific resource path
-    SITAWARE_POLL_S=2                       # poll interval in seconds (default 2)
-    SITAWARE_TLS_VERIFY=1                  # set 0 to skip certificate check (self-signed)
-    SITAWARE_CA_FILE=/path/sw.pem          # pin the server's self-signed certificate instead (preferred)
-    SITAWARE_OAUTH_TOKEN_URL=https://sw/auth/realms/SitaWare/protocol/openid-connect/token   # Keycloak sign-in (SitaWare 6.22)
-    SITAWARE_OAUTH_CLIENT_ID=efdi-bridge   # a public Keycloak client with Direct access grants; signs in as SITAWARE_USER/SITAWARE_PASS
-
-All configured base URLs are tried every poll, preferring whichever one last
-succeeded — so it survives losing the LAN path, the NetBird mesh path, or the
-Tailscale mesh path without manual intervention.
-
-Run:
-    venv/bin/python3 sitaware_bridge.py
-    venv/bin/python3 sitaware_bridge.py --verbose
-
-The bridge handles several common REST response shapes once the deployment's
-documented resource path and authentication method have been confirmed:
-    { "units": [...] }        # HQ 2.x array wrapper
-    { "data": [...] }         # alternative wrapper
-    [...]                     # bare array
-    { "unit": {...} }         # single-unit response
-
-Each unit element is normalised using multiple common field name variants.
-SitaWare HQ 6.22 maps a MIP4 servlet at /rest/v2/*, but that mapping alone does
-not define a universal /rest/v2/units resource.  Do not infer an endpoint from
-the servlet mapping; obtain the resource path from the deployment's API/ICD.
 """
 
 import argparse
@@ -78,18 +41,13 @@ import math
 import os
 import re
 import ssl
-import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from namespace_prefix import topic_root
-import zenoh
-from protocols.vendors.random.data_stats import record_in
 from layers.vendors.tak import radar_marker  # noqa: F401
 from layers.vendors.sitaware.sitaware_layer import (
     _ACCESS_LOG_INTERVAL_S,
@@ -106,50 +64,14 @@ from layers.vendors.sitaware.sitaware_layer import (
 from layers.vendors.tak.tak_layer import _is_unfused_sensor_track
 from protocols.vendors.random import edge_raw, poll_runner, release_rules, track_hook
 from protocols.vendors.random.fusion import MarkerMemory, TwinSuppressions
-from protocols.vendors.random.gateway import open_session, payload_bytes, publish_dual, subscribe
+from protocols.vendors.random.gateway import payload_bytes, subscribe
 from protocols.vendors.random.latency_report import StageReporter
 from protocols.vendors.random.sapient_fallback import SapientFallback
-from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
-from protocols.vendors.random.track_views import semantic_topic, add_version
 
 TOPIC_ROOT = topic_root()
 
-_BASE_URL_PRIMARY   = os.environ.get("SITAWARE_URL",           "").rstrip("/")
-_BASE_URL_FALLBACK  = os.environ.get("SITAWARE_URL_FALLBACK",  "").rstrip("/")
-_BASE_URL_TAILSCALE = os.environ.get("SITAWARE_URL_TAILSCALE", "").rstrip("/")
-_BASE_URLS   = [u for u in (_BASE_URL_PRIMARY, _BASE_URL_FALLBACK, _BASE_URL_TAILSCALE) if u]
-_BASE_URL    = _BASE_URL_PRIMARY   # kept for --discover, which only needs one host
-_active_url_idx = 0                # index into _BASE_URLS of the last-known-good base
-_USER        = os.environ.get("SITAWARE_USER",     "")
-_PASS        = os.environ.get("SITAWARE_PASS",     "")
-_SOURCE      = os.environ.get("SITAWARE_SOURCE",   "sitaware")
-_API_PATH    = os.environ.get("SITAWARE_API_PATH", "").strip()
-_POLL_S      = float(os.environ.get("SITAWARE_POLL_S", "2"))
-_TLS_VERIFY  = os.environ.get("SITAWARE_TLS_VERIFY", "1") not in ("0", "false", "no")
-# A SitaWare server usually has a self-signed certificate named for its host (CN/SAN "sw"), not for the IP we dial. Pin it: a PEM file with
-# that one certificate. The chain is then verified against it alone (nothing else is trusted) and the name is not compared, because the
-# pin already says which server it is. Preferred over SITAWARE_TLS_VERIFY=0.
-_CA_FILE    = os.environ.get("SITAWARE_CA_FILE", "").strip()
-# SitaWare 6.22 puts its REST API behind a Keycloak login (OAuth2): Basic auth is redirected to a login page. With a Keycloak client of our own
-# (public, "Direct access grants" on) the bridge signs in with SITAWARE_USER/SITAWARE_PASS at the realm's token endpoint and sends the token as
-# a Bearer. Off (Basic auth as before) unless both are set.
-_OAUTH_TOKEN_URL = os.environ.get("SITAWARE_OAUTH_TOKEN_URL", "").strip()
-_OAUTH_CLIENT_ID = os.environ.get("SITAWARE_OAUTH_CLIENT_ID", "").strip()
-ZENOH_RETRY_S = 5
-
-# Common fallback API paths tried in order if the primary returns 404
-_API_FALLBACKS = [
-    "/rest/v2/units",
-    "/rest/v1/units",
-    "/api/v3/units",
-    "/api/v2/units",
-    "/sitaware/rest/v2/units",
-    "/sitaware/rest/v1/units",
-]
-
-
 # ---------------------------------------------------------------------------
-# Zenoh
+# SIDC -> topic
 # ---------------------------------------------------------------------------
 
 # SIDC affiliation (char 2) and battle dimension (char 3), per the module
@@ -182,15 +104,10 @@ def entity_type_for_sidc(sidc: str) -> str:
     return _DIM_CONFIG.get(dim_char, ("land", "unit", "G"))[1]
 
 
-def sidc_to_topic(sidc: str, source: str | None = None) -> str:
+def sidc_to_topic(sidc: str, source: str) -> str:
     """Map a 15-char SIDC to the appropriate Zenoh topic.
 
-    The "sitaware" segment is _SOURCE (SITAWARE_SOURCE), not a literal —
-    multiple simultaneously-running instances (one per configured target,
-    see admin_control.py's SitaWare target reconciler) are each given a
-    distinct SITAWARE_SOURCE so their topics don't collide. `source` overrides it per
-    call (sitaware_nvg_bridge.py runs many sources in one process)."""
-    source = source or _SOURCE
+    `source` is the second topic segment: one per import target, so their topics do not collide."""
     sidc = (sidc or "").upper().replace("*", "-").replace("-", "")
     if len(sidc) < 3:
         return "{}/land/{}/c2/unknown/unit".format(TOPIC_ROOT, source)
@@ -209,358 +126,6 @@ def sidc_to_topic(sidc: str, source: str | None = None) -> str:
         return "{}/air/{}/c2/{}/aircraft".format(TOPIC_ROOT, source, aff)
 
     return "{}/{}/{}/rest/{}/{}".format(TOPIC_ROOT, domain, source, aff, entity)
-
-
-# ---------------------------------------------------------------------------
-# HTTP helper (no external deps — uses stdlib urllib)
-# ---------------------------------------------------------------------------
-
-def _make_ssl_ctx() -> ssl.SSLContext:
-    ctx = ssl.create_default_context(cafile=_CA_FILE or None)
-    if _CA_FILE:
-        ctx.check_hostname = False
-    elif not _TLS_VERIFY:
-        ctx.check_hostname = False
-        ctx.verify_mode    = ssl.CERT_NONE
-    return ctx
-
-
-def _log_url(url: str) -> str:
-    """scheme://host only: a SitaWare resource URL can carry a key (the NVG export URL is a password), so a path or query never goes in a log line."""
-    parts = urllib.parse.urlsplit(url)
-    return "{}://{}/…".format(parts.scheme, parts.hostname or "?") if parts.scheme else "<url>"
-
-
-_token: dict = {"value": "", "until": 0.0}
-
-
-def _bearer() -> str:
-    """A Keycloak access token for SITAWARE_USER, cached until 30 s before it expires. Never logs the password or the token."""
-    if _token["value"] and time.time() < _token["until"]:
-        return _token["value"]
-    form = urllib.parse.urlencode({"grant_type": "password", "client_id": _OAUTH_CLIENT_ID, "username": _USER, "password": _PASS}).encode()
-    req = urllib.request.Request(_OAUTH_TOKEN_URL, data=form, headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"})
-    try:
-        with urllib.request.urlopen(req, context=_make_ssl_ctx(), timeout=10) as resp:
-            body = json.loads(resp.read(1_000_001).decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError("SitaWare token request refused: HTTP {} (client {!r}: is Direct access grants on, and the user/password right?)".format(
-            exc.code, _OAUTH_CLIENT_ID)) from None
-    except Exception as exc:
-        raise RuntimeError("SitaWare token request failed: {}".format(type(exc).__name__)) from None
-    token = body.get("access_token")
-    if not token:
-        raise RuntimeError("SitaWare token request answered without an access_token")
-    _token["value"] = token
-    _token["until"] = time.time() + max(30, int(body.get("expires_in", 60)) - 30)
-    return token
-
-
-def _http_get(url: str) -> dict | list | None:
-    """GET url with basic auth. Returns parsed JSON or None on error."""
-    if url.count("://") > 1:
-        raise RuntimeError("{} is not a valid URL: SITAWARE_API_PATH must be a path such as /rest/v2/units, not a full URL "
-                           "(the server address comes from SITAWARE_URL)".format(_log_url(url)))
-    req = urllib.request.Request(url)
-    if _OAUTH_TOKEN_URL and _OAUTH_CLIENT_ID:
-        req.add_header("Authorization", "Bearer " + _bearer())
-    elif _USER:
-        creds = base64.b64encode("{}:{}".format(_USER, _PASS).encode()).decode()
-        req.add_header("Authorization", "Basic " + creds)
-    req.add_header("Accept", "application/json")
-    # SitaWare's CSRF filter answers 403 to a request without this header (its own web client sends it;
-    # the header is on the filter's exclusion list in sitaware.xml).
-    req.add_header("X-Requested-With", "XMLHttpRequest")
-    try:
-        with urllib.request.urlopen(req, context=_make_ssl_ctx(), timeout=10) as resp:
-            body = resp.read(10_000_001)
-            if len(body) > 10_000_000:
-                raise ValueError("SitaWare response exceeds 10 MB")
-            return json.loads(body.decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None          # caller handles 404 as "try next path"
-        raise
-    except Exception as exc:
-        raise RuntimeError("HTTP GET {} failed: {}".format(_log_url(url), str(exc).replace(url, _log_url(url)))) from exc
-
-
-def _http_get_any(path: str) -> tuple:
-    """GET path against each configured base URL, preferring the last-known-good
-    one first. Returns (result, base_url_used). A 404 from the preferred base is
-    authoritative (path problem, not a connectivity problem) and is returned
-    as-is rather than trying the fallback base. Only connection-level failures
-    (timeout, refused, DNS) advance to the next base URL."""
-    global _active_url_idx
-    order = [_active_url_idx] + [i for i in range(len(_BASE_URLS)) if i != _active_url_idx]
-    last_exc = None
-    for i in order:
-        base = _BASE_URLS[i]
-        try:
-            result = _http_get(base + path)
-            _active_url_idx = i
-            return result, base
-        except Exception as exc:
-            last_exc = exc
-            continue
-    raise last_exc
-
-
-def _discover_api_path() -> str:
-    """Try fallback paths until one returns 200. Returns the working path."""
-    reasons = []
-    for path in _API_FALLBACKS:
-        try:
-            result = _http_get(_BASE_URL + path)
-            if result is not None:
-                print("SitaWare API path: {}".format(path), flush=True)
-                return path
-            reasons.append("{}: 404".format(path))
-        except Exception as exc:
-            reasons.append("{}: {}".format(path, _short_reason(exc, _BASE_URL)))
-    # The first reason is usually the same for every path (a certificate the bridge does not trust, a refused port, a login redirect), so
-    # say it: "could not reach" alone hid a CERTIFICATE_VERIFY_FAILED for days.
-    raise RuntimeError("Could not reach SitaWare at {} — {}".format(_BASE_URL, "; ".join(reasons)[:600]))
-
-
-def _short_reason(exc: Exception, base: str) -> str:
-    text = str(exc).replace(base, "<base>")
-    if "CERTIFICATE_VERIFY_FAILED" in text:
-        return "certificate not trusted (set SITAWARE_CA_FILE to the server's certificate)"
-    if isinstance(exc.__cause__, json.JSONDecodeError) or "Expecting value" in text:
-        return "answer is not JSON (login redirect?)"
-    return text[:120]
-
-
-# ---------------------------------------------------------------------------
-# Response normalisation
-# ---------------------------------------------------------------------------
-
-def _extract_units(raw) -> list:
-    """Extract the list of unit dicts from any common SitaWare response shape."""
-    if isinstance(raw, list):
-        return raw
-    if isinstance(raw, dict):
-        for key in ("units", "data", "items", "features", "results"):
-            if isinstance(raw.get(key), list):
-                return raw[key]
-        if "unit" in raw:
-            return [raw["unit"]]
-    return []
-
-
-def _get(obj: dict, *paths, default=None):
-    """Try multiple dotted key paths; return first non-None match."""
-    for path in paths:
-        cur = obj
-        try:
-            for part in path.split("."):
-                cur = cur[part]
-            if cur is not None:
-                return cur
-        except (KeyError, TypeError):
-            pass
-    return default
-
-
-def normalise_unit(raw: dict) -> dict | None:
-    """Map a raw SitaWare unit dict to the common EFDI track format."""
-    # Position
-    lat = _get(raw, "position.latitude", "position.lat",
-               "lat", "latitude", "Latitude")
-    lon = _get(raw, "position.longitude", "position.lon",
-               "lon", "longitude", "Longitude")
-    if lat is None or lon is None:
-        return None
-
-    try:
-        lat = float(lat)
-        lon = float(lon)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(lat) and math.isfinite(lon)) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        return None
-
-    alt_raw = _get(raw, "position.altitude", "position.alt",
-                   "altitude", "alt", "Altitude")
-    try:
-        alt_m = float(alt_raw) if alt_raw is not None else None
-    except (TypeError, ValueError):
-        alt_m = None
-    if alt_m is not None and not math.isfinite(alt_m):
-        alt_m = None
-
-    # Identity
-    uid      = str(_get(raw, "uid", "id", "unitId", "UnitId", "uuid", default=""))
-    name     = str(_get(raw, "name", "label", "callsign", "Name", "Label", default=""))
-    sidc     = str(_get(raw, "sidc", "SIDC", "symbolCode", "SymbolCode", default=""))
-    callsign = str(_get(raw, "callsign", "Callsign", "name", "label", default=name))
-    uid = uid.strip()
-    callsign = callsign.strip()
-    if not uid and not callsign:
-        return None
-
-    # Kinematics
-    speed_raw   = _get(raw, "speed", "Speed", "groundSpeed")
-    heading_raw = _get(raw, "course", "heading", "Course", "Heading", "direction")
-
-    track = {
-        "_ts":         time.time(),
-        "_src":        _SOURCE,
-        "uid":         uid,
-        "callsign":    callsign,
-        "lat_deg":     round(lat, 6),
-        "lon_deg":     round(lon, 6),
-        "sidc":        sidc,
-    }
-    if alt_m is not None:
-        track["alt_m"] = round(alt_m, 1)
-    if speed_raw is not None:
-        try:
-            speed = float(speed_raw)
-            if math.isfinite(speed) and speed >= 0:
-                track["speed_ms"] = round(speed, 2)
-        except (TypeError, ValueError):
-            pass
-    if heading_raw is not None:
-        try:
-            heading = float(heading_raw)
-            if math.isfinite(heading):
-                track["heading_deg"] = round(heading % 360.0, 1)
-        except (TypeError, ValueError):
-            pass
-
-    return track
-
-
-# ---------------------------------------------------------------------------
-# Publish
-# ---------------------------------------------------------------------------
-
-def publish_unit(session: "zenoh.Session", track: dict, verbose: bool, source: str | None = None):
-    # publish_dual() publishes SAPIENT (the fabric contract partners actually
-    # read — this bridge previously only ever emitted the JSON leg), EFDI's
-    # own protobuf (NormalizedTrack — matches by field name: uid/callsign/
-    # lat_deg/lon_deg/speed_ms/heading_deg; alt_m and sidc have no matching
-    # field there and are silently dropped from that leg only, not from JSON
-    # or SAPIENT), and the JSON view (…/{type}/{id}/tracks/v1 — the form both
-    # output layers consume; a bare put on the semantic prefix is silently
-    # dropped by tak_layer and sitaware_layer, which only forward samples
-    # whose key ends in /tracks/v1).
-    track.setdefault("target_type", entity_type_for_sidc(track.get("sidc", "")))
-    prefix = sidc_to_topic(track.get("sidc", ""), source)
-    publish_dual(session, prefix, track, NormalizedTrack)
-    if verbose:
-        topic = add_version(semantic_topic(prefix, track))
-        print("PUB sitaware {} {} sidc={} lat={} lon={}".format(
-            track.get("callsign") or track.get("uid") or "?",
-            topic.split("/")[2],   # domain
-            track.get("sidc", "?")[:6],
-            round(track.get("lat_deg", 0), 4),
-            round(track.get("lon_deg", 0), 4),
-        ), flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Main poll loop
-# ---------------------------------------------------------------------------
-
-def run(args):
-    if not _BASE_URLS:
-        print("ERROR: SITAWARE_URL is not set in .env — exiting.", flush=True)
-        return
-    insecure_urls = [url for url in _BASE_URLS if not url.lower().startswith("https://")]
-    if insecure_urls:
-        raise SystemExit(
-            "SITAWARE_URL, SITAWARE_URL_FALLBACK, and SITAWARE_URL_TAILSCALE must "
-            "use https://; plaintext SitaWare endpoints are not supported"
-        )
-
-    api_path = _API_PATH
-    if args.discover:
-        while True:
-            try:
-                api_path = _discover_api_path()
-                break
-            except Exception as exc:
-                print("SitaWare API discovery failed: {} — retry in {}s".format(exc, ZENOH_RETRY_S), flush=True)
-                time.sleep(ZENOH_RETRY_S)
-    elif not api_path:
-        print(
-            "ERROR: SITAWARE_API_PATH is not set. Configure the documented "
-            "deployment-specific resource path or run with --discover for an "
-            "explicit best-effort probe.",
-            flush=True,
-        )
-        return
-
-    while True:
-        try:
-            session = open_session()
-            break
-        except Exception as exc:
-            print("SitaWare Zenoh connect failed: {} — retry in {}s".format(exc, ZENOH_RETRY_S), flush=True)
-            time.sleep(ZENOH_RETRY_S)
-    print("SitaWare bridge started", flush=True)
-    if len(_BASE_URLS) > 1:
-        print("  Servers: {} (+{} fallback)".format(_BASE_URLS[0], len(_BASE_URLS) - 1), flush=True)
-    else:
-        print("  Server : {}{}".format(_BASE_URLS[0], api_path), flush=True)
-    print("  Poll   : {}s".format(_POLL_S), flush=True)
-    print("  TLS    : {}".format("verify" if _TLS_VERIFY else "skip-verify"), flush=True)
-    if not _TLS_VERIFY:
-        print("  WARNING: SITAWARE_TLS_VERIFY=0 — certificate verification is OFF. "
-              "HTTP Basic Auth credentials for this connection are exposed to anyone "
-              "who can MITM the path to the SitaWare server. Only use this for a "
-              "known self-signed cert on a trusted network.", flush=True)
-
-    consecutive_errors = 0
-    last_used_base = None
-    while True:
-        try:
-            raw, used_base = _http_get_any(api_path)
-            if used_base != last_used_base:
-                print("SitaWare active base: {}".format(used_base), flush=True)
-                last_used_base = used_base
-            if raw is None:
-                print("WARN: 404 from SitaWare — check SITAWARE_API_PATH", flush=True)
-                time.sleep(_POLL_S)
-                continue
-
-            units = _extract_units(raw)
-            published = 0
-            for raw_unit in units:
-                track = normalise_unit(raw_unit)
-                if track:
-                    publish_unit(session, track, args.verbose)
-                    record_in("c2-sitaware-pull-" + _SOURCE, len(json.dumps(raw_unit, default=str)))
-                    published += 1
-
-            if args.verbose or published:
-                print("SitaWare poll: {} units published".format(published), flush=True)
-            consecutive_errors = 0
-
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            consecutive_errors += 1
-            print("SitaWare error ({}): {}".format(consecutive_errors, exc), flush=True)
-            # Back off on repeated failures — max 60s
-            time.sleep(min(_POLL_S * consecutive_errors, 60))
-            continue
-
-        time.sleep(_POLL_S)
-
-    session.close()
-
-
-def main_in(argv=None):
-    ap = argparse.ArgumentParser(description="SitaWare REST → Zenoh bridge")
-    ap.add_argument("--discover", action="store_true",
-                    help="Auto-discover API path by trying common endpoints")
-    ap.add_argument("--verbose", "-v", action="store_true")
-    args = ap.parse_args(argv)
-    run(args)
 
 
 _LAST_FETCH: dict[str, float] = {}            # client address -> time of its last GET of the feed
@@ -1003,8 +568,9 @@ def run_out(args) -> None:
         session.close()
 
 
-def main_out(argv=None) -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Zenoh tracks -> SitaWare HQ NVG pull feed")
+    parser.add_argument("--direction", choices=("out",), default="out")   # launchers pass it; process matching reads it
     parser.add_argument("--bind", default=os.environ.get("SITAWARE_HQ_NVG_BIND", "127.0.0.1"))
     parser.add_argument(
         "--port", type=int, default=int(os.environ.get("SITAWARE_HQ_NVG_PORT", "8088"))
@@ -1037,27 +603,6 @@ def main_out(argv=None) -> None:
     )
     parser.add_argument("--verbose", "-v", action="store_true")
     run_out(parser.parse_args(argv))
-
-
-def main(argv=None) -> None:
-    """--direction in (default): SitaWare REST -> Zenoh. --direction out: Zenoh -> the NVG feed SitaWare polls."""
-    argv = list(sys.argv[1:] if argv is None else argv)
-    direction = "in"
-    for i, arg in enumerate(argv):
-        if arg == "--direction" and i + 1 < len(argv):
-            direction = argv[i + 1]
-            del argv[i:i + 2]
-            break
-        if arg.startswith("--direction="):
-            direction = arg.split("=", 1)[1]
-            del argv[i]
-            break
-    if direction == "out":
-        main_out(argv)
-    elif direction == "in":
-        main_in(argv)
-    else:
-        raise SystemExit("--direction must be in or out")
 
 
 if __name__ == "__main__":
