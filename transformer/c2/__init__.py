@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import time
 
+from protocols.vendors.random.track_generation import stamp
 from protocols.vendors.random.track_views import about
 
 
@@ -44,11 +45,11 @@ class Merged:
     """track_merge.py for direct mode (--merge): what the gateway's fusion service and its output layers do together, in one process."""
 
     def __init__(self) -> None:
-        from protocols.vendors.random.track_merge import About, HeldBack, Settings, TrackMerge
+        from translator.fusion.track_merge import About, HeldBack, Settings, TrackMerge
         self.about, self.merge, self.held = About, TrackMerge(Settings.from_env()), HeldBack()
 
-    def one(self, topic: str, record: dict) -> dict | None:
-        """The record as it is drawn (with its names, at the combined position), or None when another track already shows this object."""
+    def one(self, topic: str, record: dict) -> dict:
+        """The record as it is drawn (with its names, at the combined position), or its delete when another track already shows this object."""
         now = time.time()
         report = self.merge.report(record, self.about(**about(topic)), now)
         for uid in report.hold:
@@ -56,8 +57,10 @@ class Merged:
         for uid, detail in report.release:
             self.held.release(uid, detail)
         track = report.track
+        if track.get("_delete"):
+            return track
         if self.held.is_suppressed(track, now):
-            return None
+            return {**track, "_delete": True}        # it may have been drawn before the hold began: take that marker away
         also = self.held.also_reported_by(track, now)
         return {**track, "also_reported_by": also, **(self.held.fused_position(track, now) or {})} if also else track
 
@@ -76,8 +79,6 @@ class Fanout:
             record = dict(record, _ingress=self.ingress)
         if self.merge:
             record = self.merge.one(relative, record)
-            if record is None:
-                return                               # another track already shows this object
         for sink in self.sinks:
             try:
                 sink.offer(relative, dict(record))
@@ -95,8 +96,9 @@ class Fanout:
 
 
 def publish_dual(session: Fanout, topic: str, record: dict, message=None, **_views) -> None:
-    """The engine's `publish_dual` in direct mode: no views to build, the record goes to the sinks."""
-    session.deliver(topic, record)
+    """The engine's `publish_dual` in direct mode: no views to build, the record goes to the sinks. Stamped like the gateway's: a radar track gets the
+    identity of its radar and number, else every move would be a new marker."""
+    session.deliver(topic, stamp(record))
 
 
 def no_subscribe(*_args, **_kwargs):

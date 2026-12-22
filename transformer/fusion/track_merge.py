@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from dataclasses import field as default
 
 from protocols.vendors.random import identity
-from protocols.vendors.random.correlate import Correlator, Params
+from translator.fusion.correlate import Correlator, Params
 
 MEASURED = frozenset({"radar", "mlat", "system"})            # joined by position when they name their radar (SAC/SIC)
 NAMED = MEASURED | {"telemetry", "detection"}                # may take the names of the ADS-B aircraft they are
@@ -98,7 +98,10 @@ TWIN_NEAR_KM = 10.0
 TWIN_ADDRESS_KM = 50.0       # a copy whose id reads like an ICAO address (reports can be two minutes apart)
 TWIN_ALT_M = 1500.0          # further apart in height than a climb between two reports: not one aircraft, whatever the names say
 _NAME_MIN_LEN = 8            # shorter or digit-free names ("unit", "N21") are too generic to match two objects on
-_HEX = re.compile(r"^(?:[A-Za-z]+[:_-])*([0-9A-Fa-f]{6})$")      # "48A5C6", "STATES:48A5C6", "Entity:aircraft:48a5c6"
+# "48A5C6", "STATES:48A5C6", "Entity:aircraft:48a5c6". Not "DRONE-123456": an unknown word before the six characters names something else, and six
+# plain digits are an address only behind a word that says so.
+_HEX = re.compile(r"^(?:(?:states|entity|aircraft|adsb|ads-b|modes|mode-s|icao|icao24|hex|efdi|uid)[:_-])*([0-9a-f]{6})$", re.I)
+_COUNTER = re.compile(r"^(track|target|trk|tgt|object|obj|contact|plot|unit|radar|sensor|detection|entity|id|no|nr)?[-_ #.]*\d+$")
 
 BLIND_M = 500.0              # two air copies without a height on both (a 2-D radar) must agree tightly in distance, speed and heading instead
 BLIND_SPEED = 0.15
@@ -119,8 +122,9 @@ def _ce_sources(text: str) -> dict:
 
 
 def _address(text) -> str | None:
-    match = _HEX.match(str(text or "").strip())
-    return match.group(1).lower() if match else None
+    text = str(text or "").strip()
+    match = _HEX.match(text)
+    return match.group(1).lower() if match and (len(text) > 6 or not text.isdigit()) else None
 
 
 def _callsign(track: dict) -> str:
@@ -128,12 +132,18 @@ def _callsign(track: dict) -> str:
 
 
 def _name_key(track: dict) -> str | None:
-    """The distinctive name of an object, or None when its names are too generic to match on."""
-    for field in ("callsign", "label", "uid"):
-        token = re.split(r"[:/]", str(track.get(field) or ""))[-1].strip().lower()
-        if len(token) >= _NAME_MIN_LEN and re.search(r"\d", token):
+    """The distinctive name of an object, or None when its names are too generic to match on: a counter ("track-0001") is every system's first
+    target, and a label is often the model ("DJI Mavic 3"), which many objects share."""
+    for field in ("callsign", "uid"):
+        token = str(track.get(field) or "").split(":")[-1].strip().lower()
+        if len(token) >= _NAME_MIN_LEN and re.search(r"\d", token) and re.search(r"[a-z]", token) and "/" not in token and not _COUNTER.match(token):
             return token
     return None
+
+
+def _feed(track: dict, about: "About") -> tuple:
+    """The feed a track came from. Two tracks of one feed are two objects, whatever they are called."""
+    return about.source, str(track.get("_src") or ""), str(track.get("uid") or "").rpartition(":")[0]
 
 
 def _rank(track: dict, about: About) -> int:
@@ -198,7 +208,12 @@ def _heading_diff(a, b) -> float:
 
 
 def _twin_facts(track: dict, about: About = About()) -> tuple:
-    return _altitude_m(track), is_uav(track, about)
+    return _altitude_m(track), is_uav(track, about), about.dimension, _affiliation_of(track, about)
+
+
+def _sides_differ(a: str, b: str) -> bool:
+    """Hostile is never folded into something not called hostile; two other declared sides must agree."""
+    return a != b and ("hostile" in (a, b) or bool(a and b))
 
 
 def _heights_differ(a: tuple, b: tuple) -> bool:
@@ -206,8 +221,9 @@ def _heights_differ(a: tuple, b: tuple) -> bool:
 
 
 def _twins_differ(loose: tuple, keyed: tuple) -> bool:
-    """A loose copy that cannot be the ICAO-keyed aircraft whose name it carries: its source calls it a drone, or the heights are far apart."""
-    return (loose[1] and not keyed[1]) or _heights_differ(loose, keyed)
+    """A loose copy that cannot be the ICAO-keyed aircraft whose name it carries: its source calls it a drone, it is not in the air, it has another
+    side, or the heights are far apart."""
+    return (loose[1] and not keyed[1]) or loose[2] not in ("", "air") or _sides_differ(loose[3], keyed[3]) or _heights_differ(loose, keyed)
 
 
 class TwinIndex:
@@ -252,12 +268,14 @@ class TwinIndex:
         if name is None:
             return []
         group = self._named.setdefault((about.dimension, name), {})
-        group[uid] = (now, lat, lon, _rank(track, about), _twin_facts(track, about))
+        group[uid] = (now, lat, lon, _rank(track, about), _twin_facts(track, about), _feed(track, about))
         for member in [m for m, v in group.items() if now - v[0] > TWIN_FRESH_S]:
             group.pop(member)
         best = min(group, key=lambda m: (-group[m][3], m))
+        kept = group[best]
         return [m for m, v in group.items()
-                if m != best and _km(v[1], v[2], group[best][1], group[best][2]) <= TWIN_NEAR_KM and not _heights_differ(v[4], group[best][4])]
+                if m != best and v[5] != kept[5] and v[4][1] == kept[4][1] and not _sides_differ(v[4][3], kept[4][3])
+                and _km(v[1], v[2], kept[1], kept[2]) <= TWIN_NEAR_KM and not _heights_differ(v[4], kept[4])]
 
     def _is_twin(self, entry, now) -> bool:
         seen, address, lat, lon, callsign, facts = entry
@@ -284,6 +302,7 @@ class HeldBack:
 
     def __init__(self, ttl_s: float = TWIN_TTL_S):
         self._ttl = ttl_s
+        self._pruned = 0.0
         self._until: dict = {}
         self._also: dict = {}           # kept uid -> {source of a merged copy: time the announcement runs out}
         self._fused: dict = {}          # kept uid -> (dlat, dlon, ce_m, time the announcement runs out): move the marker to the combined position
@@ -293,6 +312,11 @@ class HeldBack:
         now = time.time() if now is None else now
         keeper, source = detail.get("keeper"), detail.get("source")
         with self._lock:
+            if now - self._pruned > 60:                 # what ran out is forgotten, or a long run keeps every id it ever saw
+                self._pruned = now
+                self._until = {k: until for k, until in self._until.items() if until > now}
+                self._also = {k: left for k, entries in self._also.items() if (left := {s: until for s, until in entries.items() if until > now})}
+                self._fused = {k: entry for k, entry in self._fused.items() if entry[3] > now}
             self._until[str(uid)] = now + self._ttl
             if keeper and source:
                 self._also.setdefault(str(keeper), {})[str(source)[:40]] = now + self._ttl
@@ -454,6 +478,7 @@ class DeclaredLinks:
         self._rows: dict = {}          # uid -> {"own": tokens, "claims": tokens, "rank": sort key, "attrs": ..., "source": ..., "seen": time}
         self._by: dict = {}            # token -> uids that own or claim it
         self.pairs: dict = {}          # hidden uid -> (kept uid, source of the hidden one)
+        self._aged = 0.0
 
     @staticmethod
     def tokens(track: dict) -> tuple[set, set]:
@@ -479,6 +504,10 @@ class DeclaredLinks:
 
     def observe(self, uid: str, track: dict, attrs: dict, source: str, now: float) -> dict:
         self.forget(uid)
+        if now - self._aged > 60:
+            self._aged = now
+            for old in [u for u, row in self._rows.items() if now - row["seen"] > 10 * self._s.max_age_s]:
+                self.forget(old)
         own, claims = self.tokens(track)
         if not own and not claims:
             return {}
@@ -788,7 +817,7 @@ class TransponderNames:
                     del self._tracks[old]
                 self._by_squawk = {code: left for code, keys in self._by_squawk.items() if (left := keys & self._tracks.keys())}
 
-    def find(self, radar: dict, now: float) -> tuple[dict, str] | None:
+    def find(self, radar: dict, now: float, about: About = About()) -> tuple[dict, str] | None:
         """The ADS-B track of this target and how it was found, or None."""
         if radar.get("_kind") not in NAMED:
             return None
@@ -798,7 +827,7 @@ class TransponderNames:
                 seen, track = self._tracks.get(icao, (-math.inf, {}))
                 return (track, "icao-exact") if track.get("icao24") and now - seen < self._s.adsb_age_s else None
             code, alt = _discrete_squawk(radar), _altitude_m(radar)
-            if not code or alt is None or radar.get("lat_deg") is None or radar.get("lon_deg") is None or is_uav(radar):
+            if not code or alt is None or radar.get("lat_deg") is None or radar.get("lon_deg") is None or is_uav(radar, about):
                 return None
             fits = []
             for key in self._by_squawk.get(code, ()):
@@ -812,9 +841,9 @@ class TransponderNames:
                     fits.append(other)
             return (fits[0], "squawk") if len(fits) == 1 else None
 
-    def name(self, radar: dict, now: float) -> tuple[dict, dict | None, str]:
+    def name(self, radar: dict, now: float, about: About = About()) -> tuple[dict, dict | None, str]:
         """(the track with its names, the ADS-B track they came from or None, how it was found)."""
-        found = self.find(radar, now)
+        found = self.find(radar, now, about)
         if found is None:
             return dict(radar), None, "radar-only"
         adsb, method = found
@@ -856,5 +885,5 @@ class TrackMerge:
     def report(self, track: dict, about: About, now: float | None = None) -> Report:
         now = time.time() if now is None else now
         self.names.saw(track, now)
-        named = self.names.name(track, now)[0]
+        named = self.names.name(track, now, about)[0]
         return Report(named, *self.duplicates(named, about, now))

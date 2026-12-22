@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from protocols.vendors.random.track_merge import KINDS, MEASURED, About, Settings, TrackMerge
+from translator.fusion.track_merge import KINDS, MEASURED, About, Settings, TrackMerge
 from translator import engine
 
 AIR = dict(dimension="air")
@@ -112,8 +112,9 @@ for second in range(20):
     for sic in (1, 2):
         out.deliver("direct/air/cat48/radar/unknown/aircraft", {"_kind": "radar", "sac": 1, "sic": sic, "uid": f"1-{sic}-7", "lat_deg": 54.7, "alt_m": 9000.0,
                     "lon_deg": 25.3 + second * 0.00357, "speed_ms": 230.0, "heading_deg": 90.0})
-last = sink.seen[-1]
-assert {t["uid"] for t in sink.seen[-6:]} == {"1-1-7"}, sink.seen[-6:]
+assert {t["uid"] for t in sink.seen[-6:] if not t.get("_delete")} == {"1-1-7"}, sink.seen[-6:]
+assert {t["uid"] for t in sink.seen[-6:] if t.get("_delete")} == {"1-2-7"}, sink.seen[-6:]      # drawn before the hold began: taken away
+last = [t for t in sink.seen if not t.get("_delete")][-1]
 assert last["also_reported_by"] == ["radar 1/2"], last
 assert "zenoh" not in sys.modules
 print("ok")

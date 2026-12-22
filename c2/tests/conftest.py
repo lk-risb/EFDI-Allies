@@ -2,8 +2,12 @@
 way run-c2.sh does, and build the transformer's protobuf bindings on the first run (they are not committed)."""
 import importlib
 import importlib.util
+import os
 import pathlib
 import sys
+import tempfile
+
+os.environ.setdefault("EFDI_STATS_DIR", os.path.join(tempfile.gettempdir(), "efdi-test-stats"))      # not the user's own state directory
 
 C2 = pathlib.Path(__file__).resolve().parents[1]
 TRANSFORMER = C2.parent / "transformer"

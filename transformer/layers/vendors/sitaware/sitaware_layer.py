@@ -65,7 +65,6 @@ NVG_SCHEMA_REF = "urn:efdi:nvg-fields"
 REFRESH_S   = 10    # re-PUT all live tracks at this interval
 STALE_S     = 120   # delete tracks older than this
 MAX_SHAPE_POINTS = 20000   # a drawn shape is cut to this many vertices; the bridges simplify below it
-ZENOH_RETRY_S = 5
 
 # APP-6(B) SIDC codes — keyed by new schema wildcard patterns. `civ`/`mil`
 # affiliation means "civilian traffic"/"military traffic" with no posture
@@ -78,8 +77,10 @@ def _wing(sidc: str, military: bool = False):
     """The SIDC of an aircraft, rotary wing (H) instead of fixed wing (F) when its aircraft_type is a helicopter and, for a
     military aircraft, its role (C cargo, F fighter, K tanker ...) when the type has one."""
     def resolve(track: dict) -> str:
-        kind = track.get("aircraft_type")
-        wing = "H" if is_rotorcraft(kind) else "F"
+        kind, category = track.get("aircraft_type"), track.get("emitter_category_str")
+        if category == "UAV":                     # the aircraft's own ADS-B category
+            return sidc[:4] + "MFQ---*****"
+        wing = "H" if category == "rotorcraft" or is_rotorcraft(kind) else "F"
         return sidc[:5] + wing + (military_role(kind) if military and military_role(kind) else sidc[6]) + sidc[7:]
     return resolve
 
@@ -106,6 +107,7 @@ def _unknown_air_sidc(track: dict) -> str:
         or track.get("remote_id_ua_type")
         or track.get("utm_vehicle_type")
         or track.get("target_type")
+        or track.get("emitter_category_str")
         or ""
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):

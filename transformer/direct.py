@@ -13,7 +13,7 @@ datagram (or one read from a TCP connection) is one message, so send JSON over U
 --from adds the C2 systems as sources: `tak` (TAK Server's stream, through the `cot` route) and/or `sitaware` (SitaWare's NVG export,
 through the `nvg` route), so TAK -> SitaWare and SitaWare -> TAK work without anything else. A record never goes back to the C2 system it
 came from. --merge draws one marker for one object: two radars that see the same target, and radar with ADS-B by ICAO address or squawk
-(protocols/vendors/random/track_merge.py). The settings (environment) are listed in README.md, "Direct to TAK and SitaWare".
+(fusion/track_merge.py). The settings (environment) are listed in README.md, "Direct to TAK and SitaWare".
 
 Zenoh is never imported: the engine's sources and outputs are given a `c2.Fanout` in place of a session, and translator/fabric.py loads
 Zenoh only when a Zenoh helper is asked for.
@@ -56,7 +56,7 @@ def make_sinks(names: list[str], verbose: bool) -> list:
     for name in names:
         if name == "tak":
             from translator.c2.tak import TakSink
-            port, tls = int(_env("TAK_PORT", "8089")), _true("TAK_TLS")
+            port, tls = int(_env("TAK_PORT", "8089")), _true("TAK_TLS", "1")
             _tak_tls(tls, _env("TAK_CA"))
             if not tls:
                 print("WARNING: sending CoT to TAK Server over plain TCP. Use TAK_TLS=1 with a client certificate on the streaming port (8089).",
@@ -121,13 +121,15 @@ def run(argv=None) -> None:
     workers = []
     for name, route, kind in planned:
         try:
-            workers.append(engine.TcpSource(Fanout(sinks, ROOT, verbose=args.verbose, merge=merge), name, route, ROOT, IO, kind).run)
-        except (ValueError, KeyError) as exc:                           # a route that refuses its options does not stop the others
+            source = engine.TcpSource(Fanout(sinks, ROOT, verbose=args.verbose, merge=merge), name, route, ROOT, IO, kind)
+            source.open()
+            workers.append(source.run)
+        except (ValueError, KeyError, OSError) as exc:                  # refused options or a port in use do not stop the others
             print("{}: not started: {}".format(name, exc), flush=True)
     if "tak" in c2_sources:
         from translator.c2.tak import TakSource
         port = int(_env("TAK_INGEST_PORT") or _env("TAK_PORT", "8089"))
-        tls = (_env("TAK_INGEST_TLS") or _env("TAK_TLS", "1")) == "1"
+        tls = _true("TAK_INGEST_TLS", _env("TAK_TLS", "1"))
         ca = _env("TAK_INGEST_CA") or _env("TAK_CA")
         _tak_tls(tls, ca)
         workers.append(TakSource(without_raw_views(routes["cot"]), ROOT, Fanout(sinks, ROOT, ingress="tak_server", verbose=args.verbose, merge=merge), IO,
@@ -148,7 +150,7 @@ def run(argv=None) -> None:
 
     stop = threading.Event()
     for work in workers:
-        threading.Thread(target=work, daemon=True).start()
+        engine.worker(work, type(getattr(work, "__self__", work)).__name__)
 
     def on_signal(signum, _frame):
         print("shutting down on {}".format(signal.Signals(signum).name), flush=True)

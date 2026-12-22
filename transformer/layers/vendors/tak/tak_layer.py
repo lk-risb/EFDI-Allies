@@ -142,9 +142,14 @@ def _shown_source(src):
 
 
 def _wing(cot: str):
-    """The CoT type of an aircraft, rotary wing (-H) instead of fixed wing (-F) when its aircraft_type is a helicopter.
-    No role subtype (-C cargo ...): WinTAK has no icon for those and draws only the role letter in the frame."""
-    return lambda track: cot[:-1] + "H" if is_rotorcraft(track.get("aircraft_type")) else cot
+    """The CoT type of an aircraft: rotary wing (-H) instead of fixed wing (-F) for a helicopter, and the drone type for one whose own ADS-B
+    category says so. No role subtype (-C cargo ...): WinTAK has no icon for those and draws only the role letter in the frame."""
+    def resolve(track: dict) -> str:
+        category = track.get("emitter_category_str")
+        if category == "UAV":
+            return cot[:4] + "A-M-F-Q"
+        return cot[:-1] + "H" if category == "rotorcraft" or is_rotorcraft(track.get("aircraft_type")) else cot
+    return resolve
 
 
 def _friendly_air_type(track: dict) -> str:
@@ -158,6 +163,7 @@ def _unknown_air_type(track: dict) -> str:
         or track.get("utm_vehicle_type")
         or track.get("aartos_category")
         or track.get("target_type")
+        or track.get("emitter_category_str")
         or ""
     ).lower()
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
@@ -560,8 +566,8 @@ def _track_age(track: dict) -> str:
         now_dt  = datetime.now(tz=timezone.utc)
         now_tod = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second + now_dt.microsecond / 1e6
         age_s   = now_tod - float(tod)
-        if age_s < 0:
-            age_s += 86400
+        if age_s < -43200:
+            age_s += 86400                       # past midnight; a radar clock a few seconds ahead of ours is just "0s ago"
     elif ts is not None:
         age_s = now - float(ts)
     else:
@@ -618,6 +624,8 @@ def _uid(track: dict) -> str:
     # aircraft/vessel reported by multiple APIs merges to one ATAK point.
     # Spelling too (identity.py): a peer's or an older edge's track may not have been cleaned when it was published.
     track = identity.normalize(dict(track))
+    if track.get("track_generation") and track.get("uid") and not (track.get("icao24") or track.get("mmsi")):
+        return "EFDI-UID-{}".format(str(track["uid"]).upper())      # a reused radar number: the new target must not take the old one's marker
     for key, id_prefix in (
         ("icao24",    "ICAO"),   # same address across ADS-B aggregators
         ("mmsi",      "MMSI"),   # same MMSI from all AIS feeds
@@ -803,7 +811,7 @@ def _build_remarks_base(track: dict, cot_type: str) -> str:
         else:
             vfpm = None; vr_label = "V/S (vertical speed)"
         if vfpm is not None:
-            vs = "{}: {:+d} ft/min / {:+.1f} m/s".format(vr_label, vfpm, vms)
+            vs = "{}: {:+d} ft/min / {:+.1f} m/s".format(vr_label, round(vfpm), vms)
             kinem_l.append(vs + ("  ({})".format(vt.upper()) if vt else ""))
         elif vt:
             kinem_l.append("CDM (climb/descent mode): {}".format(vt.upper()))
@@ -841,7 +849,7 @@ def _build_remarks_base(track: dict, cot_type: str) -> str:
         sel_alt = track.get("selected_alt_ft")
         if sel_alt is not None:
             src_lbl = track.get("selected_alt_source", "")
-            fl_lbl  = "FL{:03d}".format(abs(sel_alt) // 100) if abs(sel_alt) > 1000 else "{} ft".format(sel_alt)
+            fl_lbl  = "FL{:03d}".format(int(abs(sel_alt) // 100)) if abs(sel_alt) > 1000 else "{} ft".format(sel_alt)
             kinem_l.append("SEL ALT (selected altitude): {}{}".format(
                 fl_lbl, "  ({})".format(src_lbl) if src_lbl else ""))
         # CAT-048 I048/250 BDS 4,0 keeps MCP/FCU and FMS as two independent
@@ -849,15 +857,15 @@ def _build_remarks_base(track: dict, cot_type: str) -> str:
         # as its own row(s) rather than folded into the one above.
         sel_mcp = track.get("sel_alt_mcp_ft")
         if sel_mcp is not None:
-            fl_lbl = "FL{:03d}".format(abs(sel_mcp) // 100) if abs(sel_mcp) > 1000 else "{} ft".format(sel_mcp)
+            fl_lbl = "FL{:03d}".format(int(abs(sel_mcp) // 100)) if abs(sel_mcp) > 1000 else "{} ft".format(sel_mcp)
             kinem_l.append("SEL ALT MCP/FCU (selected altitude): {}".format(fl_lbl))
         sel_fms = track.get("sel_alt_fms_ft")
         if sel_fms is not None:
-            fl_lbl = "FL{:03d}".format(abs(sel_fms) // 100) if abs(sel_fms) > 1000 else "{} ft".format(sel_fms)
+            fl_lbl = "FL{:03d}".format(int(abs(sel_fms) // 100)) if abs(sel_fms) > 1000 else "{} ft".format(sel_fms)
             kinem_l.append("SEL ALT FMS (selected altitude): {}".format(fl_lbl))
         fin_alt = track.get("final_alt_ft")
         if fin_alt is not None:
-            fl_lbl = "FL{:03d}".format(abs(fin_alt) // 100) if abs(fin_alt) > 1000 else "{} ft".format(fin_alt)
+            fl_lbl = "FL{:03d}".format(int(abs(fin_alt) // 100)) if abs(fin_alt) > 1000 else "{} ft".format(fin_alt)
             kinem_l.append("FINAL ALT (target altitude): {}".format(fl_lbl))
         # Wind / temperature from ADS-B met
         ws = track.get("wind_speed_kt"); wd = track.get("wind_dir_deg"); tc = track.get("temp_c")

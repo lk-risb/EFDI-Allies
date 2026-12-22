@@ -75,7 +75,7 @@ def test_an_object_drawn_only_from_sapient_is_tagged_derived():
 
 
 @pytest.mark.parametrize("record", [
-    geojson.normalize({"type": "Feature", "geometry": {"type": "Point", "coordinates": [25.3, 54.7]}, "properties": {"id": "a"}}, "x"),
+    geojson.normalize({"type": "Feature", "geometry": {"type": "Point", "coordinates": [25.3, 54.7]}, "properties": {"id": "a"}}, "x")[0],
     generic_json.normalize({"id": "x1", "lat": 54.7, "lon": 25.3, "type": "drone"}, "EFDI/gateway1/raw/json/x"),
 ])
 def test_ingest_translations_are_tagged_derived(record):

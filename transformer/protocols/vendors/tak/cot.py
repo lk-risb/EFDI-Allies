@@ -261,18 +261,16 @@ def normalize(event: ET.Element, source: str = "cot", ingress: str = "cot", defa
         lon = _to_float(point.get("lon"))
         if lat == 0.0 and lon == 0.0:
             return None                  # TAK's "no position": a client with no GPS fix reports 0,0, which is not a place
-        if lat == 0.0 and lon == 0.0:
-            return None                  # TAK's "no position": a client with no GPS fix reports 0,0, which is not a place
         if lat is not None and lon is not None:
             record["lat_deg"] = lat
             record["lon_deg"] = lon
             record["lat"] = lat
             record["lon"] = lon
-        hae = _to_float(point.get("hae"))
+        # 9999999 is CoT's "unknown" for all three
+        hae, ce, le = (value if value is not None and abs(value) < 9_999_998 else None
+                       for value in (_to_float(point.get(name)) for name in ("hae", "ce", "le")))
         if hae is not None:
-            record["alt_m"] = hae
-        ce = _to_float(point.get("ce"))
-        le = _to_float(point.get("le"))
+            record["alt_m"] = record["geo_alt_m"] = hae
         if ce is not None:
             record["ce_m"] = ce
         if le is not None:
@@ -424,6 +422,10 @@ def split_frames(buffer: bytearray) -> list[bytes]:
             if len(buffer) > MAX_EVENT_BYTES:
                 del buffer[:]
             return frames
+        inner = buffer.find(b"<event", start + 6, end)
+        if inner >= 0 and buffer[inner + 6:inner + 7] in (b" ", b">", b"\t", b"\n", b"\r"):
+            del buffer[:inner]                       # the first one had no end of its own (<event .../> holds nothing we read): start at the next
+            continue
         stop = end + len(b"</event>")
         frames.append(bytes(buffer[start:stop]))
         del buffer[:stop]

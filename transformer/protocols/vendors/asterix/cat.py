@@ -217,7 +217,8 @@ def _cat1_decode_cat001(data: bytes, site_lat=None, site_lon=None) -> dict | Non
     msg["sac"] = data[pos]; msg["sic"] = data[pos + 1]; pos += 2
 
     if len(fspec) < 2 or not fspec[1]:
-        return msg if msg else None
+        msg["_end"] = pos
+        return msg
     pos = _cat1__decode_020(data, pos, msg)
 
     items = _cat1__TRACK_ITEMS if msg.get("is_track") else _cat1__PLOT_ITEMS
@@ -237,9 +238,6 @@ def _cat1_decode_cat001(data: bytes, site_lat=None, site_lon=None) -> dict | Non
             result = _cat1__decode_polar(data, pos)
             if result is None: break
             msg["rho_nm"], msg["theta_deg"], pos = result
-            if site_lat is not None and site_lon is not None:
-                lat, lon = _cat1__polar_to_wgs84(site_lat, site_lon, msg["rho_nm"], msg["theta_deg"])
-                msg.setdefault("lat_deg", round(lat, 7)); msg.setdefault("lon_deg", round(lon, 7))
         elif tag == "042":               # Cartesian position
             if pos + 4 > len(data): break
             x_nm = round(_cat1__s16(data[pos:pos + 2]) / 64.0, 4)
@@ -316,10 +314,11 @@ def _cat1_decode_cat001(data: bytes, site_lat=None, site_lon=None) -> dict | Non
             msg["maneuvering"] = bool(b1 & 0x20)
             msg["doubtful_association"] = bool(b1 & 0x10)
             msg["rdp_chain"] = 2 if (b1 & 0x08) else 1
+            msg["ghost_track"] = bool(b1 & 0x02)
             if b1 & 0x01:
                 if pos + 1 > len(data): break
                 b2 = data[pos]; pos += 1
-                msg["ghost_track"] = bool(b2 & 0x80)
+                if b2 & 0x80: msg["_delete"] = True      # TRE: last report of the track
                 if b2 & 0x01:
                     if pos + 1 > len(data): break
                     pos += 1   # byte 3 all spare
@@ -340,6 +339,11 @@ def _cat1_decode_cat001(data: bytes, site_lat=None, site_lon=None) -> dict | Non
             if values: msg["track_quality_raw"] = values
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
+    if "rho_nm" in msg and "lat_deg" not in msg and site_lat is not None and site_lon is not None:
+        lat, lon = _cat1__polar_to_wgs84(site_lat, site_lon, _ground_nm(msg, msg["rho_nm"]), msg["theta_deg"])
+        msg["lat_deg"], msg["lon_deg"] = round(lat, 7), round(lon, 7)
     return msg if msg else None
 
 
@@ -455,6 +459,8 @@ def _cat2_decode_cat002(data: bytes) -> dict | None:
             pos = _cat2__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -629,7 +635,7 @@ def _cat4__decode_120(data: bytes, pos: int) -> tuple[dict, int] | None:
     # the outer I004/000 message type — kept as a raw 3-bit value rather
     # than an interpreted label (see module docstring).
     if pos + 1 > len(data):
-        return out
+        return out, len(data)
     b = data[pos]; pos += 1
     out["conflict_table_id"] = (b >> 4) & 0x0F
     out["conflict_properties_raw"] = (b >> 1) & 0x07
@@ -637,12 +643,12 @@ def _cat4__decode_120(data: bytes, pos: int) -> tuple[dict, int] | None:
 
     # CP — 1 byte unsigned, scale 0.5%
     if pos + 1 > len(data):
-        return out
+        return out, len(data)
     out["conflict_probability_pct"] = round(data[pos] * 0.5, 2); pos += 1
 
     # CD — 3 bytes unsigned, scale 1/128 s
     if pos + 3 > len(data):
-        return out
+        return out, len(data)
     raw = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]
     out["conflict_duration_s"] = round(raw / 128.0, 4); pos += 3
 
@@ -826,6 +832,8 @@ def _cat4_decode_cat004(data: bytes) -> dict | None:
             pos = _cat4__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -1423,6 +1431,8 @@ def _cat7_decode_cat007(data: bytes) -> dict | None:
             if regs: msg["bds_register_requests"] = regs
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -1587,6 +1597,8 @@ def _cat8_decode_cat008(data: bytes) -> dict | None:
             pos = _cat8__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -1712,6 +1724,8 @@ def _cat9_decode_cat009(data: bytes) -> dict | None:
             pos = _cat9__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -3423,6 +3437,8 @@ def _cat16_decode_cat016(data: bytes) -> dict | None:
             pos = _cat16__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -4131,10 +4147,11 @@ def _cat19_decode_cat019(data: bytes) -> dict | None:
             pos = _cat19__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
-decode_cat019 = _cat19_decode_cat019
 
 
 # ==========================================================================
@@ -4432,7 +4449,7 @@ def _cat20_decode_cat020_record(data: bytes, pos: int):
         elif frn == 11:                 # I020/220 ICAO 24-bit
             if pos + 3 > len(data): return track, len(data)
             addr = (data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2]
-            track["icao24"] = "{:06x}".format(addr); pos += 3
+            track["icao24" if track.get("address_format", "icao24") == "icao24" else "icao24_raw"] = "{:06x}".format(addr); pos += 3
         elif frn == 12:                 # I020/245 Target ID
             if pos + 7 > len(data): return track, len(data)
             pos += 1
@@ -4552,8 +4569,16 @@ _cat21__CHARSET_6BIT = "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./012345
 _cat21__EMITTER_CATEGORY = {
     0: "no info",    1: "light",      2: "small",       3: "medium",
     4: "high vortex large", 5: "heavy", 6: "manoeuvrable/high speed",
-    10: "glider",    11: "airship",   12: "UAV",        13: "space vehicle",
-    14: "emergency vehicle", 15: "service vehicle",    16: "ground obstruction",
+    10: "rotorcraft", 11: "glider",   12: "lighter than air", 13: "UAV",
+    14: "space vehicle", 15: "ultralight", 16: "parachutist",
+    20: "emergency vehicle", 21: "service vehicle",    22: "ground obstruction",
+    23: "cluster obstacle", 24: "line obstacle",
+}
+
+# I021/200 PS, priority status
+_cat21__PRIORITY = {
+    1: "GENERAL EMERGENCY", 2: "LIFEGUARD/MEDICAL", 3: "MINIMUM FUEL", 4: "NO COMMUNICATIONS",
+    5: "UNLAWFUL INTERFERENCE", 6: "DOWNED AIRCRAFT",
 }
 
 # I021/090 NACp -> 95% horizontal Estimated Position Uncertainty, meters.
@@ -4912,7 +4937,8 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
             if w & 0x8000: track["tas_range_exceeded"] = True
         elif frn == 10:                 # I021/080
             if not need(3): return track, len(data)
-            track["icao24"] = data[pos:pos + 3].hex(); pos += 3
+            # An anonymous, duplicate or surface vehicle address must not name an aircraft (or join its marker)
+            track["icao24" if track.get("addr_type", "icao24") == "icao24" else "icao24_raw"] = data[pos:pos + 3].hex(); pos += 3
         elif frn in (11, 13, 27):       # I021/073, /075, /077
             names = {11: "position_reception_time_s", 13: "velocity_reception_time_s",
                      27: "report_transmission_time_s"}
@@ -4970,6 +4996,8 @@ def _cat21_decode_cat021_record(data: bytes, pos: int):
             track["lnav_engaged"] = not bool(b & 0x40)
             if b & 0x20: track["mil_emergency"] = True
             track["priority_status"] = (b >> 2) & 7
+            if track["priority_status"] in _cat21__PRIORITY:
+                track["emergency_code"], track["emergency_str"] = track["priority_status"], _cat21__PRIORITY[track["priority_status"]]
             status = b & 3
             if status == 1: track["alert"] = "permanent"
             elif status == 2: track["alert"] = "temporary"
@@ -5243,6 +5271,8 @@ def _cat23_decode_cat023(data: bytes) -> dict | None:
             pos = _cat23__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -5406,6 +5436,8 @@ def _cat25_decode_cat025(data: bytes) -> dict | None:
             msg["height_m"] = round(_cat25__s16(data[pos:pos + 2]) * 0.25, 2); pos += 2
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -5650,6 +5682,8 @@ def _cat32_decode_cat032(data: bytes) -> dict | None:
             pos = _cat32__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -5866,6 +5900,8 @@ def _cat34_decode_cat034(data: bytes) -> dict | None:
             pos = _cat34__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -6127,6 +6163,22 @@ def _cat48__polar_to_wgs84(radar_lat: float, radar_lon: float,
     return math.degrees(lat2), math.degrees(lon2)
 
 
+def _ground_nm(track: dict, slant_nm: float) -> float:
+    """The distance along the ground of a slant range, when the record has a height it calls valid; else the slant range itself. At 10 NM and
+    FL350 the difference is 3.4 km. The radar's own height is not known here and is left out."""
+    if track.get("alt_3d_ft") is not None:
+        height_ft = track["alt_3d_ft"]
+    elif track.get("alt_baro_ft") is not None and not (
+            track.get("alt_baro_invalid") or track.get("alt_baro_garbled") or track.get("altitude_garbled") or track.get("altitude_validated") is False):
+        height_ft = track["alt_baro_ft"]
+    elif track.get("flight_level") is not None and not track.get("fl_garbled") and track.get("fl_validated") is not False:
+        height_ft = track["flight_level"] * 100
+    else:
+        return slant_nm
+    height_nm = float(height_ft) / 6076.12
+    return math.sqrt(slant_nm ** 2 - height_nm ** 2) if 0 < height_nm < slant_nm else slant_nm
+
+
 def _cat48__locate(track: dict, site) -> bool:
     """Add WGS-84 coordinates to a polar CAT-48 plot from the radar's site (lat, lon). True when the track has a position afterwards."""
     if "lat_deg" in track and "lon_deg" in track:
@@ -6138,7 +6190,7 @@ def _cat48__locate(track: dict, site) -> bool:
         return False
     if range_nm <= 0 or site is None or None in site:
         return False
-    lat, lon = _cat48__polar_to_wgs84(float(site[0]), float(site[1]), range_nm, azimuth_deg)
+    lat, lon = _cat48__polar_to_wgs84(float(site[0]), float(site[1]), _ground_nm(track, range_nm), azimuth_deg)
     track["lat_deg"] = round(lat, 6)
     track["lon_deg"] = round(lon, 6)
     return True
@@ -6203,10 +6255,6 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             az_deg    = az_raw * 360.0 / 65536.0
             track["range_nm"]    = round(range_nm, 3)
             track["azimuth_deg"] = round(az_deg, 3)
-            if radar_lat is not None and radar_lon is not None and range_nm > 0:
-                lat, lon = _cat48__polar_to_wgs84(radar_lat, radar_lon, range_nm, az_deg)
-                track.setdefault("lat_deg", round(lat, 6))
-                track.setdefault("lon_deg", round(lon, 6))
             pos += 4
         elif frn == 4:                  # I048/070  Mode-3/A squawk
             if pos + 2 > len(data): return track, len(data)
@@ -6310,7 +6358,7 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             if b & 0x01:
                 if pos >= len(data): return track, len(data)
                 b = data[pos]; pos += 1
-                if b & 0x80: track["track_end"]   = True
+                if b & 0x80: track["track_end"] = track["_delete"] = True
                 if b & 0x40: track["track_ghost"]  = True
                 if b & 0x20: track["supported_by_neighbour_node"] = True
                 if b & 0x10: track["slant_range_correction"] = True
@@ -6368,7 +6416,8 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
             pos += 4
         elif frn == 18:                 # I048/110  3D Height (25 ft/LSB, signed)
             if pos + 2 > len(data): return track, len(data)
-            track["alt_3d_ft"] = _cat48__s16(data[pos:pos+2]) * 25; pos += 2
+            raw = _cat48__u16(data[pos:pos + 2]) & 0x3FFF; pos += 2
+            track["alt_3d_ft"] = (raw - 0x4000 if raw & 0x2000 else raw) * 25
         elif frn == 19:                 # I048/120  Radial Doppler (compound)
             try:
                 present, pos = _cat48__compound_presence(data, pos)
@@ -6448,9 +6497,11 @@ def _cat48_decode_cat048_record(data: bytes, pos: int,
         else: break
 
     if "icao24" not in track:
-        sac = track.get("sac", 0); sic = track.get("sic", 0)
-        track["radar_id"] = "CAT48-{:03d}-{:03d}-{:04d}".format(
-            sac, sic, track.get("track_num", 0))
+        if "track_num" in track:
+            track["radar_id"] = "CAT48-{:03d}-{:03d}-{:04d}".format(track.get("sac", 0), track.get("sic", 0), track["track_num"])
+        else:
+            track["stale_s"] = 15.0     # a plot without a number says nothing about the next plot: it lives for about one or two antenna turns
+    _cat48__locate(track, (radar_lat, radar_lon))
     return track, pos
 
 
@@ -6821,6 +6872,12 @@ def _cat48_polar_from_wgs84(site_lat: float, site_lon: float, lat: float, lon: f
     return distance / 1852.0, azimuth
 
 
+def _enc_height_nm(track: dict) -> float:
+    """The height the encoders write into the flight level item, in NM (0 without one): _ground_nm's inverse needs it."""
+    baro = _enc_feet(track, "alt_baro_ft", "baro_alt_m")
+    return max(0.0, baro / 6076.12) if baro is not None else 0.0
+
+
 def encode_cat048_record(track: dict, sac: int = 0, sic: int = 0, site: tuple[float, float] | None = None) -> bytes | None:
     """One CAT-048 Ed.1.32 target report. FRN 1 I048/010, 2 I048/140 time, 3 I048/020 descriptor (`detection_type`, default psr), 4 I048/040 slant polar
     (1/256 NM, 360/65536 deg), 5 I048/070 Mode-3/A, 6 I048/090 flight level, 8 I048/220 ICAO address, 9 I048/240 identification, 11 I048/161 track number,
@@ -6835,6 +6892,7 @@ def encode_cat048_record(track: dict, sac: int = 0, sic: int = 0, site: tuple[fl
     if (rng is None or az is None) and site is not None and track.get("lat_deg") is not None and track.get("lon_deg") is not None:
         try:
             rng, az = _cat48_polar_from_wgs84(float(site[0]), float(site[1]), float(track["lat_deg"]), float(track["lon_deg"]))
+            rng = math.hypot(rng, _enc_height_nm(track))
         except (TypeError, ValueError):
             return None
     try:
@@ -7071,6 +7129,7 @@ def _enc_polar(track: dict, site) -> tuple[float, float] | None:
     if (rng is None or az is None) and site is not None and track.get("lat_deg") is not None and track.get("lon_deg") is not None:
         try:
             rng, az = _cat48_polar_from_wgs84(float(site[0]), float(site[1]), float(track["lat_deg"]), float(track["lon_deg"]))
+            rng = math.hypot(rng, _enc_height_nm(track))
         except (TypeError, ValueError):
             return None
     try:
@@ -7245,7 +7304,7 @@ def encode_cat062_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | Non
         lat, lon, number = float(lat), float(lon), int(number)
     except (TypeError, ValueError):
         return None
-    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180 and 0 <= number <= 0x0FFF):
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180 and 0 <= number <= 0xFFFF):
         return None
     sac = int(track.get("sac", sac)); sic = int(track.get("sic", sic))
     if not (0 <= sac <= 255 and 0 <= sic <= 255):
@@ -7257,7 +7316,7 @@ def encode_cat062_record(track: dict, sac: int = 0, sic: int = 0) -> bytes | Non
         1: bytes([sac, sic]),
         4: (int(round(float(tod) * 128)) & 0xFFFFFF).to_bytes(3, "big"),
         5: struct.pack(">ii", round(lat * (1 << 25) / 180), round(lon * (1 << 25) / 180)),
-        12: (number & 0x0FFF).to_bytes(2, "big"),
+        12: number.to_bytes(2, "big"),
         13: _cat62_encode_status(track),
     }
     speed, heading = track.get("speed_ms"), track.get("heading_deg")
@@ -7600,17 +7659,13 @@ def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
         if index == 8:                  # trajectory intent: REP + 15 octets each
             if pos >= len(data): return out, len(data)
             size = 1 + data[pos] * 15
-        elif index == 19:               # meteorological data, compound
-            met_flags, payload_pos = _cat62__presence(data, pos, 1)
-            pos = payload_pos
-            for met_index, met_size in enumerate((2, 2, 2, 1)):
-                if met_flags[met_index]:
-                    if pos + met_size > len(data): return out, len(data)
-                    if met_index == 0: out["wind_speed_kt"] = _cat62__u16(data[pos:pos + 2])
-                    elif met_index == 1: out["wind_dir_deg"] = _cat62__u16(data[pos:pos + 2])
-                    elif met_index == 2: out["temp_c"] = _cat62__s16(data[pos:pos + 2]) * 0.25
-                    else: out["turbulence"] = data[pos]
-                    pos += met_size
+        elif index == 19:               # meteorological data: a fixed 8 octets, the first says which values are valid
+            if pos + 8 > len(data): return out, len(data)
+            valid, met = data[pos], data[pos + 1:pos + 8]; pos += 8
+            if valid & 0x80: out["wind_speed_kt"] = _cat62__u16(met[0:2])
+            if valid & 0x40: out["wind_dir_deg"] = _cat62__u16(met[2:4])
+            if valid & 0x20: out["temp_c"] = _cat62__s16(met[4:6]) * 0.25
+            if valid & 0x10: out["turbulence"] = met[6]
             continue
         elif index == 24:               # BDS data: REP + 8 octets each
             if pos >= len(data): return out, len(data)
@@ -7647,12 +7702,13 @@ def _cat62__decode_380_ed121(data: bytes, pos: int) -> tuple[dict, int]:
             out["baro_vr_fpm" if index == 12 else "geo_vr_fpm"] = value * 6.25
         elif index == 14: out["roll_deg"] = round(_cat62__s16(raw) * 0.01, 2)
         elif index == 15:
-            value = _cat62__u16(raw) & 0x03FF
-            if value & 0x0200: value -= 0x0400
-            out["track_angle_rate_degs"] = round(value / 32, 3)
+            value = raw[1] >> 1         # TI(2) spare(6) ROT(7, 1/4 degree/s) spare(1)
+            out["track_angle_rate_degs"] = (value - 128 if value & 0x40 else value) / 4
         elif index == 16: out["heading_deg"] = round(_cat62__u16(raw) * 360 / 65536, 3)
         elif index == 17: out["speed_ms"] = round(_cat62__s16(raw) * 2**-14 * 1852, 3)
-        elif index == 20: out["emitter_category"] = raw[0]
+        elif index == 20:
+            out["emitter_category"] = raw[0]
+            out["emitter_category_str"] = _cat21__EMITTER_CATEGORY.get(raw[0], "cat{}".format(raw[0]))      # the same table as I021/020
         elif index == 21:
             scale = 180 / 2**23
             out["aircraft_lat_deg"] = round(_cat62__s24(raw[:3]) * scale, 7)
@@ -7757,7 +7813,7 @@ def _cat62__decode_500_ed121(data: bytes, pos: int) -> tuple[dict, int]:
 def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
     out: dict = {}
     flags, pos = _cat62__presence(data, pos, 1)
-    sizes = (2, 4, 2, 4, 2, 1)
+    sizes = (2, 4, 2, 2, 2, 1)
     for index, size in enumerate(sizes):
         if index >= len(flags) or not flags[index]: continue
         if pos + size > len(data): return out, len(data)
@@ -7766,7 +7822,14 @@ def _cat62__decode_340_ed121(data: bytes, pos: int) -> tuple[dict, int]:
             out["meas_range_nm"] = round(_cat62__u16(data[pos:pos + 2]) / 256, 3)
             out["meas_az_deg"] = round(_cat62__u16(data[pos + 2:pos + 4]) * 360 / 65536, 3)
         elif index == 2: out["meas_alt_ft"] = _cat62__s16(data[pos:pos + 2]) * 25
-        elif index == 4: out["squawk"] = "{:04o}".format(_cat62__u16(data[pos:pos + 2]) & 0x0FFF)
+        elif index == 4:                # the last measured Mode 3/A code, not the track's own (I062/060)
+            w = _cat62__u16(data[pos:pos + 2])
+            out["meas_squawk"] = "{:04o}".format(w & 0x0FFF)
+            out["meas_squawk_valid"] = not w & 0xC000                   # V: not validated, G: garbled
+        elif index == 5:
+            if data[pos] & 0x10: out["simulated"] = True
+            if data[pos] & 0x08: out["field_monitor"] = True
+            if data[pos] & 0x04: out["test_target"] = True
         pos += size
     return out, pos
 
@@ -7809,7 +7872,10 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
             track["ay_ms2"] = struct.unpack_from("b", data, pos + 1)[0] * 0.25; pos += 2
         elif frn == 8:
             if pos + 2 > len(data): return track, len(data)
-            track["squawk"] = "{:04o}".format(_cat62__u16(data[pos:pos + 2]) & 0x0FFF); pos += 2
+            w = _cat62__u16(data[pos:pos + 2]); pos += 2
+            track["squawk"] = "{:04o}".format(w & 0x0FFF)
+            if w & 0x8000: track["squawk_invalid"] = True
+            if w & 0x4000: track["squawk_garbled"] = True
         elif frn == 9:
             if pos + 7 > len(data): return track, len(data)
             track["callsign"] = _cat62__decode_callsign(data[pos + 1:pos + 7]); pos += 7
@@ -7819,7 +7885,7 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
             track.update(extra)
         elif frn == 11:
             if pos + 2 > len(data): return track, len(data)
-            track["track_num"] = _cat62__u16(data[pos:pos + 2]) & 0x0FFF; pos += 2
+            track["track_num"] = _cat62__u16(data[pos:pos + 2]); pos += 2        # I062/040 has all 16 bits
         elif frn == 12:                 # I062/080 Track Status, full multi-octet decode
             # Bit layout verified against CroatiaControlLtd's asterix_cat062_1_18.xml
             # and zoranbosnjak/asterix-specs cat-1.20.ast (both list the same
@@ -7837,12 +7903,13 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
                     if b & 0x20: track["track_begin"] = True
                     if b & 0x10: track["flight_plan_correlated"] = True
                 elif extent == 2:               # AMA/MD4/ME/MI/MD5
-                    if b & 0x20: track["mil_emergency"] = True; track["is_military"] = True
-                    if b & 0x10: track["mil_id_present"] = True; track["is_military"] = True
+                    if (b >> 5) & 3 == 1: track["is_military"] = True                    # Mode 4: friendly target
+                    if b & 0x10: track["mil_emergency"] = True; track["is_military"] = True
+                    if b & 0x08: track["mil_id_present"] = True; track["is_military"] = True
                 elif extent == 3:               # CST/PSR/SSR/MDS/ADS/SUC/AAC
                     if b & 0x80: track["coasting"] = True
                 elif extent == 4:               # SDS/EMS/PFT/FPLT
-                    ec = (b >> 4) & 0x07
+                    ec = (b >> 3) & 0x07
                     if ec:
                         track.setdefault("emergency_code", ec)
                         s = _cat62__EMERGENCY_CODES.get(ec)
@@ -7894,7 +7961,9 @@ def _cat62_decode_cat62_record(data: bytes, pos: int):
                 if raw & 0x4000: raw -= 0x8000
                 track["calc_baro_alt_ft"] = raw * 25; track["qnh_corrected"] = bool(w & 0x8000)
                 track["baro_alt_m"] = round(track["calc_baro_alt_ft"] * 0.3048, 2)
-            else: track["vertical_rate_fpm"] = _cat62__s16(w.to_bytes(2, "big")) * 6.25
+            else:
+                track["vertical_rate_fpm"] = _cat62__s16(w.to_bytes(2, "big")) * 6.25
+                track["vertical_rate_ms"] = round(track["vertical_rate_fpm"] * 0.00508, 2)      # the key the outputs read
         elif frn == 20:
             try: extra, pos = _cat62__decode_390_ed121(data, pos)
             except ValueError: return track, len(data)
@@ -8075,6 +8144,8 @@ def _cat63_decode_cat063(data: bytes) -> dict | None:
             pos = _cat63__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -8168,6 +8239,8 @@ def _cat65_decode_cat065(data: bytes) -> dict | None:
             pos = _cat65__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -8397,6 +8470,8 @@ def _cat150_decode_cat150(data: bytes) -> dict | None:
             if levels: msg["route_point_requested_flight_levels"] = levels
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -8680,6 +8755,8 @@ def _cat240_decode_cat240(data: bytes) -> dict | None:
             pos = _cat240__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -8753,6 +8830,8 @@ def _cat247_decode_cat247(data: bytes) -> dict | None:
             pos = _cat247__skip_len_field(data, pos)
         else:
             break
+    else:
+        msg["_end"] = pos              # every item was read: the block's next record starts here
     return msg if msg else None
 
 
@@ -8808,66 +8887,86 @@ def _radar_site_affil(source: str, civil_radars: str = "") -> str:
     return "neutral" if source in civil else "friendly"
 
 
-def _status(decode, label: str, event: str = "sensor", source_of=None):
-    """A category whose data block is one status/service message: stamped and handed on."""
-    def records(data: bytes, options: dict, state: dict) -> list:
-        msg = decode(data)
+def _each_message(data: bytes, decode):
+    """Every record of a block whose decoder takes one record at a time. A decoder says where its record ended with `_end`; without it (a cut
+    or unknown item) the rest of the block has no known start and is left."""
+    pos = 0
+    while pos < len(data):
+        try:
+            msg = decode(data[pos:])
+        except (ValueError, IndexError, struct.error):
+            return
         if msg is None:
-            return []
-        msg["_ts"] = time.time()
-        msg["_src"] = label
-        return [(msg, {"event": event, "source": (source_of or _asterix_source)(msg)})]
+            return
+        end = msg.pop("_end", None)
+        if msg:
+            yield msg
+        if not end:
+            return
+        pos += end
+
+
+def _status(decode, label: str, event: str = "sensor", source_of=None):
+    """A category of status/service messages: stamped and handed on. One that says where the sensor stands is the pod's to show or hide."""
+    def records(data: bytes, options: dict, state: dict) -> list:
+        out = []
+        for msg in _each_message(data, decode):
+            msg["_ts"] = time.time()
+            msg["_src"] = label
+            hints = {"event": event, "source": (source_of or _asterix_source)(msg)}
+            if "lat_deg" in msg or "site_lat" in msg:
+                hints["privacy"] = "status"
+            out.append((msg, hints))
+        return out
     return records
 
 
 def _cat1_records(data: bytes, options: dict, state: dict) -> list:
-    site = _site_of(options)
-    msg = _cat1_decode_cat001(data, site_lat=site[0], site_lon=site[1])
-    if msg is None or "lat_deg" not in msg or "lon_deg" not in msg:
-        return []        # CAT-001 carries only radar-local polar/cartesian coordinates: without a site there is no position
-    msg["_ts"] = time.time()
-    msg["_src"] = "ASTERIX CAT-1 Ed.1.4"
-    return [(msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track"})]
+    site, out = _site_of(options), []
+    for msg in _each_message(data, lambda record: _cat1_decode_cat001(record, site_lat=site[0], site_lon=site[1])):
+        msg["_ts"] = time.time()
+        msg["_src"] = "ASTERIX CAT-1 Ed.1.4"
+        # CAT-001 carries only radar-local polar/cartesian coordinates: without a site there is no position
+        out.append((msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track", "position_required": True}))
+    return out
 
 
 def _cat4_records(data: bytes, options: dict, state: dict) -> list:
-    msg = _cat4_decode_cat004(data)
-    if msg is None:
-        return []
-    # The alert's own position is whichever aircraft's WGS-84 fix is present: aircraft1 (the primary/following aircraft in the
-    # conflict) takes priority, aircraft2 as fallback.
-    for aircraft in ("aircraft1", "aircraft2"):
-        if aircraft + "_wgs84_lat_deg" in msg and aircraft + "_wgs84_lon_deg" in msg:
-            msg["lat_deg"], msg["lon_deg"] = msg[aircraft + "_wgs84_lat_deg"], msg[aircraft + "_wgs84_lon_deg"]
-            break
-    if "lat_deg" not in msg or "lon_deg" not in msg:
-        return []
-    msg["_ts"] = time.time()
-    msg["_src"] = "ASTERIX CAT-4 Ed.1.13"
-    return [(msg, {"event": "alert", "source": _asterix_source(msg)})]
+    out = []
+    for msg in _each_message(data, _cat4_decode_cat004):
+        # The alert's own position is whichever aircraft's WGS-84 fix is present: aircraft1 (the primary/following aircraft in the
+        # conflict) takes priority, aircraft2 as fallback.
+        for aircraft in ("aircraft1", "aircraft2"):
+            if aircraft + "_wgs84_lat_deg" in msg and aircraft + "_wgs84_lon_deg" in msg:
+                msg["lat_deg"], msg["lon_deg"] = msg[aircraft + "_wgs84_lat_deg"], msg[aircraft + "_wgs84_lon_deg"]
+                break
+        if "lat_deg" not in msg or "lon_deg" not in msg:
+            continue
+        msg["_ts"] = time.time()
+        msg["_src"] = "ASTERIX CAT-4 Ed.1.13"
+        out.append((msg, {"event": "alert", "source": _asterix_source(msg)}))
+    return out
 
 
 def _cat7_records(data: bytes, options: dict, state: dict) -> list:
     site_lat, site_lon = _site_of(options)
-    msg = _cat7_decode_cat007(data)
-    if msg is None:
-        return []
-    if "rho_nm" in msg and "theta_deg" in msg and site_lat is not None:
-        lat, lon = _cat7__polar_to_wgs84(site_lat, site_lon, msg["rho_nm"], msg["theta_deg"])
-        msg.setdefault("lat_deg", round(lat, 7))
-        msg.setdefault("lon_deg", round(lon, 7))
-    elif "x_nm" in msg and "y_nm" in msg and site_lat is not None:
-        lat, lon = _cat7__cartesian_to_wgs84(site_lat, site_lon, msg["x_nm"] * 1852.0, msg["y_nm"] * 1852.0)
-        msg.setdefault("lat_deg", round(lat, 7))
-        msg.setdefault("lon_deg", round(lon, 7))
-    elif "mode5" in msg and "mode5_lat_deg" in msg["mode5"] and "mode5_lon_deg" in msg["mode5"]:
-        msg["lat_deg"] = msg["mode5"]["mode5_lat_deg"]
-        msg["lon_deg"] = msg["mode5"]["mode5_lon_deg"]
-    if "lat_deg" not in msg or "lon_deg" not in msg:
-        return []
-    msg["_ts"] = time.time()
-    msg["_src"] = "ASTERIX CAT-7 Ed.1.12"
-    return [(msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track"})]
+    out = []
+    for msg in _each_message(data, _cat7_decode_cat007):
+        if "rho_nm" in msg and "theta_deg" in msg and site_lat is not None:
+            lat, lon = _cat7__polar_to_wgs84(site_lat, site_lon, _ground_nm(msg, msg["rho_nm"]), msg["theta_deg"])
+            msg.setdefault("lat_deg", round(lat, 7))
+            msg.setdefault("lon_deg", round(lon, 7))
+        elif "x_nm" in msg and "y_nm" in msg and site_lat is not None:
+            lat, lon = _cat7__cartesian_to_wgs84(site_lat, site_lon, msg["x_nm"] * 1852.0, msg["y_nm"] * 1852.0)
+            msg.setdefault("lat_deg", round(lat, 7))
+            msg.setdefault("lon_deg", round(lon, 7))
+        elif "mode5" in msg and "mode5_lat_deg" in msg["mode5"] and "mode5_lon_deg" in msg["mode5"]:
+            msg["lat_deg"] = msg["mode5"]["mode5_lat_deg"]
+            msg["lon_deg"] = msg["mode5"]["mode5_lon_deg"]
+        msg["_ts"] = time.time()
+        msg["_src"] = "ASTERIX CAT-7 Ed.1.12"
+        out.append((msg, {"event": "track", "source": _asterix_source(msg), "privacy": "track", "position_required": True}))
+    return out
 
 
 def _each_record(data: bytes, decode_record, *site):
@@ -8875,7 +8974,10 @@ def _each_record(data: bytes, decode_record, *site):
     pos = 0
     while pos < len(data):
         previous = pos
-        track, pos = decode_record(data, pos, *site)
+        try:
+            track, pos = decode_record(data, pos, *site)
+        except (ValueError, IndexError, struct.error):
+            break                       # a broken record hides where the next one starts; the ones before it are good
         if pos <= previous:
             break
         yield track, data[previous:pos]
@@ -8886,10 +8988,9 @@ def _cat10_records(data: bytes, options: dict, state: dict) -> list:
     for track, raw in _each_record(data, _cat10_decode_cat010_record, *site):
         source = _asterix_source(track)
         if track.get("msg_type") == "target_report":
-            if "lat_deg" not in track or "lon_deg" not in track:
-                continue
             ground = track.get("target_type") == "ground_vehicle" or "vehicle_fleet" in track
-            out.append((track, {"event": "ground" if ground else "air", "source": source, "privacy": "track", "native": _data_block(10, raw)}))
+            out.append((track, {"event": "ground" if ground else "air", "source": source, "privacy": "track", "native": _data_block(10, raw),
+                                "position_required": True}))
         elif track.get("msg_type") in ("start_update_cycle", "periodic_status", "event_status"):
             if None in site:
                 continue
@@ -8933,8 +9034,15 @@ def _cat18_records(data: bytes, options: dict, state: dict) -> list:
 def _positioned(category: int, decode_record):
     """A multi-record track category with its own WGS-84 position: every record that has one, with its own bytes for the raw view."""
     def records(data: bytes, options: dict, state: dict) -> list:
-        return [(track, {"event": "track", "source": _asterix_source(track), "native": _data_block(category, raw)})
-                for track, raw in _each_record(data, decode_record) if len(track) > 2 and "lat_deg" in track and "lon_deg" in track]
+        out = []
+        for track, raw in _each_record(data, decode_record):
+            if len(track) <= 2:
+                continue
+            hints = {"event": "track", "source": _asterix_source(track), "native": _data_block(category, raw), "position_required": True}
+            if "meas_range_nm" in track:                 # I062/340: seen from one radar, the one `measured_by` names (the track's SAC/SIC is the tracker)
+                hints["privacy"], hints["privacy_radar"] = "track", tuple(track.get("measured_by", "x/x").split("/"))
+            out.append((track, hints))
+        return out
     return records
 
 
@@ -8943,9 +9051,10 @@ def _cat34_records(data: bytes, options: dict, state: dict) -> list:
     radar heads. A north marker becomes a status record: what the radar reported, with its position and the antenna rotation period, so
     whoever draws a beam computes the angle from the marker's time and the period. Sector crossings are handed on only when the route's
     `sector_crossings` option is 1 (they arrive many times per rotation). Nothing here is republished on a clock."""
-    msg = _cat34_decode_cat034(data)
-    if not msg:
-        return []
+    return [item for msg in _each_message(data, _cat34_decode_cat034) for item in _cat34_message(msg, options, state)]
+
+
+def _cat34_message(msg: dict, options: dict, state: dict) -> list:
     sac, sic = msg.get("sac", 0), msg.get("sic", 0)
     key = (sac, sic)
     sites, ranges = state.setdefault("sites", {}), state.setdefault("ranges", {})
@@ -9041,7 +9150,7 @@ CATEGORIES = {
 
 
 def _cat205_records(data: bytes, options: dict, state: dict) -> list:
-    return [(track, {"event": "track", "source": _asterix_source(track), "native": _data_block(205, raw)})
+    return [(track, {"event": "track", "source": _asterix_source(track), "privacy": "track", "native": _data_block(205, raw)})
             for track, raw in _each_record(data, _cat205_decode_cat205_record, *_site_of(options)) if "lat_deg" in track and "lon_deg" in track]
 
 
@@ -9067,7 +9176,50 @@ class Decoder:
     def decode(self, frame: bytes, origin: str) -> list:
         if len(frame) < 3 or frame[0] != self.category or int.from_bytes(frame[1:3], "big") != len(frame):
             return []
-        return self.records(frame[3:], self.options, self.state)
+        out = []
+        for record, hints in self.records(frame[3:], self.options, self.state):
+            _keep_valid(record)
+            if hints["event"] in ("track", "air", "ground") and not self._remember(record):
+                continue
+            if hints.pop("position_required", False) and self.category != 48 and ("lat_deg" not in record or "lon_deg" not in record):
+                continue
+            if self.category == 48:
+                hints["position_required"] = True        # the pod places a CAT-048 plot after this (transform `radar_site`)
+            out.append((record, hints))
+        return out
+
+    def _remember(self, record: dict) -> bool:
+        """An end-of-track message often holds only the number: give it the identity and place the track had, so the delete finds its marker.
+        False for a delete that must not go out: nobody saw the track, or the marker is the aircraft's own (ICAO address) and other sensors
+        may still feed it; that one goes stale by itself."""
+        if record.get("track_num") is None:
+            return not record.get("_delete")
+        known, key = self.state.setdefault("tracks", {}), (record.get("sac"), record.get("sic"), record["track_num"])
+        if not record.get("_delete"):
+            known.pop(key, None)
+            known[key] = {k: record[k] for k in ("icao24", "callsign", "registration", "lat_deg", "lon_deg", "range_nm", "azimuth_deg", "radar_id") if k in record}
+            if len(known) > 20000:
+                del known[next(iter(known))]
+            return True
+        last = known.pop(key, None)
+        for name, value in (last or {}).items():
+            record.setdefault(name, value)
+        return "icao24" not in record and (last is not None or "lat_deg" in record or "range_nm" in record)
+
+
+def _keep_valid(record: dict) -> None:
+    """A code or height the radar itself calls not validated or garbled is kept under `<name>_raw`: a garbled 7700 is no emergency, and a wrong height
+    would place or join a track wrongly. CAT-001 and CAT-007 name their code after the item; the outputs read `squawk`."""
+    if record.get("mode3a_validated") and not record.get("mode3a_garbled") and record.get("mode3a_squawk"):
+        record.setdefault("squawk", record["mode3a_squawk"])
+    if record.get("squawk_invalid") or record.get("squawk_garbled") or record.get("squawk_not_validated"):
+        if "squawk" in record:
+            record["squawk_raw"] = record.pop("squawk")
+    if (record.get("alt_baro_invalid") or record.get("alt_baro_garbled") or record.get("altitude_garbled") or record.get("altitude_validated") is False
+            or record.get("flight_level_not_validated") or record.get("flight_level_garbled") or record.get("fl_garbled") or record.get("fl_validated") is False):
+        for name in ("alt_baro_ft", "flight_level"):
+            if name in record:
+                record[name + "_raw"] = record.pop(name)
 
 
 def new_decoder(options: dict) -> Decoder:

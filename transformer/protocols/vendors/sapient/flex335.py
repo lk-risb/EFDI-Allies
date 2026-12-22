@@ -39,7 +39,7 @@ from sapient_msg.bsi_flex_335_v2_0.status_report_pb2 import StatusReport
 
 MAX_FRAME_BYTES = 1_048_576
 MAX_OBJECTS = 20_000
-ZENOH_RETRY_S = 5
+MAX_NODES = 1000             # nodes remembered (their registration); a node id costs a sender nothing
 
 _CONTENT_FIELDS = {
     4: "registration",
@@ -136,8 +136,13 @@ _ALERT_ACK_STATUS = {
 
 _TASK_CONTROL = {0: "unspecified", 1: "start", 2: "stop", 3: "pause"}
 _DELETE_STATES = frozenset(
-    {"clear", "closed", "delete", "deleted", "end", "ended", "lost", "removed", "terminated"}
+    {"clear", "closed", "delete", "deleted", "end", "ended", "final update", "lost", "removed", "terminated"}      # "final-update": our own encoder
 )
+
+
+def _is_delete(state) -> bool:
+    """Whether a report's state (free text, several words split by commas) says that this was the last one."""
+    return any(_clean_class(word) in _DELETE_STATES for word in str(state or "").split(","))
 
 
 @dataclass
@@ -481,8 +486,13 @@ def hints_for_track(track: dict) -> dict:
         return {"domain": "land", "modality": _modality(track), "affiliation": "neutral", "entity": "sensor"}
 
     object_class = _clean_class(str(track.get("sapient_class") or "unknown"))
+    sub_classes = " ".join(_clean_class(str(sub.get("type"))) for item in track.get("sapient_classifications") or []
+                           if _clean_class(str(item.get("type"))) == object_class for sub in item.get("sub_classes") or [])
     if any(token in object_class for token in ("drone", "uas", "uav", "quadcopter")):
         domain, entity = "air", "uav"
+    elif "air vehicle" in object_class:              # the standard's own class for anything that flies; the sub-class says what
+        uav = any(token in sub_classes for token in ("drone", "uas", "uav", "quadcopter", "multirotor", "unmanned"))
+        domain, entity = "air", "uav" if uav else "aircraft"
     elif any(token in object_class for token in ("aircraft", "aeroplane", "airplane", "helicopter")):
         domain, entity = "air", "aircraft"
     elif any(token in object_class for token in ("boat", "ship", "vessel", "watercraft")):
@@ -495,12 +505,18 @@ def hints_for_track(track: dict) -> dict:
         domain, entity = "land", "sensor"
     else:
         domain, entity = "air", "aircraft"
-    return {"domain": domain, "modality": _modality(track), "affiliation": "unknown", "entity": entity}
+    affiliation = track.get("affiliation")           # set only from a trusted node's own words (SapientDecoder._detection)
+    return {"domain": domain, "modality": _modality(track), "entity": entity,
+            "affiliation": affiliation if affiliation in ("friendly", "hostile", "neutral") else "unknown"}
 
 
 class SapientDecoder:
-    def __init__(self):
-        self.nodes: dict[str, NodeState] = {}
+    """`trust` False: nobody on this connection is believed about efdi_* entries. A node id is a label anyone can send (our own is told to every
+    peer in the RegistrationAck), and a socket has no Zenoh access list in front of it."""
+
+    def __init__(self, trust: bool = True):
+        self.trust = trust
+        self.nodes: OrderedDict[str, NodeState] = OrderedDict()
         self._objects: OrderedDict[tuple[str, str], dict] = OrderedDict()
 
     def decode(self, data: bytes) -> SapientEvent:
@@ -516,6 +532,9 @@ class SapientDecoder:
         kind = _CONTENT_FIELDS[content.number]
         assert isinstance(content.value, bytes)
         node = self.nodes.setdefault(node_id, NodeState())
+        self.nodes.move_to_end(node_id)
+        if len(self.nodes) > MAX_NODES:
+            self.nodes.popitem(last=False)
 
         if kind == "registration":
             self._registration(node, content.value)
@@ -745,7 +764,7 @@ class SapientDecoder:
             lat, lon, altitude, position_meta = self._position(node, fields)
         except ValueError:
             cached = self._objects.get(cache_key)
-            if not cached or _clean_class(state or "") not in _DELETE_STATES:
+            if not cached or not _is_delete(state):
                 raise
             lat = cached["lat_deg"]
             lon = cached["lon_deg"]
@@ -777,7 +796,7 @@ class SapientDecoder:
             track["sapient_report_id"] = report_id
         if state:
             track["sapient_state"] = state
-            if _clean_class(state) in _DELETE_STATES:
+            if _is_delete(state):
                 track["_delete"] = True
         if altitude is not None:
             track["geo_alt_m"] = round(altitude, 2)
@@ -795,7 +814,7 @@ class SapientDecoder:
             track["sapient_object_info"] = object_info
             # What our own encoder carried for the three fields SAPIENT has no slot for: restore them.
             # Only from a trusted node: anyone else could mark a track friendly, take over another track's id or fake its source.
-            if node_id in _trusted_nodes():
+            if self.trust and node_id in _trusted_nodes():
                 if object_info.get("efdi_uid"):
                     track["uid"] = object_info["efdi_uid"]
                 if object_info.get("efdi_source"):
@@ -889,6 +908,9 @@ class SapientDecoder:
             up = _double(_first(velocity_fields, 3, 1))
             horizontal_scale = _speed_scale(node.horizontal_speed_units)
             vertical_scale = _speed_scale(node.vertical_speed_units)
+            if self.trust and node_id in _trusted_nodes():       # our own encoder writes metres per second and sends no registration
+                horizontal_scale = 1.0 if horizontal_scale is None else horizontal_scale
+                vertical_scale = 1.0 if vertical_scale is None else vertical_scale
             if east is not None and north is not None and horizontal_scale is not None:
                 east *= horizontal_scale
                 north *= horizontal_scale
@@ -1218,6 +1240,9 @@ def track_to_sapient(track: dict, node_id: str = "") -> SapientMessage | None:
         entry.type = classification
         if report.HasField("detection_confidence"):
             entry.confidence = report.detection_confidence        # the classification is as sure as the detection (what Open Billie does too)
+        from translator.fusion.track_merge import is_uav
+        if classification == "Air Vehicle" and is_uav(track):     # "Air Vehicle" alone does not say that it is a drone
+            entry.sub_class.add().type = "UAV"
 
     # Ground speed + heading describe the same vector ENUVelocity wants, just in
     # polar form; convert rather than drop it.
@@ -1498,7 +1523,7 @@ class _RouteDecoder:
     as a `reply` event, and the translator sends them on the connection the frame came from, if there is one."""
 
     def __init__(self, options: dict) -> None:
-        self.inner = SapientDecoder()
+        self.inner = SapientDecoder(trust=options.get("source_kind", "zenoh") == "zenoh")
         self.node_id = options.get("node_id") or str(uuid.uuid5(uuid.NAMESPACE_URL, "efdi:sapient:" + options.get("namespace", "")))
         uuid.UUID(self.node_id)                 # a node id is a UUID
 

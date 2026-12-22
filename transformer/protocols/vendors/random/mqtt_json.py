@@ -102,8 +102,8 @@ def normalize(payload: dict, mqtt_topic: str = "", now: float | None = None) -> 
     record = {
         "_ts": _epoch(_first(payload, _TIME_KEYS), now),
         "_src": "mqtt",
-        "uid": "MQTT-" + "".join(
-            ch if ch.isalnum() or ch in "._:-" else "_" for ch in str(raw_id))[:120],
+        # behind its topic: every vendor has a device 1
+        "uid": "MQTT-" + "".join(ch if ch.isalnum() or ch in "._:-" else "_" for ch in (mqtt_topic[-80:] + ":" if mqtt_topic else "") + str(raw_id)[:120]),
         "lat_deg": round(lat, 7),
         "lon_deg": round(lon, 7),
         "source_kind": "mqtt_sensor",

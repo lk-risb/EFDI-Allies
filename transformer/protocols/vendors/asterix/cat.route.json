@@ -268,6 +268,9 @@
         "PORT": "50016"
       },
       "name": "cat16",
+      "transforms": [
+        "radar_privacy"
+      ],
       "outputs": {
         "sensor": {
           "key": "{root}/land/{source}/radar/neutral/sensor",
@@ -352,6 +355,9 @@
         "PORT": "50019"
       },
       "name": "cat19",
+      "transforms": [
+        "radar_privacy"
+      ],
       "outputs": {
         "sensor": {
           "key": "{root}/land/{source}/mlat/neutral/sensor",
@@ -420,6 +426,9 @@
         "PORT": "50025"
       },
       "name": "cat25",
+      "transforms": [
+        "radar_privacy"
+      ],
       "outputs": {
         "sensor": {
           "key": "{root}/land/{source}/radar/neutral/sensor",
@@ -537,6 +546,9 @@
           "port": 50062
         }
       },
+      "transforms": [
+        "radar_privacy"
+      ],
       "outputs": {
         "track": {
           "key": "{root}/air/{source}/fused/unknown/aircraft",
@@ -610,6 +622,9 @@
           "env": "CAT205_SITE_LON"
         }
       },
+      "transforms": [
+        "radar_privacy"
+      ],
       "outputs": {
         "track": {
           "key": "{root}/air/{source}/rdf/unknown/aircraft",

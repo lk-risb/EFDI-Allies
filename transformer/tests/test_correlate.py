@@ -7,7 +7,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "compose"))
 
-from protocols.vendors.random.correlate import Correlator, Params, _hungarian, _to_deg  # noqa: E402
+from translator.fusion.correlate import Correlator, Params, _hungarian, _to_deg  # noqa: E402
 
 LAT0, LON0 = 54.7, 25.3
 

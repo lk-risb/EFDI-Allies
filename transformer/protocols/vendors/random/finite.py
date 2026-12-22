@@ -13,4 +13,6 @@ def usable(record: dict) -> bool:
             return False
         del record[key]
     lat, lon = record.get("lat_deg"), record.get("lon_deg")
+    if lat == 0 and lon == 0:
+        return False                                 # what a device without a fix sends; nobody tracks anything at that point in the Atlantic
     return not (isinstance(lat, (int, float)) and abs(lat) > 90 or isinstance(lon, (int, float)) and abs(lon) > 180)

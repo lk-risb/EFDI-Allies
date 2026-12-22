@@ -659,6 +659,7 @@ class NVGFeedServer(ThreadingHTTPServer):
 
 class NVGFeedHandler(BaseHTTPRequestHandler):
     server: NVGFeedServer
+    timeout = 30                                    # a client that says nothing is dropped
     server_version = "EFDI-NVG/1.0"
     sys_version = ""
 
@@ -936,7 +937,9 @@ def run_out(args) -> None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(args.tls_cert, args.tls_key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        # The handshake runs in each client's own thread (its first read), under the handler's timeout: here it would run in the accept loop,
+        # and one silent client would stop the feed for everyone.
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
         scheme = "https"
 
     # No retry here previously — a transient Zenoh hiccup (router restart,
