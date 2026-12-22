@@ -2,17 +2,8 @@
 
 ## Add a protocol
 
-No engine change is needed.
-
-1. Write `transformer/protocols/vendors/<vendor>/<name>.py` with `decode(data, origin)` that returns `[(record, hints)]`.
-   Put the encoder in the same file. A stream protocol also has `split_frames(buffer)`. No sockets, Zenoh, environment or paths.
-2. Write `<name>.route.json` beside it: input, protocol, output key, stages, message class.
-   Copy [`ffi.route.json`](../transformer/protocols/vendors/nffi/ffi.route.json).
-3. To recognise the format on a key you do not control, add `sniff(data, key, route)`.
-4. Add a vector in `transformer/tests/vectors/<route>/`. A test fails for a route without one.
-5. Run `c2/run-c2.sh translator <name>`.
-
-A protocol emits only what its source sends. Beams, keepalives and marker lifetime belong in the layer.
+The protocols are in the [transformer](https://github.com/lk-risb/transformer) repository. Its [README](../transformer/README.md) says how to add one.
+To try it here first, write it in `transformer/protocols/vendors/<vendor>/` and run `c2/run-c2.sh translator <name>`.
 
 ## Change the look or the data
 

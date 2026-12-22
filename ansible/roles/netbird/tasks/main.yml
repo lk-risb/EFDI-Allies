@@ -1,7 +1,7 @@
 - name: The NetBird management URL is set
   ansible.builtin.assert:
     that: (netbird_management_url | default('')) | length > 0
-    fail_msg: "netbird_management_url is empty: set it in inventory/group_vars/allies/main.yml"
+    fail_msg: "netbird_management_url is empty: set it in inventory/group_vars/c2_hosts/main.yml"
 
 - name: NetBird signing key
   become: true

@@ -1,0 +1,53 @@
+// Central router for sensor sites. A sensor router may only send, and only under its own name: a stolen one can neither read your picture nor
+// speak for another. Add a rule, a subject and a policy for each sensor router.
+// Change: aa/org-a (you), sensor1 and sensor2, the certificate names.
+{
+  mode: "router",
+  listen: { endpoints: ["tls/0.0.0.0:7447"] },
+  scouting: { multicast: { enabled: false }, gossip: { enabled: false } },
+  transport: {
+    link: {
+      tls: {
+        root_ca_certificate: "/etc/zenoh/tls/own-ca.pem",
+        listen_certificate: "/etc/zenoh/tls/router.pem",
+        listen_private_key: "/etc/zenoh/tls/router-key.pem",
+        enable_mtls: true,
+        close_link_on_expiration: true,
+      },
+    },
+  },
+  access_control: {
+    enabled: true,
+    default_permission: "deny",
+    rules: [
+      // Up: the sensor's own keys.
+      { id: "sensor1-sends", permission: "allow", flows: ["ingress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["aa/org-a/sensor1/**"] },
+      { id: "sensor1-is-asked", permission: "allow", flows: ["egress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["aa/org-a/sensor1/**"] },
+      { id: "sensor2-sends", permission: "allow", flows: ["ingress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["aa/org-a/sensor2/**"] },
+      { id: "sensor2-is-asked", permission: "allow", flows: ["egress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["aa/org-a/sensor2/**"] },
+      // Down: one command key for each. Leave these out if you send no commands. The sensor must still check who signed a command.
+      { id: "sensor1-listens", permission: "allow", flows: ["ingress"], messages: ["declare_subscriber"], key_exprs: ["aa/org-a/sensor1/ctl/cmd"] },
+      { id: "sensor1-command", permission: "allow", flows: ["egress"], messages: ["put"], key_exprs: ["aa/org-a/sensor1/ctl/cmd"] },
+      { id: "sensor2-listens", permission: "allow", flows: ["ingress"], messages: ["declare_subscriber"], key_exprs: ["aa/org-a/sensor2/ctl/cmd"] },
+      { id: "sensor2-command", permission: "allow", flows: ["egress"], messages: ["put"], key_exprs: ["aa/org-a/sensor2/ctl/cmd"] },
+      // Hosts that use the data (C2 bridges, translators): everything under your root.
+      {
+        id: "hosts",
+        permission: "allow",
+        flows: ["ingress", "egress"],
+        messages: ["put", "delete", "reply", "query", "declare_subscriber", "declare_queryable", "liveliness_token", "declare_liveliness_subscriber", "liveliness_query"],
+        key_exprs: ["aa/org-a/**"],
+      },
+    ],
+    subjects: [
+      { id: "sensor1", cert_common_names: ["sensor1-edge"], link_protocols: ["tls"] },
+      { id: "sensor2", cert_common_names: ["sensor2-edge"], link_protocols: ["tls"] },
+      { id: "hosts", cert_common_names: ["c2-host1"], link_protocols: ["tls"] },
+    ],
+    policies: [
+      { subjects: ["sensor1"], rules: ["sensor1-sends", "sensor1-is-asked", "sensor1-listens", "sensor1-command"] },
+      { subjects: ["sensor2"], rules: ["sensor2-sends", "sensor2-is-asked", "sensor2-listens", "sensor2-command"] },
+      { subjects: ["hosts"], rules: ["hosts"] },
+    ],
+  },
+}

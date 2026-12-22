@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   compile-check:
-    name: Compile-check translators & protobuf contracts
+    name: Compile check and tests of c2/
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -21,64 +21,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Compile bridge, layer, and protocol modules
+      - name: Compile the C2 modules
+        run: python3 -m compileall -q c2
+      - name: Tests (the transformer is tested in its own repository)
         run: |
-          python3 -m compileall -q transformer c2
-      - name: Tests (the transformer, then the C2 part)
-        run: |
-          pip install -q pytest defusedxml protobuf grpcio-tools eclipse-zenoh
-          python3 -m pytest transformer/tests -q
+          pip install -q -r requirements-test.txt
           python3 -m pytest c2/tests -q
-      - name: Compile all Protobuf contracts
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler
-          VENDOR_ROOT="transformer/protocols/vendors/sapient"
-          # every route names its message class (module:Class): the matching .proto must exist
-          python3 - <<'PY'
-          import glob, json, os, sys
-
-          def messages(node):
-              if isinstance(node, dict):
-                  for key, value in node.items():
-                      if key == "message" and isinstance(value, str) and value:
-                          yield value
-                      else:
-                          yield from messages(value)
-              elif isinstance(node, list):
-                  for value in node:
-                      yield from messages(value)
-
-          missing = set()
-          for route_file in glob.glob("transformer/protocols/vendors/*/*.route.json"):
-              with open(route_file, encoding="utf-8") as handle:
-                  for message in messages(json.load(handle)):
-                      module = message.split(":")[0].rsplit(".", 1)[-1].removesuffix("_pb2")
-                      schema = "transformer/protocols/vendors/random/proto/{}.proto".format(module)
-                      if not os.path.exists(schema):
-                          missing.add("{} (from {})".format(schema, route_file))
-          if missing:
-              sys.exit("Missing matching schema:\n" + "\n".join(sorted(missing)))
-          PY
-          mapfile -t schemas < <(
-            find transformer/protocols -type f -name '*.proto' \
-              -not -path "$VENDOR_ROOT/sapient_msg/*" -print | sed 's|^transformer/||' | sort
-          )
-          test "${#schemas[@]}" -gt 0
-          protoc -I transformer \
-            --descriptor_set_out=/tmp/efdi-allies-protocols.pb \
-            --include_imports \
-            "${schemas[@]}"
-          # The vendored BSI Flex 335 schema is its own include root (its files
-          # import each other as "sapient_msg/bsi_flex_335_v2_0/<f>", which only
-          # resolves relative to VENDOR_ROOT) — compiled in a separate
-          # invocation to avoid the same physical file resolving under two
-          # different logical import paths at once ("already defined").
-          mapfile -t vendor_schemas < <(
-            find "$VENDOR_ROOT/sapient_msg" -type f -name '*.proto' -print | sort |
-              sed "s|^$VENDOR_ROOT/||"
-          )
-          protoc -I "$VENDOR_ROOT" \
-            --descriptor_set_out=/tmp/efdi-allies-vendor-protocols.pb \
-            --include_imports \
-            "${vendor_schemas[@]}"

@@ -1,13 +1,14 @@
 # EFDI-Allies
 
-Protocol translators and TAK/SitaWare bridges over a [Zenoh](https://zenoh.io/) router that you run.
+Building blocks from a running EFDI setup, for partners who run their own: TAK, SitaWare and NFFI/FFI bridges with track fusion, access rules and an install playbook. Take what you need. The bridges work over a [Zenoh](https://zenoh.io/) router that you run. The protocol decoders come from the [transformer](https://github.com/lk-risb/transformer) repository.
 
 | Folder | Content |
 |---|---|
-| [`transformer/`](https://github.com/lk-risb/transformer) | git submodule: one module per protocol (ASTERIX, SAPIENT, STANAG, NFFI, CoT, NVG and more) and the engine that does the I/O |
 | [`c2/`](c2/README.md) | TAK, SitaWare and NFFI/FFI bridges, track fusion, `run-c2.sh` |
-| [`ansible/`](ansible/README.md) | install on Debian hosts, run as systemd services |
-| [`docs/`](docs/README.md) | connect a C2, adapt the code, protocol references, JSON schemas |
+| [`examples/zenoh-acl/`](examples/zenoh-acl/README.md) | Zenoh router access rules: exchange with a partner, send-only sensor sites |
+| [`ansible/`](ansible/README.md) | example playbook: the bridges on Debian machines, as systemd services |
+| [`docs/`](docs/README.md) | connect a C2, adapt the code, JSON schemas |
+| `transformer/` | link (git submodule) to the [transformer](https://github.com/lk-risb/transformer): protocols, engine, marker appearance |
 | `scripts/` | `setup.sh` (install) |
 
 ## Install
@@ -38,7 +39,6 @@ Raw CAT-48 and CAT-20 radar tracks also need [fusion](c2/README.md#fusion). With
 
 ```
 pip install -r requirements-test.txt
-python3 -m pytest transformer/tests
 python3 -m pytest c2/tests
 ```
 

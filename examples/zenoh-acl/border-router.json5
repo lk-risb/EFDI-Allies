@@ -1,0 +1,59 @@
+// Border router: exchanges tracks with ONE partner and nothing else. Run one of these for each partner.
+// Change: aa/org-a (you), bb/org-b (the partner), the certificate names, the two interfaces, the addresses.
+//
+//   your network --(eth0, your CA)-- [this router] --(wg0, the partner's CA)-- the partner's router
+{
+  mode: "router",
+  listen: {
+    endpoints: [
+      // One CA for each side. Zenoh compares only the name in a certificate, so with both CAs in one file the partner's CA could issue your names.
+      "tls/0.0.0.0:7447#root_ca_certificate_file=/etc/zenoh/tls/partner-ca.pem",      // the partner, through the tunnel
+      "tls/0.0.0.0:7448#root_ca_certificate_file=/etc/zenoh/tls/own-ca.pem",          // your own routers and hosts
+    ],
+  },
+  scouting: { multicast: { enabled: false }, gossip: { enabled: false } },
+  transport: {
+    link: {
+      tls: {
+        root_ca_certificate: "/etc/zenoh/tls/own-ca.pem",
+        listen_certificate: "/etc/zenoh/tls/router.pem",
+        listen_private_key: "/etc/zenoh/tls/router-key.pem",
+        enable_mtls: true,
+        close_link_on_expiration: true,
+      },
+    },
+  },
+  access_control: {
+    enabled: true,
+    default_permission: "deny",
+    rules: [
+      // What the partner sends: only under its own name. "write" carries data, "read" asks for it, in the other direction.
+      { id: "partner-writes", permission: "allow", flows: ["ingress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["from/bb/org-b/**"] },
+      { id: "partner-is-asked", permission: "allow", flows: ["egress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["from/bb/org-b/**"] },
+      { id: "own-receives", permission: "allow", flows: ["egress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["from/bb/org-b/**"] },
+      { id: "own-asks", permission: "allow", flows: ["ingress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["from/bb/org-b/**"] },
+      // What you send: only what you publish under from/aa/org-a/. Your other keys never reach this router's other side.
+      { id: "own-writes", permission: "allow", flows: ["ingress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["from/aa/org-a/**"] },
+      { id: "own-is-asked", permission: "allow", flows: ["egress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["from/aa/org-a/**"] },
+      { id: "partner-receives", permission: "allow", flows: ["egress"], messages: ["put", "delete", "liveliness_token", "declare_queryable", "reply"], key_exprs: ["from/aa/org-a/**"] },
+      { id: "partner-asks", permission: "allow", flows: ["ingress"], messages: ["declare_subscriber", "query", "declare_liveliness_subscriber", "liveliness_query"], key_exprs: ["from/aa/org-a/**"] },
+      // Never, in any direction: a deny wins over every allow. raw/ can hold a radar's position, ctl/ carries commands.
+      {
+        id: "never",
+        permission: "deny",
+        flows: ["ingress", "egress"],
+        messages: ["put", "delete", "reply", "query", "declare_subscriber", "declare_queryable", "liveliness_token", "declare_liveliness_subscriber", "liveliness_query"],
+        key_exprs: ["**/raw/**", "**/ctl/**"],
+      },
+    ],
+    subjects: [
+      // The interface belongs to the rule: without it, a certificate with one of your names from the partner's CA would count as yours.
+      { id: "partner", cert_common_names: ["partner-router1"], interfaces: ["wg0"], link_protocols: ["tls"] },
+      { id: "own", cert_common_names: ["own-router1"], interfaces: ["eth0"], link_protocols: ["tls"] },
+    ],
+    policies: [
+      { subjects: ["partner"], rules: ["partner-writes", "partner-is-asked", "partner-receives", "partner-asks", "never"] },
+      { subjects: ["own"], rules: ["own-writes", "own-is-asked", "own-receives", "own-asks", "never"] },
+    ],
+  },
+}

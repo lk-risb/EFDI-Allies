@@ -1,0 +1,15 @@
+# An example to adapt: sets up your own Debian machines that run the C2 bridges (the group c2_hosts in your inventory): system, optional NetBird, the code and its virtualenv, one systemd service per bridge you choose.
+# Idempotent: running it again changes nothing that is already right.
+#   ansible-playbook playbooks/c2-host.yml --ask-vault-pass          all hosts
+#   ansible-playbook playbooks/c2-host.yml --limit c2-host-1          one host
+#   ansible-playbook playbooks/c2-host.yml --check --diff             what it would change
+- name: Set up the C2 bridge hosts
+  hosts: c2_hosts
+  serial: "{{ allies_batch | default(10) }}"
+  max_fail_percentage: 20
+  roles:
+    - allies_base
+    - role: netbird
+      when: use_netbird | bool
+    - allies_app
+    - allies_verify

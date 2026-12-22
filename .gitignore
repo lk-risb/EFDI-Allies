@@ -53,6 +53,6 @@ generated/
 
 # Ansible: real inventory and plain secrets never go in git
 ansible/inventory/hosts.yml
-ansible/inventory/group_vars/allies/vault.yml
+ansible/inventory/group_vars/c2_hosts/vault.yml
 ansible/.vault-pass
 state/

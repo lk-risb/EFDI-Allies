@@ -1,7 +1,7 @@
-- name: The repository URL is set (group_vars/allies/main.yml)
+- name: The repository URL is set (group_vars/c2_hosts/main.yml)
   ansible.builtin.assert:
     that: allies_repo_url | length > 0
-    fail_msg: "allies_repo_url is empty: set it in inventory/group_vars/allies/main.yml"
+    fail_msg: "allies_repo_url is empty: set it in inventory/group_vars/c2_hosts/main.yml"
 
 - name: Check out EFDI-Allies
   ansible.builtin.git:
