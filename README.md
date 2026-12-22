@@ -44,4 +44,4 @@ python3 -m pytest c2/tests
 
 ## License
 
-Apache-2.0, see [`LICENSE`](LICENSE). Third-party files keep their own licenses, see [`NOTICE`](NOTICE).
+EUPL-1.2, see [`LICENSE`](LICENSE). Third-party files keep their own licenses, see [`NOTICE`](NOTICE).
