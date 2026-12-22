@@ -14,6 +14,9 @@ A record starts with a presence bitmap (FSPEC); the category's UAP gives the ite
 
 The `.ast` files are a third-party re-encoding of the EUROCONTROL documents, not the documents themselves.
 
+Categories without an `.ast` file are written from the EUROCONTROL document itself; each says in its own file (`cat<N>.py`) how it reads a place where the
+document contradicts itself. Not public, so not here: 128, 130, the NATO ACCS categories 155 to 203, 241 to 243, 245, 246 and 248 to 252, 254, 255.
+
 ## Confidence
 
 All categories: specification file. Only CAT-034 and CAT-048 are checked against real traffic. Treat every other category as untested on a live feed,
@@ -39,16 +42,27 @@ and check that your sensor uses the same edition.
 | 023 | 1.3 | [`cat-1.3.ast`](cat023/cat-1.3.ast) |  |
 | 025 | 1.6 | [`cat-1.6.ast`](cat025/cat-1.6.ast) |  |
 | 032 | 1.2 | [`cat-1.2.ast`](cat032/cat-1.2.ast) |  |
+| 033 | 1.1 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat033-us-department-transportation-federal-aviation-administration-specification-0) | US FAA ADS-B reports. |
 | 034 | 1.29 | [`cat-1.29.ast`](cat034/cat-1.29.ast) | Real traffic. Gives the radar position and rotation. |
 | 048 | 1.32 | [`cat-1.32.ast`](cat048/cat-1.32.ast) | Real traffic. Needs the radar position for latitude and longitude. |
+| 061 | 1.2 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat061-eurocontrol-specification-surveillance-data-exchange-part-11) | Items 090 and 110 are listed in the document but not defined. |
 | 062 | 1.21 | [`cat-1.21.ast`](cat062/cat-1.21.ast) |  |
 | 063 | 1.7 | [`cat-1.7.ast`](cat063/cat-1.7.ast) |  |
 | 065 | 1.6 | [`cat-1.6.ast`](cat065/cat-1.6.ast) |  |
 | 129 | 1.2 | [EUROCONTROL-SPEC-0149-29](https://www.eurocontrol.int/publication/cat129-eurocontrol-specification-surveillance-data-exchange-asterix-part-29-category) | Drone identification. No `.ast` file exists; written from the document. I129/120 is one octet, as in the UAP; the special purpose field is skipped. |
 | 150 | 3.0 | [`cat-3.0.ast`](cat150/cat-3.0.ast) | I150/151 is not in the UAP of this edition, so it is not read. |
+| 151 | 3.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cats-150-151-152-and-153-user-interface-definition-maastricht-data-processing-and) | Same document as 150, 152 and 153. |
+| 152 | 3.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cats-150-151-152-and-153-user-interface-definition-maastricht-data-processing-and) |  |
+| 153 | 3.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cats-150-151-152-and-153-user-interface-definition-maastricht-data-processing-and) | The content has no published layout: kept as hex. |
+| 204 | 1.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat204-asterix-specification) | Recognised Air Picture. Decides the side drawn on the maps. |
 | 205 | 1.0 | [`cat-1.0.ast`](cat205/cat-1.0.ast) |  |
+| 237 | 1.2 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat237-eurocontrol-specification-surveillance-data-exchange-asterix-part-32-category) | NOTAM, SNOWTAM, ASHTAM, BIRDTAM, METAR. |
+| 238 | 1.1 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat238-eurocontrol-specification-surveillance-data-exchange-asterix-part-27-category) |  |
+| 239 | 1.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat239-eurocontrol-specification-surveillance-data-exchange-asterix-part-26-category) |  |
 | 240 | 1.3 | [`cat-1.3.ast`](cat240/cat-1.3.ast) | Video cells stay raw hex: ASTERIX does not define their content. |
+| 244 | 0.5 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat244-asterix-category-244-sass-c-document-application-asterix-smart-sdg) | Working draft. Always marked simulated. |
 | 247 | 1.3 | [`cat-1.3.ast`](cat247/cat-1.3.ast) |  |
+| 253 | 12.0 | [EUROCONTROL](https://www.eurocontrol.int/publication/cat253-asterix-category-253-specification) | Four item orders, and the data do not say which: only the standard one (section 2.2) is read. |
 
 ## Facts the code does not make obvious
 

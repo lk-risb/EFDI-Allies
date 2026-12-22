@@ -11,13 +11,13 @@ One page per protocol: what it is, what the code was written from, how far to tr
 
 | Page | Code | Confidence |
 |---|---|---|
-| [ASTERIX](asterix-specs/ASTERIX.md) | `asterix/cat.py` | specification file; CAT-034 and CAT-048 also real traffic |
+| [ASTERIX](asterix-specs/ASTERIX.md) | `asterix/cat.py`, `asterix/cat<N>.py` | specification file; CAT-034 and CAT-048 also real traffic |
 | [AARTOS](aartos/AARTOS.md) | `aartos/aartos_json.py` | real traffic; not every field checked |
 | [SAPIENT](sapient/SAPIENT.md) | `sapient/flex335.py` | specification file |
 | [STANAG](stanag/STANAG.md) | `stanag/stanag.py` | 4607, 4609: open implementation; 4586, 5516: best effort |
 | [NFFI and FFI](nffi/NFFI.md) | `nffi/nffi.py`, `nffi/ffi.py` | specification file (NFFI); real traffic (NFFI 1.3, FFI) |
 | [TAK and CoT](tak/TAK.md) | `tak/cot.py`, TAK layer | open implementation; some real clients |
-| [SitaWare and NVG](sitaware/SITAWARE.md) | `sitaware/nvg.py`, SitaWare layer | best effort; real server for transport |
+| [SitaWare and NVG](sitaware/SITAWARE.md) | `sitaware/nvg.py`, SitaWare layer | specification file; real server for transport |
 | [Symbology](symbology/SYMBOLOGY.md) | TAK and SitaWare layers | best effort |
 | [MIP, STANAG 4778](mip/MIP.md) | none (classification words only) | best effort |
 

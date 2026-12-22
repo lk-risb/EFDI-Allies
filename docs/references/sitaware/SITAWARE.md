@@ -8,7 +8,7 @@ and `nvg.py` reads NVG exports from SitaWare. For force tracks use [NFFI or FFI]
 | Source | Version | Licence |
 |---|---|---|
 | NVG namespace `https://tide.act.nato.int/schemas/2012/10/nvg` | 2.0.2 | NATO; schema registry needs access |
-| NVG XSD (not in this repository) | 1.5 and 2.0 | not redistributable |
+| NVG 2.0 schema: [NCI-Agency/anet](https://github.com/NCI-Agency/anet), `src/main/resources/nato/common/nvg20` (not copied here) | 2.0 | MIT |
 | [spatialillusions/nvg](https://github.com/spatialillusions/nvg): sample document | current | see project |
 | [Luciad NVG 2.0 API reference](https://dev.luciad.com): element and attribute names | online | vendor documentation |
 
@@ -16,7 +16,7 @@ and `nvg.py` reads NVG exports from SitaWare. For force tracks use [NFFI or FFI]
 
 | Part | Confidence |
 |---|---|
-| element and attribute names | best effort. `c2/tests/test_sitaware_hq_nvg_feed.py` (`tests/` in EFDI-Gateway) validates against the 2.0 schema when `NVG_XSD` names your copy |
+| element and attribute names | specification file: `transformer/tests/test_direct_c2.py` validates every kind of item against the schema when `NVG_XSD` names your copy of `nvg.2.0.xsd` |
 | feed pull, login, polling | real traffic (HQ 6.22) |
 | how HQ draws each symbol | not all checked |
 
