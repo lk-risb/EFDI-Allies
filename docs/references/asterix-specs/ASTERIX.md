@@ -44,6 +44,7 @@ and check that your sensor uses the same edition.
 | 062 | 1.21 | [`cat-1.21.ast`](cat062/cat-1.21.ast) |  |
 | 063 | 1.7 | [`cat-1.7.ast`](cat063/cat-1.7.ast) |  |
 | 065 | 1.6 | [`cat-1.6.ast`](cat065/cat-1.6.ast) |  |
+| 129 | 1.2 | [EUROCONTROL-SPEC-0149-29](https://www.eurocontrol.int/publication/cat129-eurocontrol-specification-surveillance-data-exchange-asterix-part-29-category) | Drone identification. No `.ast` file exists; written from the document. I129/120 is one octet, as in the UAP; the special purpose field is skipped. |
 | 150 | 3.0 | [`cat-3.0.ast`](cat150/cat-3.0.ast) | I150/151 is not in the UAP of this edition, so it is not read. |
 | 205 | 1.0 | [`cat-1.0.ast`](cat205/cat-1.0.ast) |  |
 | 240 | 1.3 | [`cat-1.3.ast`](cat240/cat-1.3.ast) | Video cells stay raw hex: ASTERIX does not define their content. |
