@@ -7,7 +7,7 @@ SitaWare -> EFDI is sitaware_nvg_bridge.py (NVG export URLs) and the nffi/ffi br
 What a symbol code says of side and dimension: transformer/protocols/vendors/sitaware/nvg.py.
 
 NFFI and FFI with SitaWare (the generic nffi/ffi bridges and layers know nothing of SitaWare; what is specific to it is here)
-Checked against a live SitaWare Headquarters 6.21 (docs/references/nffi/NFFI.md):
+Checked against a live SitaWare Headquarters 6.21 (transformer/docs/references/nffi/NFFI.md):
   Reading its force tracks: a SitaWare "NFFI and FFI Manager" IP1 Classic Server (Coalition Gateway, Servers) listens on the port its form
   asks for and writes its source layer as NFFI or FFI (its Payload Message setting), but only to a host that has a CONTRACT on the server
   (the "No contracts" link, Create New: this machine's host name, a snapshot and a delta interval); a host without a contract is accepted

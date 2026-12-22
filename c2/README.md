@@ -77,4 +77,4 @@ TAK users reach SitaWare only as NFFI or FFI, not in the NVG feed. Run one of th
 | `FFI_LAYER_SYMBOL_STANDARD` | `APP-6(B)` |
 | `TAK_INGEST_REPUBLISH_S` | `30`, repeat of a user's last position |
 
-Server setup and wire format: [NFFI](../docs/references/nffi/NFFI.md).
+Server setup and wire format: [NFFI](../transformer/docs/references/nffi/NFFI.md).

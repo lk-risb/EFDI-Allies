@@ -7,7 +7,7 @@ carry the numeric APP-6(D) dismounted individual where the NFFI unitSymbol takes
 route stays as it is; run one of the two against a client, not both. Tried on a live SitaWare 6.21: its IP1 Client takes the FFI messages
 and draws the letter symbol (APP-6(B)) as it does from NFFI; with APP-6(D) it accepted them but drew a plain frame, no person icon.
 
-The message structure is copied from what a live SitaWare 6.21 IP1 Classic Server writes as FFI (docs/references/nffi/NFFI.md): the
+The message structure is copied from what a live SitaWare 6.21 IP1 Classic Server writes as FFI (transformer/docs/references/nffi/NFFI.md): the
 namespace urn:nato:mtf:app-11(d):1:ffi, MessageIdentifier, GeodeticDatum WGE, one TrackInformation per message with TrackSource, the
 security label, TrackPositionalData (time, position in degrees and minutes) and TrackIdentificationData (UnitSymbol, SymbolStandard,
 UnitShortName), each behind the 16-byte header with the first byte 0x14 (0x04 on NFFI). The IP1 Client form has no payload setting: the

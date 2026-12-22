@@ -19,7 +19,7 @@ made, GPS or typed in by hand, does not matter, only a position of exactly 0,0 i
   unitShortName the callsign;  operStatusData/remarks  "<team> <role>"
 The feed carries live positions of the TAK users and has no login or encryption. Connecting out opens no port here; a listening port
 should be bound to the VPN address only, with the receiver in NFFI_LAYER_ALLOW.
-The framing (header byte 0x04, time, length) is the one NFFI IP1 servers write (docs/references/nffi/NFFI.md). Another receiver may want
+The framing (header byte 0x04, time, length) is the one NFFI IP1 servers write (transformer/docs/references/nffi/NFFI.md). Another receiver may want
 another version or framing: NFFI_LAYER_VERSION=1.4 and NFFI_LAYER_FRAMING.
 
 Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the layer does not start without one):
@@ -104,7 +104,7 @@ def dimension_of(track: dict) -> str:
 def unit_symbol(track: dict) -> str:
     """A 15-character APP-6 SIDC without wildcards (the schema allows [A-Z0-9-]): friendly ground unit, Team/Crew, function of the role.
     The field cannot hold the numeric APP-6D "dismounted individual" symbol, so a user with no role is infantry, the letter-code
-    counterpart of the APP-6D infantry individual (see docs/references/symbology/SYMBOLOGY.md). In the air or at sea: the plain friendly track of that
+    counterpart of the APP-6D infantry individual (see transformer/docs/references/symbology/SYMBOLOGY.md). In the air or at sea: the plain friendly track of that
     dimension, which has no echelon."""
     dimension = dimension_of(track)
     if dimension != "G":

@@ -50,5 +50,5 @@ This applies to CAT-001, 007, 010, 011, 015, 018 and 048. AARTOS sensor sites ar
 
 ## Files shared with EFDI-Gateway
 
-Some files are byte for byte the same as in EFDI-Gateway (listed in its `tools/shared-files.txt`, plus all of `transformer/`).
+Some files are byte for byte the same as in EFDI-Gateway (listed in its `tools/shared-files.txt`). `transformer/` is a git submodule, used by both.
 To take updates later, keep your changes in your own hook, route or module.

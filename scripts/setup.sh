@@ -4,6 +4,10 @@
 # Afterwards: cp c2/c2.env.example c2/c2.env, edit it, then c2/run-c2.sh translator (or tak-out, sitaware-out, ...).
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"; cd "$here"
+# transformer/ is a git submodule: this fetches the version that belongs to this checkout. Run it again after a `git pull`.
+# What an older version, with the plain folder, left there is moved out of the way.
+[[ -e transformer/.git || ! -d transformer ]] || rmdir transformer 2>/dev/null || mv transformer "transformer.old-$(date +%s)"
+git submodule update --init
 [[ -d .venv ]] || python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt grpcio-tools==1.82.1
 # The transformer's protobuf bindings (transformer/generated/, not committed), the same way its tests build them.

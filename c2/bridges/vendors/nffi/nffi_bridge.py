@@ -10,7 +10,7 @@ two can run side by side against two servers. Which format a document is, is rea
 ============================================================================
 WHAT IT CONNECTS TO
 ============================================================================
-Any NFFI or FFI server that writes documents on a TCP port: each document behind a 16-byte header (see docs/references/nffi/NFFI.md; the
+Any NFFI or FFI server that writes documents on a TCP port: each document behind a 16-byte header (see transformer/docs/references/nffi/NFFI.md; the
 first byte is the message type, 0x04 NFFI or 0x14 FFI, then 3 zero bytes, the time in epoch seconds (4 bytes, big-endian), 4 zero bytes,
 `01 00`, and the document length (2 bytes, big-endian)). A stream with no header (bare XML documents back to back) is also understood,
 by the closing tag of the root element. Some servers answer only a host they have a contract for; what a particular C2 system needs

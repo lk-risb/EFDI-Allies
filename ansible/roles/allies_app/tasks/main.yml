@@ -9,14 +9,20 @@
     dest: "{{ allies_repo_dir }}"
     version: "{{ allies_repo_version }}"
     update: true
+    recursive: false          # setup.sh fetches transformer/
+  register: allies_checkout
 
-- name: One-time setup (virtualenv and the protobuf bindings; safe to run again)
+- name: Look for the protobuf bindings
+  ansible.builtin.stat:
+    path: "{{ allies_repo_dir }}/transformer/generated/sapient_msg"
+  register: allies_bindings
+
+- name: The program, the virtualenv and the protobuf bindings (after every change of version; safe to run again)
   ansible.builtin.command:
     argv: ["{{ allies_repo_dir }}/scripts/setup.sh"]
     chdir: "{{ allies_repo_dir }}"
-    creates: "{{ allies_repo_dir }}/transformer/generated/sapient_msg"
-  register: allies_setup
-  changed_when: allies_setup.rc == 0 and allies_setup.stdout | length > 0
+  when: allies_checkout is changed or not allies_bindings.stat.exists
+  changed_when: true
 
 - name: Your settings file, copied from your workstation (never in git)
   ansible.builtin.copy:
