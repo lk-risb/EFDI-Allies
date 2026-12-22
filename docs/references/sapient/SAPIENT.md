@@ -1,42 +1,21 @@
-# SAPIENT / BSI Flex 335 sources
+# SAPIENT (BSI Flex 335)
 
-`../../protocols/vendors/sapient/flex335.py` implements both decode and
-encode for all 9 SAPIENT message types (registration, status report,
-detection report, task, task ack, alert, alert ack, error, associated
-file), against the wire schema vendored at
-`protocols/vendors/sapient/sapient_msg/bsi_flex_335_v2_0/*.proto`.
+Protobuf messages between sensor or effector nodes and a fusion node. The code decodes nine message types and encodes detection reports and registration acknowledgements.
 
-## Source
+## Sources
 
-The vendored `.proto` files carry `option java_package =
-"uk.gov.dstl.sapientmsg.bsiflex335v2"` throughout, identifying them as the
-UK Ministry of Defence's Defence Science and Technology Laboratory (Dstl)
-official protobuf schema for BSI Flex 335 (the SAPIENT interface standard).
-This is the authoritative machine-readable schema — not a third-party
-transcription — vendored directly into this repository at
-`../../protocols/vendors/sapient/sapient_msg`.
+| Source | Version | Licence |
+|---|---|---|
+| [dstl/SAPIENT-Proto-Files](https://github.com/dstl/SAPIENT-Proto-Files), copied to [`sapient_msg/`](../../../transformer/protocols/vendors/sapient/sapient_msg/) | BSI Flex 335 v2.0 | Apache-2.0 |
 
-## Trust: high
+Do not edit the copied `.proto` files. Copy them again from the source.
 
-`flex335.py`'s encode/decode logic is driven directly by protobuf's own
-generated bindings against this vendored schema — wire-format correctness
-(field tags, types, required/optional handling) is enforced by the
-protobuf library itself, not hand-parsed bit arithmetic. This removes the
-main risk category that applies to the ASTERIX work (see
-`../asterix-specs/ASTERIX.md`): there is no "did I read the bit layout off
-a spec correctly" step, because the schema **is** the wire format.
+## Confidence
 
-The residual risk is narrower: does our internal track/detection JSON map
-onto the *correct* proto field for a given concept (e.g. is a bearing value
-written into the field SAPIENT expects it in)? That mapping was implemented
-and reviewed field-by-field against the vendored `.proto` comments in the
-parent EFDI project (full decode of all 9 message types, full encode of all
-9 message types), but has not been checked against a real SAPIENT-conformant
-third-party sensor or ICD test vectors.
+Specification file: the decoder is a hand-written protobuf reader that follows the `.proto` field numbers. Encoding uses the generated classes
+(the acknowledgement is encoded by hand). It is not tested with a third-party SAPIENT sensor.
 
-## What hasn't been verified
+## Facts the code does not make obvious
 
-No real SAPIENT-conformant sensor traffic has been received to date. As
-with the unverified ASTERIX categories, treat `flex335.py` as structurally
-correct against the vendored schema, not yet proven against a live SAPIENT
-feed.
+- ENU velocity has no unit in the detection message. The unit comes from the node's registration, so the decoder needs the registration first.
+- A node id is a label, not a credential. Control who may publish on your router.

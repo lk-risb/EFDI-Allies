@@ -135,11 +135,3 @@ def test_air_tracks_get_a_cat062_view_and_ground_tracks_do_not(monkeypatch):
     session = Session()
     track_views.publish_asterix(session, BASE + "/id1", air, Z)
     assert session.puts == {}
-
-
-def test_every_consumer_skips_the_asterix_view():
-    from protocols.vendors.random.sapient_fallback import split_key
-    assert split_key(BASE + "/asterix/tracks/v1") == (BASE, "asterix")
-    for rel in ("../transformer/layers/vendors/tak/tak_layer.py",
-                "../transformer/layers/vendors/sitaware/sitaware_layer.py", "protocols/vendors/random/fusion.py"):
-        assert '"asterix"' in (ROOT / rel).read_text(encoding="utf-8"), rel

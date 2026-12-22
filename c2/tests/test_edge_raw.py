@@ -101,7 +101,7 @@ def test_rate_limit_allows_a_burst_then_refills():
 
 
 def test_roots_are_literal_topic_prefixes_only():
-    assert edge_raw.parse_roots("LTU/SP/SP-RUTC50-EDGE, other-edge/") == ["LTU/SP/SP-RUTC50-EDGE", "other-edge"]
+    assert edge_raw.parse_roots("XX/UNIT/SITE-A-EDGE, other-edge/") == ["XX/UNIT/SITE-A-EDGE", "other-edge"]
     assert edge_raw.parse_roots("") == []
     for bad in ("**", "a/*", "a b", "../x", "/"):
         if bad == "/":

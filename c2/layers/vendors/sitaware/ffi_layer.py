@@ -70,11 +70,11 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
     uid = nffi._clean(track.get("uid"), r"A-Za-z0-9.,:*\-", 60)
     if not uid:
         return None
-    when = track.get("cot_time_epoch_s") or track.get("_ts") or now or time.time()
+    when = nffi.report_time(track, now)
     esc = lambda text: xml_escape(str(text))
     label = '<SecurityClassificationExtended>UNCLASSIFIED</SecurityClassificationExtended>'
     numeric = SYMBOL_STANDARD.upper().startswith("APP-6(D")
-    symbol = (ground_unit.tak_individual_sidc(track.get("cot_type"), track.get("tak_role")) if numeric else nffi.unit_symbol(track))
+    symbol = numeric_symbol(track) if numeric else nffi.unit_symbol(track)
     name = nffi._clean(track.get("callsign") or track.get("uid"), r"A-Za-z0-9.,:*\- ", 21).strip()
     body = (
         '<mtf:FriendlyForceInformation xmlns:mtf="urn:nato:mtf:app-11(d):1:ffi" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" mtfid="FFI">'
@@ -91,11 +91,17 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
         "<TrackPositionalData>{time}{location}</TrackPositionalData>"
         "<TrackIdentificationData><UnitSymbol>{symbol}</UnitSymbol><SymbolStandard>{standard}</SymbolStandard>{short}</TrackIdentificationData>"
         "</TrackInformation></mtf:FriendlyForceInformation>"
-    ).format(country=nffi.COUNTRY, published=_ffi_time(time.time()),
+    ).format(country=nffi.COUNTRY, published=_ffi_time(now or time.time()),
              label=label, uid=esc(uid), system=nffi.SYSTEM, subsystem=nffi.SUBSYSTEM, time="<Time>{}</Time>".format(_ffi_time(when)), location=_ffi_location(lat, lon),
              symbol=esc(symbol), standard=esc(SYMBOL_STANDARD), short="<UnitShortName>{}</UnitShortName>".format(esc(name)) if name else "")
     document = b'<?xml version="1.0" encoding="UTF-8"?>\n' + body.encode("utf-8") + b"\n"
     return nffi.ip1_header(0x14, len(document), when) + document
+
+
+def numeric_symbol(track: dict) -> str:
+    """APP-6(D): a dismounted individual on land, else the plain friendly symbol of the set for the air (01) or the sea surface (30)."""
+    symbol_set = {"A": "01", "S": "30"}.get(nffi.dimension_of(track))
+    return "1003{}{}".format(symbol_set, "0" * 14) if symbol_set else ground_unit.tak_individual_sidc(track.get("cot_type"), track.get("tak_role"))
 
 
 def main() -> None:

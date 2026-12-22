@@ -15,22 +15,17 @@ import threading
 import time
 from types import SimpleNamespace
 
+from protocols.vendors.random.track_views import strip_version, view_of
+
 GRACE_S = 2.0           # SAPIENT is published just before its JSON twin: wait this long for the twin before drawing from SAPIENT
 JSON_TTL_S = 60.0       # a JSON sample this recent means the object has a JSON source
 _MAX_SEEN = 20000
 
-_VIEWS = ("sapient", "proto", "raw", "asterix")
-
 
 def split_key(key: str) -> tuple[str, str]:
     """(object key, view) of a track key: …/{id}/sapient/tracks/v1 -> (…/{id}, "sapient"); a bare …/{id}/tracks/v1 is the JSON view."""
-    parts = key.split("/")
-    if len(parts) >= 2 and parts[-2] == "tracks" and parts[-1][:1] == "v" and parts[-1][1:].isdigit():
-        parts = parts[:-2]
-    view = "json"
-    if parts and parts[-1] in _VIEWS:
-        view = parts.pop()
-    return "/".join(parts), view
+    base, view = strip_version(key), view_of(key)
+    return (base.removesuffix("/" + view) if view != "json" else base), view
 
 
 class SapientFallback:

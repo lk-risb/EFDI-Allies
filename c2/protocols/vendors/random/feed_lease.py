@@ -88,7 +88,7 @@ def lease_prefix(root: str) -> str:
 
 
 def safe_target(target: str) -> str:
-    """A source root such as `lt/sp/sp-rutc50-edge` as one key chunk."""
+    """A source root such as `xx/unit/site-a-edge` as one key chunk."""
     return re.sub(r"[^A-Za-z0-9._-]", "-", target.strip("/"))[:120] or "none"
 
 
@@ -108,7 +108,7 @@ class FeedLease:
         self._listed: set[str] | None = None
         self._listed_at: float | None = None
 
-    def start(self) -> "FeedLease":
+    def start(self, listen: bool = True) -> "FeedLease":
         try:
             import zenoh
             live = self._session.liveliness()
@@ -125,13 +125,16 @@ class FeedLease:
                               self.kind, self.me.split("-", 1)[-1], sorted(listed)), flush=True)
         except Exception as exc:  # noqa: BLE001 - no lease means this gateway feeds, as before
             self._log("feed lease not available, feeding regardless: {}: {}".format(type(exc).__name__, exc), flush=True)
-        self._started = self._now()
+        if listen:
+            self._started = self._now()
         return self
 
     def retarget(self, target: str) -> None:
-        """The C2 instance turned out to have a better identity (its certificate): drop the old token and watch, and listen first again."""
+        """The C2 instance turned out to have a better identity (its certificate): drop the old token and watch, and take the new ones.
+        A gateway that has finished listening does not listen again: it is already sending, and what it kept back would be lost."""
         if target == self.target:
             return
+        listen = self._started is None or self._now() - self._started < SETTLE_S
         for handle in self._handles:
             try:
                 handle.undeclare()
@@ -145,8 +148,8 @@ class FeedLease:
         self._was = None
         if self._enabled:
             self._enabled = False
-            self.start()
-        else:
+            self.start(listen)
+        elif listen:
             self._started = self._now()
 
     def _keys(self, target: str) -> tuple[str, str]:

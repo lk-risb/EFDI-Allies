@@ -14,12 +14,12 @@ NEPTUN corroboration (non-cooperative radar tracks vs the NEPTUN feed in dangaus
   agrees in heading (60 deg, when both have one) and in speed class (drone-class
   tracks <= 220 m/s, missile/ballistic/kab >= 100 m/s, when the radar reports a
   speed) gets the remark "NEPTUN reports ... near here", when exactly one threat and one radar object fit. Both markers stay
-  (until 2026-12-22 the NEPTUN marker was hidden: a guess by position).
+  (before, the NEPTUN marker was hidden: a guess by position).
 
 Echo filter - Recognise our own tracks (sensors, alert zones, markers) when a partner sends them back.
 
   A participant on a federated fabric can ingest what this pod exports and publish it
-  again under its own ids. The soc-bx feed uses object ids such as
+  again under its own ids. One partner feed uses object ids such as
   "SENSOR:MAINLINE-DRONU-0478D5C6" for our sensor MAINLINE-DRONU-0478D5C6; a generic JSON
   feed uses a UUID but keeps our display name ("radar-30684") as the callsign. Decoded as
   normal tracks these get a uid unlike the original, so every such sensor shows twice. The
@@ -63,7 +63,6 @@ Strike side by place: a strike marker whose side was told only by where it lande
 
 Config (compose/.env):
   FUSION_MAX_AGE_S=60      Drop tracks older than this from the cache
-  FUSION_RADAR_PREF=1      Set 0 to prefer ADS-B position (e.g. for GPS accuracy)
   FUSION_NEPTUN_MIN_NM=1.0 Smallest radius for a radar<->NEPTUN match
   FUSION_NEPTUN_MAX_NM=5.0 Largest radius (caps NEPTUN's own uncertainty)
   FUSION_NEPTUN_UAV_MAX_MS=220     Fastest radar speed still accepted for a drone-class threat
@@ -93,7 +92,7 @@ from protocols.vendors.random.gateway import open_session, publish_collection, s
 from protocols.vendors.random import identity, region_geometry
 from translator.fusion.track_merge import TWIN_TTL_S, About, HeldBack, Settings, TrackMerge, _heading_diff
 from translator.checks import GhostFilter, TwinFilter  # noqa: F401  (fusion_checks takes them from here; one copy for the gateway and the partners)
-from protocols.vendors.random.track_views import about, add_version, semantic_topic, strip_version
+from protocols.vendors.random.track_views import about, add_version, semantic_topic, strip_version, view_of
 
 TOPIC_ROOT = topic_root()
 
@@ -147,9 +146,10 @@ class TwinSuppressions(HeldBack):
                 self._military[icao] = time.time() + self._ttl
 
     def is_civil_copy(self, track: dict, topic: str, now: float | None = None) -> bool:
-        """A civil track of an aircraft that another feed reports as military: not drawn, it would turn the marker civil."""
+        """A track of an aircraft that another feed reports as military, civil or saying nothing: not drawn, it would turn the marker civil (an unknown
+        aircraft with an address is drawn as one)."""
         icao = str(track.get("icao24") or "").lower()
-        if not icao or "/civ/aircraft" not in topic:
+        if not icao or not ("/civ/aircraft" in topic or ("/air/" in topic and "/unknown/" in topic)):
             return False
         now = time.time() if now is None else now
         with self._lock:
@@ -540,8 +540,7 @@ class TrackFuser:
         # so the other three are skipped here rather than left to fail json.loads.
         if not topic.endswith("/tracks/v1"):
             return
-        base = strip_version(topic)
-        if base.rsplit("/", 1)[-1] in {"sapient", "proto", "raw", "asterix"}:
+        if view_of(topic) != "json":
             return
         # _RADAR_TOPICS matches `/air/*/fused/**` to pick up ASTERIX CAT-062
         # system tracks — which also matches THIS bridge's own output, so a
@@ -574,7 +573,7 @@ class TrackFuser:
         topic = str(sample.key_expr)
         if not topic.endswith("/tracks/v1"):
             return
-        if strip_version(topic).rsplit("/", 1)[-1] in {"sapient", "proto", "raw", "asterix"}:
+        if view_of(topic) != "json":
             return
         try:
             track = json.loads(bytes(sample.payload).decode())
@@ -640,7 +639,7 @@ class TrackFuser:
         topic = str(sample.key_expr)
         if not topic.endswith("/tracks/v1") or topic.startswith(_OWN_PREFIX):
             return
-        if strip_version(topic).rsplit("/", 1)[-1] in {"sapient", "proto", "raw", "asterix"}:
+        if view_of(topic) != "json":
             return
         try:
             track = json.loads(bytes(sample.payload).decode())
@@ -694,9 +693,9 @@ class TrackFuser:
 
     def on_adsb(self, sample):
         topic = str(sample.key_expr)
-        # The JSON view only, as in on_radar. Until 2026-12-22 this asked for a key ending in "/json", which no view has: radar tracks never
+        # The JSON view only, as in on_radar. Before, this asked for a key ending in "/json", which no view has: radar tracks never
         # got their ADS-B names.
-        if not topic.endswith("/tracks/v1") or strip_version(topic).rsplit("/", 1)[-1] in {"sapient", "proto", "raw", "asterix"}:
+        if not topic.endswith("/tracks/v1") or view_of(topic) != "json":
             return
         try:
             track = json.loads(bytes(sample.payload).decode())
@@ -755,7 +754,6 @@ def run(args):
 
     print("Track fusion bridge started", flush=True)
     print("  Max track age:     {} s".format(_MAX_AGE_S), flush=True)
-    print("  Position source:   {}".format("radar" if fuser._merge.settings.radar_position else "ADS-B"), flush=True)
 
     for topic in _RADAR_TOPICS:
         subs.append(subscribe(session, topic, fuser.on_radar))

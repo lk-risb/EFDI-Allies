@@ -52,10 +52,11 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from namespace_prefix import topic_root
 from protocols.vendors.sitaware import nvg as _nvg
 # INGRESS_TAG is the echo guard sitaware_layer.py honours: a track tagged like it is never written back into a SitaWare's NVG import
 # subscription (it still goes to TAK). Together with the urn:efdi: filter, nothing loops.
-from protocols.vendors.sitaware.nvg import INGRESS_TAG, KNOTS_TO_MS, SOURCE_PREFIX, _finite, _topic_sidc  # noqa: F401
+from protocols.vendors.sitaware.nvg import INGRESS_TAG, KNOTS_TO_MS, SOURCE_PREFIX, _finite  # noqa: F401
 
 MAX_BODY = 20_000_000
 HTTP_TIMEOUT_S = 30
@@ -188,14 +189,18 @@ def _fingerprint(track: dict) -> tuple:
             json.dumps(geometry, sort_keys=True) if geometry else None, track.get("shape_stroke"), track.get("shape_fill"))
 
 
+def key_for(track: dict, source: str) -> str:
+    """The object key of an imported item. `source` is one per import target, so two targets never share a key."""
+    hints = _nvg.hints_for(track)
+    return "/".join((topic_root(), hints["domain"], source, "c2" if hints["domain"] == "air" else "rest", hints["affiliation"], hints["entity"]))
+
+
 def publish(session, track: dict, source: str, verbose: bool) -> str:
     from protocols.vendors.random.gateway import publish_dual
     from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
-    import sitaware_bridge as sb
 
-    topic_sidc = _topic_sidc(track["sidc"])
-    track.setdefault("target_type", sb.entity_type_for_sidc(topic_sidc))
-    prefix = sb.sidc_to_topic(topic_sidc, source)
+    track.setdefault("target_type", _nvg.hints_for(track)["entity"])
+    prefix = key_for(track, source)
     from protocols.vendors.random.track_views import add_version, semantic_topic
     topic = add_version(semantic_topic(prefix, track))
     publish_dual(session, prefix, track, NormalizedTrack)
@@ -228,8 +233,7 @@ def poll_target(target: dict, session, sent: dict, verbose: bool, dry_run: bool 
             previous = sent.get(key)
             if previous is None or previous[0] != fp or started - previous[1] >= REPUBLISH_S:
                 from protocols.vendors.random.track_views import add_version, semantic_topic
-                import sitaware_bridge as sb
-                topic = add_version(semantic_topic(sb.sidc_to_topic(_topic_sidc(track["sidc"]), source), track))
+                topic = add_version(semantic_topic(key_for(track, source), track))
                 if previous is not None and previous[2] != topic and not dry_run:
                     retract(session, target["id"], track["uid"], previous[2], started)
                 if not dry_run:

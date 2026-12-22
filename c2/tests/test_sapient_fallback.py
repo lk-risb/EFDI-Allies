@@ -7,7 +7,7 @@ import time
 from types import SimpleNamespace
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-for sub in (".", "protocols/vendors/random", "generated", "generated/protocols", "control"):
+for sub in ("compose", "compose/protocols/vendors/random", "compose/generated", "compose/generated/protocols", "compose/control"):
     sys.path.insert(0, str(ROOT / sub))
 
 from protocols.vendors.random.sapient_fallback import SapientFallback, split_key  # noqa: E402
@@ -65,8 +65,7 @@ def test_a_bad_sapient_frame_is_ignored():
 
 
 def test_tak_layer_draws_a_sapient_only_object():
-    sys.path.insert(0, str(ROOT / "layers" / "vendors" / "tak"))
-    from layers.vendors.tak import tak_layer
+    sys.path.insert(0, str(ROOT / "compose" / "layers" / "vendors" / "tak"))
     from bridges.vendors.tak import tak_bridge
     sent = []
     handler = tak_bridge.make_handler("a-n-A-M-F-Q", SimpleNamespace(send=sent.append), False)

@@ -173,7 +173,7 @@ class TokenBucket:
 
 
 def parse_roots(value: str) -> list[str]:
-    """The edge routers to accept, from EDGE_RAW_ROOTS: comma-separated topic roots such as LTU/SP/SP-RUTC50-EDGE. Empty = none."""
+    """The edge routers to accept, from EDGE_RAW_ROOTS: comma-separated topic roots such as XX/UNIT/SITE-A-EDGE. Empty = none."""
     roots = []
     for item in (value or "").split(","):
         item = item.strip().strip("/")

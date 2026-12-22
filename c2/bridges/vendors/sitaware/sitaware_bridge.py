@@ -4,20 +4,7 @@
 --direction out (the only direction): serves EFDI tracks as one NVG 2.0.2 document. Settings: SITAWARE_HQ_NVG_*.
 SitaWare -> EFDI is sitaware_nvg_bridge.py (NVG export URLs) and the nffi/ffi bridges. HQ has no REST list of unit positions.
 
-SitaWare uses MIL-STD-2525C / NATO APP-6 SIDC codes (15-char symbol ID); sidc_to_topic() maps one to its Zenoh topic.
-SIDC affiliation (char 2):
-    F / A         → friendly   → a-f-
-    H / S / J / K → hostile    → a-h-  (Suspect/Joker/Faker render hostile-side in 2525C)
-    N / L         → neutral    → a-n-
-    U / P / O     → unknown    → a-u-  (Pending/None-specified have no confirmed side yet)
-
-SIDC battle dimension (char 3):
-    A → air    → air/**/friendly|hostile|.../aircraft/json/tracks
-    G → ground → land/**/friendly|hostile|.../unit/json/tracks
-    S → sea    → sea/**/friendly|hostile|.../vessel/json/tracks
-    U → subsurface → sea/**/…/vessel/json/tracks
-    P → space  → space/**/friendly|hostile|.../satellite/json/tracks
-    F → special operations forces → land/**/…/unit/json/tracks
+What a symbol code says of side and dimension: transformer/protocols/vendors/sitaware/nvg.py.
 
 NFFI and FFI with SitaWare (the generic nffi/ffi bridges and layers know nothing of SitaWare; what is specific to it is here)
 Checked against a live SitaWare Headquarters 6.21 (docs/references/nffi/NFFI.md):
@@ -61,71 +48,14 @@ from layers.vendors.sitaware.sitaware_layer import (
     _radar_markers,
     _resolve_sidc,
 )
-from layers.vendors.tak.tak_layer import _is_unfused_sensor_track
-from protocols.vendors.random import edge_raw, poll_runner, release_rules, track_hook
-from protocols.vendors.random.fusion import MarkerMemory, TwinSuppressions
+from protocols.vendors.random import edge_raw, poll_runner
+from protocols.vendors.random.fusion import MarkerMemory
+from protocols.vendors.random.output_gate import OutputGate
 from protocols.vendors.random.gateway import payload_bytes, subscribe
 from protocols.vendors.random.latency_report import StageReporter
 from protocols.vendors.random.sapient_fallback import SapientFallback
 
 TOPIC_ROOT = topic_root()
-
-# ---------------------------------------------------------------------------
-# SIDC -> topic
-# ---------------------------------------------------------------------------
-
-# SIDC affiliation (char 2) and battle dimension (char 3), per the module
-# docstring above.
-_AFF_SLUG = {
-    "F": "friendly", "A": "friendly",
-    "H": "hostile", "S": "hostile", "J": "hostile", "K": "hostile",
-    "N": "neutral", "L": "neutral",
-    "U": "unknown", "P": "unknown", "O": "unknown",
-}
-_DIM_CONFIG = {
-    "A": ("air", "aircraft", "A"),
-    "G": ("land", "unit", "G"),
-    "S": ("sea", "vessel", "S"),
-    "U": ("sea", "vessel", "U"),
-    "P": ("space", "satellite", "P"),
-    "F": ("land", "unit", "F"),
-}
-
-
-def entity_type_for_sidc(sidc: str) -> str:
-    """SIDC's battle-dimension char, translated to a plain-English entity type
-    (aircraft/unit/vessel/satellite) for SAPIENT's target_type/classification
-    field — flex335.py's _classification_for() knows nothing about SIDC.
-    Both fields are kept on the track: SIDC drives 2525 map symbology,
-    target_type drives SAPIENT's own classification, different consumers,
-    no guideline yet on picking one over the other so both exist for now."""
-    sidc = (sidc or "").upper().replace("*", "-").replace("-", "")
-    dim_char = sidc[2] if len(sidc) > 2 else "G"
-    return _DIM_CONFIG.get(dim_char, ("land", "unit", "G"))[1]
-
-
-def sidc_to_topic(sidc: str, source: str) -> str:
-    """Map a 15-char SIDC to the appropriate Zenoh topic.
-
-    `source` is the second topic segment: one per import target, so their topics do not collide."""
-    sidc = (sidc or "").upper().replace("*", "-").replace("-", "")
-    if len(sidc) < 3:
-        return "{}/land/{}/c2/unknown/unit".format(TOPIC_ROOT, source)
-
-    aff_char = sidc[1] if len(sidc) > 1 else "U"
-    dim_char = sidc[2] if len(sidc) > 2 else "G"
-
-    aff  = _AFF_SLUG.get(aff_char, "unknown")
-    cfg  = _DIM_CONFIG.get(dim_char, ("land", "unit", "G"))
-    domain, entity, _ = cfg
-
-    # Preserve SitaWare's explicit affiliation. Routing these through the generic
-    # "mil" slot loses friendly/hostile state because those topics infer it from
-    # ICAO addresses, which friendly-force records normally do not carry.
-    if domain == "air":
-        return "{}/air/{}/c2/{}/aircraft".format(TOPIC_ROOT, source, aff)
-
-    return "{}/{}/{}/rest/{}/{}".format(TOPIC_ROOT, domain, source, aff, entity)
 
 
 _LAST_FETCH: dict[str, float] = {}            # client address -> time of its last GET of the feed
@@ -354,7 +284,7 @@ class NVGFeedHandler(BaseHTTPRequestHandler):
 
 
 _marker_memory = MarkerMemory()   # a marker does not flip back to unknown when an undeclared copy arrives
-_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
+_gate = OutputGate("sitaware", "SITAWARE", max_bytes=MAX_ZENOH_PAYLOAD)   # what may go to SitaWare, and as what
 
 
 
@@ -364,37 +294,16 @@ def make_handler(
     verbose: bool,
     stale_s: float | None = None,
 ):
-    def handler(sample) -> None:
-        try:
-            payload = bytes(sample.payload)
-            if len(payload) > MAX_ZENOH_PAYLOAD:
-                raise ValueError("payload exceeds 1 MB")
-            track = json.loads(payload.decode("utf-8"))
-            if not isinstance(track, dict):
-                raise ValueError("track payload is not an object")
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-            if verbose:
-                print("NVG feed ignored invalid Zenoh sample: {}".format(exc), flush=True)
-            return
-        # SitaWare-originated objects remain on Zenoh and are forwarded to TAK,
-        # but must not be written straight back into the same SitaWare import
-        # subscription. The matching ingress bridge preserves the raw export.
-        if track.get("_ingress") == "sitaware_nvg":
-            return
-        if track.get("_src") in ("nffi", "ffi"):
-            return                                  # SitaWare's own force tracks, read back by nffi/ffi-bridge: not exported to it again
-        if _is_unfused_sensor_track(track, str(sample.key_expr)):
-            return
-        if not release_rules.allowed(track, "sitaware"):
-            return                                  # the console says this source may not go to SitaWare (release_rules.py)
-        track = track_hook.apply("SITAWARE", track)  # the partner's own changes (SITAWARE_OUT_HOOK), None keeps it off SitaWare
-        if track is None:
-            return
-        if track.get("_delete"):
-            uid = cache.remove(track)
-            if verbose:
-                print("NVG feed removed {}".format(uid), flush=True)
-            return
+    def came_from_sitaware(track) -> bool:
+        # What a user drew there (NVG import) and its own force tracks (nffi/ffi bridge) go to TAK, never back into the same SitaWare.
+        return track.get("_ingress") == "sitaware_nvg" or track.get("_src") in ("nffi", "ffi")
+
+    def remove(track) -> None:
+        uid = cache.remove(track)
+        if verbose:
+            print("NVG feed removed {}".format(uid), flush=True)
+
+    def show(track, _key) -> None:
         if _left_out_of_nvg(track):
             cache.remove(track)
             return
@@ -402,17 +311,6 @@ def make_handler(
             track = _radar_markers.update(track)    # beam timing for the feed; online_since and a moving site's speed/course for the marker
             if track.get("msg_type") not in (None, "north_marker"):
                 return                              # a sector crossing only re-synchronises the beam
-        if _twins.is_civil_copy(track, str(sample.key_expr)):
-            return                                  # the same aircraft is military by another feed: one marker, not civil
-        if _twins.is_suppressed(track):
-            cache.remove(track)                     # the same aircraft is already shown from its ICAO key
-            return
-        also = _twins.also_reported_by(track)
-        if also:
-            track["also_reported_by"] = also        # another source reported this target and was merged into it: say so on the marker
-            fused = _twins.fused_position(track)
-            if fused:
-                track.update(fused)                 # drawn at the copies' combined position (weighted by their errors), not the kept copy's own
         item_stale_s = stale_s if stale_s is not None else STALE_S
         try:                                    # a publisher may ask for longer for what it re-sends rarely
             wanted = float(track.get("stale_s"))
@@ -430,7 +328,7 @@ def make_handler(
         if verbose and uid:
             print("NVG feed cached {}".format(uid), flush=True)
 
-    return SapientFallback(handler)
+    return SapientFallback(_gate.handler(show, remove, came_from_sitaware))
 
 
 def _validate_args(args, password: str) -> None:
@@ -521,8 +419,7 @@ def run_out(args) -> None:
     _LATENCY.start(session)
     subscribers = []
     try:
-        subscribers.append(subscribe(session, "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT), _twins.on_sample))
-        subscribers.append(subscribe(session, "{}/air/trackfusion/suppress/civil/*".format(TOPIC_ROOT), _twins.on_military))
+        subscribers += _gate.subscribe(session, TOPIC_ROOT, subscribe)
         for suffix, sidc in _TOPIC_SIDC.items():
             key = "{}/{}".format(TOPIC_ROOT, suffix)
             item_stale_s = max(args.stale_s, _TOPIC_STALE_S.get(suffix, args.stale_s))

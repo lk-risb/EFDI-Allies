@@ -64,9 +64,9 @@ def test_doctype_and_entities_are_refused():
 def test_numeric_app6d_symbol_gives_topic_dimension_and_affiliation():
     friendly_air = "10" + "0" + "3" + "01" + "0" * 14
     hostile_sea = "10" + "0" + "6" + "30" + "0" * 14
-    assert bridge._topic_sidc(friendly_air)[:3] == "SFA"
-    assert bridge._topic_sidc(hostile_sea)[:3] == "SHS"
-    assert bridge._topic_sidc("SFGPUCI---*****") == "SFGPUCI---*****"
+    assert bridge._nvg._topic_sidc(friendly_air)[:3] == "SFA"
+    assert bridge._nvg._topic_sidc(hostile_sea)[:3] == "SHS"
+    assert bridge._nvg._topic_sidc("SFGPUCI---*****") == "SFGPUCI---*****"
     tracks, _ = bridge.parse_nvg(nvg(point(symbol="app06:" + friendly_air)), "s")
     assert tracks[0]["sidc"] == friendly_air   # the code itself is kept for the C2 layers
 

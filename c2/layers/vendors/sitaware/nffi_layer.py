@@ -39,7 +39,6 @@ Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the lay
 """
 
 import argparse
-import json
 import os
 import re
 import signal
@@ -51,7 +50,8 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from namespace_prefix import topic_root
-from protocols.vendors.random import fusion, ground_unit, release_rules, track_hook
+from protocols.vendors.random import finite, fusion, ground_unit
+from protocols.vendors.random.output_gate import SHOW, OutputGate
 from protocols.vendors.random.data_stats import record_out
 from protocols.vendors.random.gateway import open_session, subscribe
 
@@ -79,7 +79,7 @@ STALE_S = float(os.environ.get("NFFI_LAYER_STALE_S", "600"))
 REFRESH_S = float(os.environ.get("NFFI_LAYER_REFRESH_S", "30"))
 SYSTEM = fusion.own_force_track_system()       # "EFDI-" and this pod's namespace: fusion drops our own tracks that come back by it
 SUBSYSTEM = "TAK"
-TOPIC = "{}/land/tak/**".format(TOPIC_ROOT)
+TOPICS = tuple("{}/{}/tak/**".format(TOPIC_ROOT, domain) for domain in ("land", "air", "sea"))      # a pilot or a boat crew is a TAK user too
 _SECURITY = {"secPolicyName": "0", "secClassification": "UNCLASSIFIED", "secCategory": "0"}     # as SitaWare writes them
 
 
@@ -95,12 +95,30 @@ def _sub(parent, name, text=None, **attrs):
     return element
 
 
+def dimension_of(track: dict) -> str:
+    """G, A or S: where the TAK user is, from its CoT type (a-f-A-C-F is in the air)."""
+    parts = str(track.get("cot_type") or "").upper().split("-")
+    return parts[2] if len(parts) > 2 and parts[2] in ("A", "S") else "G"
+
+
 def unit_symbol(track: dict) -> str:
     """A 15-character APP-6 SIDC without wildcards (the schema allows [A-Z0-9-]): friendly ground unit, Team/Crew, function of the role.
     The field cannot hold the numeric APP-6D "dismounted individual" symbol, so a user with no role is infantry, the letter-code
-    counterpart of the APP-6D infantry individual (see docs/references/symbology/SYMBOLOGY.md)."""
+    counterpart of the APP-6D infantry individual (see docs/references/symbology/SYMBOLOGY.md). In the air or at sea: the plain friendly track of that
+    dimension, which has no echelon."""
+    dimension = dimension_of(track)
+    if dimension != "G":
+        return "SF{}P-----------".format(dimension)
     function = ground_unit.tak_function(track.get("cot_type"), track.get("tak_role")) or "UCI---"
     return "SFGP{}-{}---".format(function, ground_unit.ECHELON_TEAM)
+
+
+def report_time(track: dict, now: float | None = None) -> float:
+    """When the user was there: the CoT's own time, else the track's, else now. A value outside 32-bit seconds is no time (the IP1 header holds no more)."""
+    for value in (finite.number(track.get("cot_time_epoch_s")), finite.number(track.get("_ts"))):
+        if value and 0 < value < 2 ** 32:
+            return value
+    return now or time.time()
 
 
 def track_message(track: dict, now: float | None = None) -> bytes | None:
@@ -116,7 +134,7 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
     uid = _clean(track.get("uid"), r"A-Za-z0-9.,:*\-", 60)
     if not uid:
         return None
-    when = track.get("cot_time_epoch_s") or track.get("_ts") or now or time.time()
+    when = report_time(track, now)
     ET.register_namespace("", NFFI_NS)
     root = ET.Element("{%s}NFFIMessage" % NFFI_NS)
     node = _sub(root, "track")
@@ -128,22 +146,17 @@ def track_message(track: dict, now: float | None = None) -> bytes | None:
     _sub(system, "system", SYSTEM)
     _sub(system, "subsystem", SUBSYSTEM)
     _sub(source, "transponderId", uid)
-    _sub(positional, "dateTime", datetime.fromtimestamp(float(when), tz=timezone.utc).strftime("%Y%m%d%H%M%S"))
+    _sub(positional, "dateTime", datetime.fromtimestamp(when, tz=timezone.utc).strftime("%Y%m%d%H%M%S"))
     coordinates = _sub(positional, "coordinates")
     _sub(coordinates, "latitude", round(lat, 6))
     _sub(coordinates, "longitude", round(lon, 6))
-    if track.get("alt_m") is not None:
-        try:
-            _sub(coordinates, "altitude", round(float(track["alt_m"]), 1))
-        except (TypeError, ValueError):
-            pass
-    try:
-        if track.get("heading_deg") is not None:
-            _sub(positional, "bearing", round(float(track["heading_deg"]) % 360.0, 1))
-        if track.get("speed_ms") is not None:
-            _sub(positional, "speed", round(max(0.0, float(track["speed_ms"])) * 3.6, 1))
-    except (TypeError, ValueError):
-        pass
+    altitude, heading, speed = (finite.number(track.get(field)) for field in ("alt_m", "heading_deg", "speed_ms"))
+    if altitude is not None:
+        _sub(coordinates, "altitude", round(altitude, 1))
+    if heading is not None:
+        _sub(positional, "bearing", round(heading % 360.0, 1))
+    if speed is not None:
+        _sub(positional, "speed", round(max(0.0, speed) * 3.6, 1))
     ident = _sub(node, "identificationData", **_SECURITY)
     _sub(ident, "unitSymbol", unit_symbol(track))
     name = _clean(track.get("callsign") or track.get("uid"), r"A-Za-z0-9.,:*\- ", 21).strip()
@@ -189,15 +202,16 @@ class NffiFeed:
         self._tracks: dict = {}                 # uid -> (time last reported, message, track)
         self._clients: list = []
         self._lock = threading.Lock()
+        self.policy = OutputGate("sitaware", "SITAWARE", duplicates=False)      # what may go to SitaWare, and as what
         self.gate = None                        # callable -> bool; False = another gateway feeds this SitaWare now (feed_lease.py)
 
-    def update(self, track: dict, now: float | None = None) -> None:
+    def update(self, track: dict, now: float | None = None, key: str = "") -> None:
         now = time.time() if now is None else now
         uid = str(track.get("uid") or "")
-        shown = track_hook.apply("SITAWARE", track) if release_rules.allowed(track, "sitaware") else None
-        message = self._build(shown, now) if shown else None
+        verdict, shown = self.policy.judge(track, key or uid)
+        message = self._build(shown, now) if verdict == SHOW else None
         with self._lock:
-            if track.get("_delete"):
+            if verdict != SHOW:
                 self._tracks.pop(uid, None)
                 return
             if message is None:
@@ -208,7 +222,7 @@ class NffiFeed:
     def messages(self, now: float | None = None) -> list:
         now = time.time() if now is None else now
         with self._lock:
-            for uid in [u for u, (seen, _, track) in self._tracks.items() if now - seen > self._stale_s or not release_rules.allowed(track, "sitaware")]:
+            for uid in [u for u, (seen, _, track) in self._tracks.items() if now - seen > self._stale_s or not self.policy.allowed(track)]:
                 self._tracks.pop(uid)
             return [message for _, message, _ in self._tracks.values()]
 
@@ -305,6 +319,15 @@ class NffiFeed:
         return server
 
 
+def sample_handler(feed: NffiFeed):
+    def on_sample(sample) -> None:
+        key = str(sample.key_expr)
+        track = feed.policy.read(sample)
+        if track is not None and "/friendly/" in key:
+            feed.update(track, key=key)
+    return on_sample
+
+
 def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", description: str = "TAK users -> NFFI force-tracking feed") -> None:
     """The layer's main loop; ffi_layer.py calls it with its own env prefix, message builder and label."""
     env = lambda name, default="": os.environ.get("{}_{}".format(prefix, name), default)
@@ -327,30 +350,23 @@ def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", descripti
             print("{} layer Zenoh connect failed: {} - retry in 10s".format(label, exc), flush=True)
             time.sleep(10)
 
-    def on_sample(sample) -> None:
-        try:
-            track = json.loads(bytes(sample.payload).decode())
-        except (ValueError, UnicodeDecodeError):
-            return
-        if isinstance(track, dict) and "/friendly/" in str(sample.key_expr):
-            feed.update(track)
-
     from protocols.vendors.random.feed_lease import FeedLease, target_id
     _targets = [(t.rpartition(":")[0], t.rpartition(":")[2]) for t in args.connect] or [("listen", args.port)]
     feed.gate = FeedLease(session, TOPIC_ROOT, target_id(label.lower(), _targets), TOPIC_ROOT.rsplit("/", 1)[-1]).start().holding
-    subscribe(session, TOPIC, on_sample)
+    for topic in TOPICS:
+        subscribe(session, topic, sample_handler(feed))
     retry_s = float(env("RECONNECT_S", "10"))
     for target in args.connect:
         host, _, port = target.rpartition(":")
         if host and port.isdigit():
             feed.connect_out(host, int(port), stop, retry_s)
-            print("{} feed connects out to {}:{} (TAK users from {})".format(label, host, port, TOPIC), flush=True)
+            print("{} feed connects out to {}:{} (TAK users from {})".format(label, host, port, ", ".join(TOPICS)), flush=True)
         else:
             print("{}_CONNECT entry {!r} is not host:port, ignored".format(prefix, target), flush=True)
     if args.port:
         feed.serve(args.bind, args.port, stop, allow)
         print("{} feed listening on {}:{} (TAK users from {}); allowed sources: {}".format(
-            label, args.bind, args.port, TOPIC, ", ".join(sorted(allow)) or "any that reach the port"), flush=True)
+            label, args.bind, args.port, ", ".join(TOPICS), ", ".join(sorted(allow)) or "any that reach the port"), flush=True)
     try:
         while not stop.wait(float(env("REFRESH_S", "30"))):
             feed.refresh()

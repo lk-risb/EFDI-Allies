@@ -28,7 +28,7 @@ from layers.vendors.sitaware.sitaware_layer import NVGFeedCache  # noqa: E402
 from layers.vendors.sitaware.sitaware_layer import NVG_NS, _TOPIC_SIDC, track_to_nvg_item  # noqa: E402
 import time  # noqa: E402
 from layers.vendors.sitaware.sitaware_layer import _resolve_sidc  # noqa: E402
-from tak_layer import _is_unfused_sensor_track, _TOPIC_COT, track_to_cot  # noqa: E402
+from tak_layer import _TOPIC_COT, track_to_cot  # noqa: E402
 
 
 def _all_simple_data(point) -> dict:
@@ -533,17 +533,16 @@ class ShapePointTests(unittest.TestCase):
             "geometry": geometry,
         }
 
-    def test_polygon_vertices_carry_ce_and_le(self):
+    def test_a_polygon_is_a_drawing_and_carries_ce_and_le(self):
         xml = track_to_cot(self.track({
             "type": "Polygon",
             "coordinates": [[[24.0, 56.0], [24.1, 56.0], [24.1, 56.1], [24.0, 56.0]]],
         }), "a-u-A")
         event = ET.fromstring(xml)
-        vertices = event.findall("./detail/shape/polygon/point")
-        self.assertTrue(vertices)
-        for vertex in vertices:
-            self.assertEqual(vertex.attrib["ce"], "42.0")
-            self.assertEqual(vertex.attrib["le"], "7.0")
+        self.assertEqual(event.attrib["type"], "u-d-f")               # a client draws only a drawing-tool event
+        self.assertTrue(event.findall("./detail/link"))
+        point = event.find("point")
+        self.assertEqual((point.attrib["ce"], point.attrib["le"]), ("42.0", "7.0"))
 
     def test_linestring_vertices_carry_ce_and_le(self):
         xml = track_to_cot(self.track({
@@ -685,7 +684,7 @@ class EdgeDocumentFeedTests(HTTPFeedTests):
 
     def test_the_original_bytes_are_served_with_the_same_authentication(self):
         original = b'\xef\xbb\xbf<?xml version="1.0"?>\n<!-- c -->\n<nvg version="2.0.1"><point uri=\'p\' x="1" y="2"/></nvg>\n'
-        name = self.cache.set_raw("LTU/SP/SP-RUTC50-EDGE", original)
+        name = self.cache.set_raw("XX/UNIT/SITE-A-EDGE", original)
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.request("/nvg/edge/" + name, authenticated=False)
         self.assertEqual(caught.exception.code, 401)

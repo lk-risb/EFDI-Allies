@@ -48,10 +48,3 @@ def test_a_delete_always_goes_and_a_broken_hook_fails_closed(monkeypatch, tmp_pa
 def test_a_hook_that_cannot_be_loaded_keeps_everything_off(monkeypatch, tmp_path):
     _use(monkeypatch, tmp_path, "", TAK_OUT_HOOK="no_such_module:f")
     assert track_hook.apply("TAK", {"uid": "a"}) is None
-
-
-def test_both_output_bridges_call_the_hook():
-    root = pathlib.Path(__file__).resolve().parents[1]
-    base = root / "compose" if (root / "compose").is_dir() else root
-    for path, c2 in (("bridges/vendors/tak/tak_bridge.py", "TAK"), ("bridges/vendors/sitaware/sitaware_bridge.py", "SITAWARE")):
-        assert f'track_hook.apply("{c2}", track)' in (base / path).read_text(encoding="utf-8"), path

@@ -35,7 +35,7 @@ from protocols.vendors.random.proto.normalized_track_pb2 import NormalizedTrack
 
 import zenoh
 from protocols.vendors.random.data_stats import record_in
-from protocols.vendors.random import edge_raw
+from protocols.vendors.random import edge_raw, finite
 from protocols.vendors.random.gateway import open_session, payload_bytes
 from protocols.vendors.random.proto.raw_envelope_pb2 import RawEnvelope
 from protocols.vendors.random.track_views import publish_dual
@@ -121,7 +121,9 @@ def _ingest_drawing(session, elem, server_tags, known, known_lock, verbose: bool
         _save_drawings(known)                    # at once: a restart in the next 30 s must not bring a deleted drawing back
     topic, shape, _ = held
     session.put(view_key(semantic_topic(topic, shape), "json"),
-                json.dumps({"uid": shape["uid"], "_delete": True, "_ts": time.time(), "_src": shape.get("_src")}).encode())
+                json.dumps({"uid": shape["uid"], "_delete": True, "_ts": time.time(), "_src": shape.get("_src"),
+                            # the output's echo test reads these: without them the delete went back to the TAK it came from
+                            "_ingress": "tak_server", "_tak_server": shape.get("_tak_server")}).encode())
     if verbose:
         print("TAK DRAWING DELETED uid={}".format(gone), flush=True)
 
@@ -275,7 +277,7 @@ _DEFAULT_STALE_S = 300.0
 
 
 # TAK Server never sends a stored drawing again, so the drawings this input heard are kept in a file and read back at start: a restart
-# (an update) otherwise forgot every TAK drawing until its author sent it again (2026-12-16). Positions are not kept: TAK repeats them.
+# (an update) otherwise forgot every TAK drawing until its author sent it again. Positions are not kept: TAK repeats them.
 _DRAWING_STATE = os.environ.get("TAK_DRAWING_STATE") or os.path.join(
     os.environ.get("POD_STATE_DIR") or "/tmp",
     "tak-ingest-drawings{}.json".format("-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else ""))
@@ -472,18 +474,18 @@ from datetime import timedelta
 from protocols.vendors.random.sapient_fallback import SapientFallback
 from protocols.vendors.random.gateway import subscribe
 from protocols.vendors.random.tak_transport import TcpSender, RECONNECT_S
-from protocols.vendors.random import release_rules, track_hook
-from protocols.vendors.random.fusion import MarkerMemory, TwinSuppressions
+from protocols.vendors.random.output_gate import OutputGate
+from protocols.vendors.random.fusion import MarkerMemory
 from protocols.vendors.random.latency_report import StageReporter, sample_age_s as _latency_sample_age
 try:
     from layers.vendors.tak import radar_marker
 except ImportError:
     import radar_marker
 from layers.vendors.tak.tak_layer import (
-    COT_STALE_S, LAND_STALE_S, _DR_MIN_MS, _DR_TICK_S, _NON_JSON_VIEWS, _RADAR_COT_TYPE, _TOPIC_COT,
-    _course, _delete_point_cot, _extrapolate_pos, _is_adsb_surface_vehicle, _is_ground_station,
-    _is_unfused_sensor_track, _radar_cot_type, _radar_status, _radar_status_lock, _speed_ms,
-    _terminal_view, _track_stale_s, _uid, shape_cots, track_to_cot,
+    COT_STALE_S, LAND_STALE_S, _DR_MIN_MS, _DR_TICK_S, _TOPIC_COT,
+    _course, _delete_point_cot, _extrapolate_pos,
+    _radar_cot_type, _radar_status, _radar_status_lock, _speed_ms,
+    _uid, cot_type_for, shape_cots, track_to_cot,
 )
 
 # (Re)connect catch-up + mid-session gap-healing for this layer's subscriptions.
@@ -504,7 +506,7 @@ _drawn_uids: set = set()      # uids sent as drawing-tool shapes (u-d-f), whose 
 # A trail line belongs to its marker (uid + _TRAIL): when the marker is withdrawn or stops being reported the
 # line must go too. ATAK/WinTAK never expire drawing-tool shapes by their stale time, so the layer does it.
 _marker_memory = MarkerMemory()   # a marker does not flip back to unknown when an undeclared copy arrives
-_twins = TwinSuppressions()   # loose copies of ICAO-keyed aircraft that track fusion asked us to hold back
+_gate = OutputGate("tak", "TAK")   # what may go to TAK, and as what
 _TRAIL_SUFFIX = "-TRAIL"
 _TRAIL_ORPHAN_S = float(os.environ.get("TAK_TRAIL_ORPHAN_S", "180"))
 _marker_seen: dict[str, float] = {}      # uid -> when a marker (not a trail) was last sent
@@ -554,6 +556,26 @@ def _retract_orphan_trails(sender, now: float) -> None:
     _save_trail_state(now)
 
 
+def dead_reckon(sender, now: float) -> None:
+    """Move every contact that has not reported on its last speed and course; what is too old for that, or held back by a rule
+    made since, is forgotten."""
+    with _dr_lock:
+        for uid in [u for u, st in _dr_store.items() if now - st["base_ts"] > st["stale_s"] * 0.85 or not _gate.allowed(st["track"])]:
+            del _dr_store[uid]
+        items = list(_dr_store.values())
+    for st in items:
+        try:
+            age, speed = now - st["base_ts"], _speed_ms(st["track"])
+            if age < _DR_TICK_S or speed < _DR_MIN_MS:
+                continue
+            lat, lon = _extrapolate_pos(st["base_lat"], st["base_lon"], speed, _course(st["track"]), age)
+            xml = track_to_cot(dict(st["track"], lat_deg=lat, lon_deg=lon, _ts=now, _extrap=True), st["cot_type"], stale_s=_DR_TICK_S * 3)
+            if xml:
+                sender.send(xml)
+        except (TypeError, ValueError) as exc:      # one bad track must not stop the others, nor the trail clean-up
+            print("dead reckoning skipped a track: {}".format(exc), flush=True)
+
+
 def _start_dr_thread(sender):
     """Background thread: dead-reckon contacts that haven't sent a real update."""
     _load_trail_state()
@@ -563,30 +585,7 @@ def _start_dr_thread(sender):
             time.sleep(_DR_TICK_S)
             now = time.time()
             _retract_orphan_trails(sender, now)
-            with _dr_lock:
-                items = list(_dr_store.items())
-            for uid, st in items:
-                age    = now - st["base_ts"]
-                max_dr = st["stale_s"] * 0.85
-                if age < _DR_TICK_S or age > max_dr:
-                    continue
-                spd = _speed_ms(st["track"])
-                if spd < _DR_MIN_MS:
-                    continue
-                hdg  = _course(st["track"])
-                blat = st["base_lat"]
-                blon = st["base_lon"]
-                if blat is None or blon is None:
-                    continue
-                elat, elon = _extrapolate_pos(blat, blon, spd, hdg, age)
-                et = dict(st["track"])
-                et["lat_deg"] = elat
-                et["lon_deg"] = elon
-                et["_ts"]     = now
-                et["_extrap"] = True
-                xml = track_to_cot(et, st["cot_type"], stale_s=_DR_TICK_S * 3)
-                if xml:
-                    sender.send(xml)
+            dead_reckon(sender, now)
     threading.Thread(target=_loop, daemon=True).start()
 
 
@@ -594,98 +593,34 @@ _LATENCY = StageReporter(os.environ.get("TAK_LATENCY_NAME") or "tak_layer")     
 
 
 def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STALE_S):
-    def handler(sample):
-        # An object published via publish_dual appears in several views
-        # (sapient/json/proto) and the topic wildcards match all of them; CoT is
-        # built from the flat JSON, so the non-JSON views are skipped rather
-        # than left to fail json.loads.
-        #
-        # Skip by DENYING the redundant views, not by requiring "/json": several
-        # bridges (weather, ADS-B, dronuradaras) publish a single flat JSON
-        # sample on a bare topic with no view suffix at all. Requiring "/json"
-        # silently discarded every one of them, so TAK stayed empty while the
-        # SitaWare feed — which has no such filter — showed them all.
-        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
-            return
-        try:
-            track = json.loads(bytes(sample.payload).decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            return
-        # Raw sensor sources and ADS-B relay sources must pass through
-        # fusion (compose/protocols/fusion.py) before reaching ATAK.  Exception:
-        # anything arriving on an air/fused/** topic was already processed by
-        # fusion and must be allowed through — this includes ADS-B fallback
-        # tracks that fusion publishes when no radar is covering that aircraft.
-        src = track.get("_src", "")
-        key = str(sample.key_expr)
-        if not release_rules.allowed(track, "tak"):
-            return                                  # the console says this source may not go to TAK (protocols/vendors/random/release_rules.py)
-        track = track_hook.apply("TAK", track)       # the partner's own changes (TAK_OUT_HOOK), None keeps it off TAK
-        if track is None:
-            return
-        # TAK Server connections are bidirectional. Never send a TAK-ingress
-        # track straight back into its own server; other TAK servers and SitaWare
-        # (via the NVG layer) still receive it (TakEchoGuard).
-        if track.get("_ingress") == "tak_server" and getattr(sender, "drop_tak_ingress", False):
-            guard = getattr(sender, "echo_guard", None)
-            if guard is None or not guard.allow(track):
-                return
-        if src == "dronuradaras.lt" and track.get("_delete"):
-            uid = _uid(track)
+    def came_from_tak(track) -> bool:
+        """A TAK Server connection is bidirectional: never send a TAK track back into its own server (other TAK servers and SitaWare still get it)."""
+        if track.get("_ingress") != "tak_server" or not getattr(sender, "drop_tak_ingress", False):
+            return False
+        guard = getattr(sender, "echo_guard", None)
+        return guard is None or not guard.allow(track)
+
+    def remove(track) -> None:
+        uid = _uid(track)
+        if track.get("_src") == "dronuradaras.lt" and track.get("_delete"):
             xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
             if xml is not None:
                 sender.send(xml)
-            with _dr_lock:
-                _dr_store.pop(uid, None)
-            if verbose:
-                print("CoT expired offline sensor {}".format(uid), flush=True)
-            return
-        # Generic tombstone: any OTHER vendor's plain {"uid", "_delete": true}
-        # (e.g. aartos_json.py's per-track tombstones) — this was previously
-        # silently dropped since only the dronuradaras.lt case above was
-        # handled, leaving expired markers to linger for a full stale_s
-        # instead of disappearing immediately.
-        if track.get("_delete"):
-            uid = _uid(track)
-            sender.send(_delete_point_cot(uid, track.get("_ts"), "u-d-f" if uid in _drawn_uids or uid.endswith(_TRAIL_SUFFIX) else "a-u-G"))
-            _drawn_uids.discard(uid)
-            with _dr_lock:
-                _dr_store.pop(uid, None)            # or dead reckoning would send the deleted marker again
-            _marker_seen.pop(uid, None)
-            if uid + _TRAIL_SUFFIX in _trail_sent:  # the trail goes with its marker
-                sender.send(_delete_point_cot(uid + _TRAIL_SUFFIX, track.get("_ts"), "u-d-f"))
-                _trail_sent.pop(uid + _TRAIL_SUFFIX, None)
-                _drawn_uids.discard(uid + _TRAIL_SUFFIX)
-            if verbose:
-                print("CoT deleted {}".format(uid), flush=True)
-            return
-        if _is_unfused_sensor_track(track, key):
-            return
-        if _twins.is_civil_copy(track, key):
-            return                                  # the same aircraft is military by another feed: one marker, not civil
-        if _twins.is_suppressed(track):
-            uid = _uid(track)                       # the same aircraft is already drawn from its ICAO key
-            sender.send(_delete_point_cot(uid, track.get("_ts")))
-            with _dr_lock:
-                _dr_store.pop(uid, None)
-            return
-        also = _twins.also_reported_by(track)
-        if also:
-            track["also_reported_by"] = also        # another source reported this target and was merged into it: say so on the marker
-            fused = _twins.fused_position(track)
-            if fused:
-                track.update(fused)                 # drawn at the copies' combined position (weighted by their errors), not the kept copy's own
-        # ATC towers / ground vehicles show up in ADS-B with "TWR", "GND" etc.
-        # Reclassify as neutral ground radar/radio station instead of aircraft.
-        if _is_adsb_surface_vehicle(track):
-            cot_type = "a-n-G-E-V"
-            stale_s_used = LAND_STALE_S
-        elif _is_ground_station(track):
-            cot_type     = _RADAR_COT_TYPE
-            stale_s_used = LAND_STALE_S
         else:
-            cot_type     = cot_type_or_fn(track) if callable(cot_type_or_fn) else cot_type_or_fn
-            stale_s_used = _track_stale_s(track, stale_s)
+            sender.send(_delete_point_cot(uid, track.get("_ts"), "u-d-f" if uid in _drawn_uids or uid.endswith(_TRAIL_SUFFIX) else "a-u-G"))
+        _drawn_uids.discard(uid)
+        with _dr_lock:
+            _dr_store.pop(uid, None)            # or dead reckoning would send the deleted marker again
+        _marker_seen.pop(uid, None)
+        if uid + _TRAIL_SUFFIX in _trail_sent:  # the trail goes with its marker
+            sender.send(_delete_point_cot(uid + _TRAIL_SUFFIX, track.get("_ts"), "u-d-f"))
+            _trail_sent.pop(uid + _TRAIL_SUFFIX, None)
+            _drawn_uids.discard(uid + _TRAIL_SUFFIX)
+        if verbose:
+            print("CoT deleted {}".format(uid), flush=True)
+
+    def show(track, _key) -> None:
+        cot_type, stale_s_used = cot_type_for(track, cot_type_or_fn, stale_s)
         cot_type = _marker_memory.settle(_uid(track), cot_type)
 
         # Broadcasting an emergency/status GeoChat alert to every connected
@@ -714,7 +649,7 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         uid = _uid(track)
         lat = track.get("lat_deg")
         lon = track.get("lon_deg")
-        now = float(track.get("_ts", time.time()))
+        now = finite.number(track.get("_ts")) or time.time()
         if lat is not None and lon is not None and not track.get("_extrap") \
                 and track.get("_src") != "AARTOS":
             with _dr_lock:
@@ -730,6 +665,8 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         if verbose:
             cs = track.get("callsign") or track.get("registration") or track.get("mmsi") or "?"
             print("CoT {} {} uid={} src={}".format(cot_type, cs, uid, track.get("_src", "?")), flush=True)
+
+    handler = _gate.handler(show, remove, came_from_tak)
 
     def measured(sample):
         # In-layer latency: how old the sample already was when this handler got it (router stamp to now), and how long the handler took to send it.
@@ -751,27 +688,26 @@ def _radar_beam_cot(status: dict, azimuth: float, rotation: float, civil: bool):
     """The beam as its own entity (different UID), so the site marker keeps its permanent 360-degree coverage ring at the same time."""
     beam = dict(status, sweep_azimuth_deg=azimuth, _ts=time.time())
     beam["sensor_id"] = "BEAM-" + str(status.get("sensor_id", "RADAR"))
-    beam["sensor_name"] = (status.get("sensor_name") or "RADAR") + " BEAM"
+    beam["sensor_name"] = str(status.get("sensor_name") or "RADAR") + " BEAM"
     return track_to_cot(beam, _radar_cot_type(status, civil), stale_s=max(rotation * 0.6, 1.0))
 
 
+def radar_events(civil_keys: set) -> list:
+    """What the layer adds for display between two reports: the rotating beam (from the radar's north marker and rotation period) and the keepalive of a
+    silent radar's site marker. The decoder publishes neither. They are drawn from memory, so the release rule is asked again."""
+    events = [_radar_beam_cot(status, azimuth, rotation, radar_marker.radar_key(status) in civil_keys)
+              for status, azimuth, rotation in _radar_markers.beams() if _gate.allowed(status)]
+    events += [track_to_cot(status, _radar_cot_type(status, radar_marker.radar_key(status) in civil_keys), stale_s=LAND_STALE_S * 2)
+               for status in _radar_markers.due(RADAR_KEEPALIVE_S) if _gate.allowed(status)]
+    return [xml for xml in events if xml]
+
+
 def _radar_ticker(sender, civil_keys: set) -> None:
-    """What the layer adds for display, on its own clock: the rotating beam (computed from the radar's north marker and rotation period) and
-    the keepalive of a silent radar's site marker. The decoder publishes neither."""
-    period, last_keepalive = 1.0 / max(RADAR_BEAM_HZ, 0.1), 0.0
     while True:
-        time.sleep(period)
+        time.sleep(1.0 / max(RADAR_BEAM_HZ, 0.1))
         try:
-            for status, azimuth, rotation in _radar_markers.beams():
-                xml = _radar_beam_cot(status, azimuth, rotation, radar_marker.radar_key(status) in civil_keys)
-                if xml:
-                    sender.send(xml)
-            if time.time() - last_keepalive >= 1.0:
-                last_keepalive = time.time()
-                for status in _radar_markers.due(RADAR_KEEPALIVE_S):
-                    xml = track_to_cot(status, _radar_cot_type(status, radar_marker.radar_key(status) in civil_keys), stale_s=LAND_STALE_S * 2)
-                    if xml:
-                        sender.send(xml)
+            for xml in radar_events(civil_keys):
+                sender.send(xml)
         except Exception as exc:  # noqa: BLE001 — a display extra must never stop the layer
             print("radar beam/keepalive error: {}".format(exc), flush=True)
 
@@ -784,16 +720,25 @@ def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
     if ticker:
         threading.Thread(target=_radar_ticker, args=(sender, civil_keys), name="radar-beam", daemon=True).start()
 
-    def handler(sample):
-        # CAT-34 status also ships in several views; consume the flat JSON only
-        # (bare-topic publishers have no view suffix — see make_handler).
-        if _terminal_view(str(sample.key_expr)) in _NON_JSON_VIEWS:
-            return
-        try:
-            track = json.loads(bytes(sample.payload).decode())
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            return
-        civil = "/radar/neutral/radar" in str(sample.key_expr)
+    def remove(track) -> None:
+        # The delete may name the site by its uid only: find the marker that was drawn, and take its beam with it.
+        named = {str(track[field]) for field in ("uid", "sensor_id") if track.get(field)}
+        shown = []
+
+        def matches(status) -> bool:
+            found = bool(named & {str(status.get("uid")), str(status.get("sensor_id"))})
+            if found:
+                shown.append(status)
+            return found
+
+        _radar_markers.forget_where(matches)
+        for status in shown or [track]:
+            sender.send(_delete_point_cot(_uid(status)))
+            if status.get("sensor_id"):
+                sender.send(_delete_point_cot(_uid(dict(status, sensor_id="BEAM-" + str(status["sensor_id"])))))
+
+    def show(track, key) -> None:
+        civil = "/radar/neutral/radar" in key
         sac = track.get("sac"); sic = track.get("sic")
         track = _radar_markers.update(track)          # online_since, speed/course of a moving site; beam timing kept for the ticker
         if sac is not None:
@@ -815,7 +760,7 @@ def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
                 _radar_cot_type(track, civil), track.get("sensor_name", "RADAR"),
                 track.get("psr_status", "-"), track.get("ssr_status", "-"),
                 track.get("mds_status", "-")), flush=True)
-    return handler
+    return _gate.handler(show, remove)
 
 
 # ---------------------------------------------------------------------------
@@ -900,10 +845,7 @@ def run_out(args):
     _start_dr_thread(sender)
     _LATENCY.start(session)
     subs = []
-    twin_key = "{}/air/trackfusion/suppress/twin/*".format(TOPIC_ROOT)
-    subs.append(subscribe(session, twin_key, _twins.on_sample))
-    print("SUB {} → [duplicate suppression from track fusion]".format(twin_key), flush=True)
-    subs.append(subscribe(session, "{}/air/trackfusion/suppress/civil/*".format(TOPIC_ROOT), _twins.on_military))
+    subs += _gate.subscribe(session, TOPIC_ROOT, subscribe)
     for suffix, (cot_type, stale_s) in _TOPIC_COT.items():
         key = "{}/{}".format(TOPIC_ROOT, suffix)
         fn = cot_type.__name__ if callable(cot_type) else str(cot_type)

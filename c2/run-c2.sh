@@ -3,6 +3,8 @@
 #   run-c2.sh tak-out        Zenoh tracks  -> TAK Server (CoT)          tak_bridge.py --direction out
 #   run-c2.sh tak-in         TAK Server    -> Zenoh                     tak_bridge.py --direction in
 #   run-c2.sh sitaware-out   Zenoh tracks  -> SitaWare NVG feed         sitaware_bridge.py --direction out
+#   run-c2.sh sitaware-in    SitaWare NVG exports -> Zenoh              sitaware_nvg_bridge.py
+#   run-c2.sh fusion         raw radar tracks -> fused tracks           fusion.py (without it no output shows a raw radar track)
 #   run-c2.sh translator     every protocol route (decoders)  -> Zenoh        transformer/main.py (extra arguments pick routes, e.g. cat48@zenoh)
 #   run-c2.sh nffi-layer | ffi-layer | nffi-bridge | ffi-bridge         the NFFI/FFI force-tracking pair
 # EFDI_C2_ENV=path/to/file.env picks another settings file. Extra arguments go to the script (e.g. --verbose).
@@ -15,12 +17,14 @@ case "$what" in
     tak-out)       script="$base/bridges/vendors/tak/tak_bridge.py";         args=(--direction out) ;;
     tak-in)        script="$base/bridges/vendors/tak/tak_bridge.py";         args=(--direction in) ;;
     sitaware-out)  script="$base/bridges/vendors/sitaware/sitaware_bridge.py"; args=(--direction out) ;;
+    sitaware-in)   script="$base/bridges/vendors/sitaware/sitaware_nvg_bridge.py"; args=() ;;
+    fusion)        script="$base/protocols/vendors/random/fusion.py";      args=() ;;
     translator)    script="$here/transformer/main.py";                     args=() ;;
     nffi-layer)    script="$base/layers/vendors/sitaware/nffi_layer.py";     args=() ;;
     ffi-layer)     script="$base/layers/vendors/sitaware/ffi_layer.py";      args=() ;;
     nffi-bridge)   script="$base/bridges/vendors/nffi/nffi_bridge.py";       args=() ;;
     ffi-bridge)    script="$base/bridges/vendors/nffi/ffi_bridge.py";        args=() ;;
-    *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
 envfile="${EFDI_C2_ENV:-$own/c2.env}"
 # shellcheck source=/dev/null

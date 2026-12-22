@@ -11,7 +11,6 @@ the decoding after the frame has entered the local router.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import struct
 import threading
