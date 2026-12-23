@@ -30,6 +30,8 @@ PROGRAMS = {                                                       # command: pr
     "nffi-bridge": ("bridges/vendors/nffi/nffi_bridge.py", [], "raw NFFI bytes to Zenoh"),
     "ffi-bridge": ("bridges/vendors/nffi/ffi_bridge.py", [], "raw FFI bytes to Zenoh"),
 }
+if GATEWAY:
+    del PROGRAMS["aartos-raw"]                                     # the gateway takes AARTOS data from an edge router
 
 
 def load_settings(file: Path) -> None:
@@ -58,6 +60,8 @@ def prepare() -> None:
 def start(program: str, options: list[str]) -> None:
     """Runs the program in this process, so that a stop of the service reaches it."""
     prepare()
+    from translator.engine import plain_output                     # on the path since prepare()
+    plain_output()
     sys.path[0] = str(Path(program).parent)
     sys.argv = [program, *options]
     runpy.run_path(program, run_name="__main__")

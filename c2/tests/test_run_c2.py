@@ -17,11 +17,11 @@ C2 = runpy.run_path(str(LAUNCHER))
 PLAIN = {**os.environ, "EFDI_LOG_STAMP": "0"}                      # no time before each line, also when compose/ is on PYTHONPATH
 
 
-def _run(tmp_path, *args, settings="", program=None):
+def _run(tmp_path, *args, settings="", program=None, **more):
     """The launcher in its own process, with nothing of this environment but the path; `program` stands in for the C2 program."""
     file = tmp_path / "c2.env"
     file.write_text(settings, encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "TEMP", "TMP")} | {"EFDI_C2_ENV": str(file)}
+    env = {k: v for k, v in os.environ.items() if k.upper() in ("PATH", "SYSTEMROOT", "TEMP", "TMP")} | {"EFDI_C2_ENV": str(file)} | more
     command = [sys.executable, str(LAUNCHER), *args]
     if program is not None:
         stand_in = tmp_path / "stand_in.py"
@@ -35,7 +35,7 @@ def test_the_decoders_start_and_know_their_routes(tmp_path):
     assert "KeyError: 'no-such-route'" in _run(tmp_path, "translator", "no-such-route@tcp_listen").stderr
 
 
-@pytest.mark.parametrize("name", ["aartos-raw", "asterix-raw"])
+@pytest.mark.parametrize("name", sorted({"aartos-raw", "asterix-raw"} & set(C2["PROGRAMS"])))
 def test_a_raw_feed_starts_and_says_which_setting_it_misses(name, tmp_path):
     done = _run(tmp_path, name)
     assert done.returncode != 0 and re.search(r"is not set|^Set [A-Z_]+ ", done.stderr.splitlines()[-1]), done.stderr
@@ -70,6 +70,12 @@ def test_the_program_gets_its_arguments_and_its_own_folder(tmp_path):
     (tmp_path / "beside.py").write_text("X = 1\n")
     done = _run(tmp_path, "--verbose", "x y", program="import os, sys, beside\nprint(sys.argv[1:], os.getcwd(), __name__)")
     assert done.stdout.strip() == f"['--verbose', 'x y'] {CODE} __main__", done.stderr
+
+
+def test_a_program_keeps_running_when_the_terminal_cannot_show_a_character(tmp_path):
+    """Windows writes a log in cp1252, which has no arrow: the program must not end there."""
+    done = _run(tmp_path, program="print('SUB a \u2192 b')\nprint('still here')", PYTHONIOENCODING="cp1252")
+    assert done.stdout.splitlines() == ["SUB a \\u2192 b", "still here"], done.stderr
 
 
 def test_a_program_without_a_settings_file_says_so(tmp_path):
