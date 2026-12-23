@@ -595,7 +595,10 @@ _LATENCY = StageReporter(os.environ.get("TAK_LATENCY_NAME") or "tak_layer")     
 
 def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STALE_S):
     def came_from_tak(track) -> bool:
-        """A TAK Server connection is bidirectional: never send a TAK track back into its own server (other TAK servers and SitaWare still get it)."""
+        """A TAK Server connection is bidirectional: never send a TAK track back into its own server (other TAK servers and SitaWare still get it).
+        The same for a CoT target whose frame this output already passed on raw: the track would be a second marker."""
+        if track.get("cot_type") and time.monotonic() - _raw_sent.get(str(track.get("uid")), -_RAW_SENT_S) < _RAW_SENT_S:
+            return True
         if track.get("_ingress") != "tak_server" or not getattr(sender, "drop_tak_ingress", False):
             return False
         guard = getattr(sender, "echo_guard", None)
@@ -780,6 +783,11 @@ class EdgeCounters:
         self.last_log = 0.0
 
 
+# uid -> when its frame last went to TAK byte for byte. An edge router that translates its own CoT also sends that target as a track.
+_raw_sent: dict[str, float] = {}
+_RAW_SENT_S = 300.0
+
+
 def make_edge_handler(root: str, sender, bucket, counters: EdgeCounters, verbose: bool):
     def on_sample(sample):
         try:
@@ -802,6 +810,9 @@ def make_edge_handler(root: str, sender, bucket, counters: EdgeCounters, verbose
                     root, exc, counters.refused, counters.rate_limited), flush=True)
             return
         sender.send(xml)                                   # the received bytes, unchanged
+        if len(_raw_sent) > 50_000:
+            _raw_sent.clear()                              # ids come from the edge: keep the table bounded
+        _raw_sent[edge_raw._parse(xml).get("uid")] = time.monotonic()
         counters.forwarded += 1
         if verbose:
             print("CoT from {} -> TAK ({} bytes)".format(root, len(xml)), flush=True)

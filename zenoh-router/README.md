@@ -16,7 +16,7 @@ Needs Docker. The first build compiles Zenoh.
 
 ```
 docker build -t efdi-zenoh-router:1.10.2-pq-crl-acl zenoh-router
-docker run -d --name zenoh-router --restart unless-stopped --network host \
+docker run -d --init --name zenoh-router --restart unless-stopped --network host \
   -v /etc/zenoh:/etc/zenoh:ro efdi-zenoh-router:1.10.2-pq-crl-acl -c /etc/zenoh/router.json5
 ```
 

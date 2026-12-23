@@ -1,9 +1,13 @@
 """tak_bridge: only atoms (a-...) become tracks, and the connection defaults to the tak_layer one (mTLS 8089)."""
 
 import importlib.util
+import json
 import pathlib
 import sys
+import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 for sub in (".", "control", "generated", "generated/protocols"):
@@ -106,3 +110,28 @@ def test_a_tak_emergency_frame_names_its_client_and_a_cancel_clears_it():
     assert bridge._emergency(_frame("b-a-o-can", '<emergency cancel="true"/>')) == ("ANDROID-1", None)
     assert bridge._emergency(_event("a-f-G-U-C")) is None and bridge._emergency(_event("t-x-d-d")) is None
     assert bridge._normalize_event(alert) is None                                              # still not a track of its own
+
+
+def test_a_cot_target_that_went_to_tak_raw_is_not_drawn_a_second_time_as_a_track():
+    """An edge router that translates its own CoT sends the frame and the track. TAK took the frame byte for byte: the track would be a second marker."""
+    from protocols.vendors.random import edge_raw
+    from protocols.vendors.random.proto.raw_envelope_pb2 import RawEnvelope
+
+    now = datetime.now(timezone.utc)
+    start, stale = (t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in (now, now + timedelta(minutes=1)))
+    frame = (f'<event version="2.0" uid="ADSB-1" type="a-u-A" time="{start}" start="{start}" stale="{stale}" how="m-g">'
+             '<point lat="54.7" lon="25.3" hae="100" ce="9" le="9"/><detail/></event>').encode()
+    sent = []
+    sender = SimpleNamespace(send=sent.append)
+    on_raw = bridge.make_edge_handler("xx/unit/a-edge", sender, edge_raw.TokenBucket(100.0), bridge.EdgeCounters(), verbose=False)
+    on_track = bridge.make_handler("a-u-A", sender, verbose=False)
+
+    def track(uid):
+        fields = {"uid": uid, "cot_type": "a-u-A", "lat_deg": 54.7, "lon_deg": 25.3, "_ts": time.time(), "_src": "cot"}
+        return SimpleNamespace(payload=json.dumps(fields).encode(), key_expr="xx/unit/gateway1/air/cot/unknown/aircraft/tracks/v1")
+
+    on_raw(SimpleNamespace(payload=RawEnvelope(source="udp-ingress", protocol="unknown", payload=frame, transport="udp").SerializeToString()))
+    on_track(track("ADSB-1"))
+    assert len(sent) == 1
+    on_track(track("ADSB-2"))                               # no raw copy of this one: drawn
+    assert len(sent) == 2
