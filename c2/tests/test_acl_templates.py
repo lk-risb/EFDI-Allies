@@ -1,4 +1,4 @@
-"""The access-rule templates in examples/zenoh-acl/ on a real, unchanged Zenoh router with mTLS: what must cross, crosses; nothing else does.
+"""The access-rule templates in examples/zenoh-acl/ on a real Zenoh router with mTLS, unchanged and (when it is built) from zenoh-router/: what must cross, crosses; nothing else does.
 Everything runs on loopback, so the interface named in a template is replaced by `lo`: the split by interface itself is not shown here."""
 import contextlib
 import json
@@ -15,7 +15,15 @@ zenoh = pytest.importorskip("zenoh")
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEMPLATES = ROOT / "examples" / "zenoh-acl"
 IMAGE = "eclipse/zenoh:1.10.2@sha256:1885c59e7df9f38f73cc3ec0ba5b8efccb566b059a9ae3dd9c3095dcf760b86f"
+OURS = "efdi-zenoh-router:1.10.2-pq-crl-acl"
 pytestmark = pytest.mark.skipif(not shutil.which("docker") or not shutil.which("openssl"), reason="needs docker and openssl")
+
+
+@pytest.fixture(params=[IMAGE, OURS], ids=["unchanged", "ours"])
+def image(request):
+    if request.param == OURS and subprocess.run(["docker", "image", "inspect", OURS], capture_output=True).returncode:
+        pytest.skip(f"not built: docker build -t {OURS} zenoh-router")
+    return request.param
 
 
 def certificates(d, issued):
@@ -33,14 +41,14 @@ def certificates(d, issued):
 
 
 @contextlib.contextmanager
-def router(d, template, port_shift):
+def router(d, template, port_shift, image):
     text = (TEMPLATES / template).read_text(encoding="utf-8")
     text = re.sub(r"0\.0\.0\.0:(\d+)", lambda m: f"127.0.0.1:{int(m[1]) + port_shift}", text)
     text = re.sub(r"interfaces: \[[^\]]*\]", 'interfaces: ["lo"]', text)
     (d / "router.json5").write_text(text)
     (d / "router.json5").chmod(0o644)
     name = f"acl-template-{os.getpid()}-{port_shift}"
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--network", "host", "-v", f"{d}:/etc/zenoh/tls:ro", IMAGE, "-c", "/etc/zenoh/tls/router.json5"],
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--user", f"{os.getuid()}:{os.getgid()}", "--network", "host", "-v", f"{d}:/etc/zenoh/tls:ro", image, "-c", "/etc/zenoh/tls/router.json5"],
                    check=True, capture_output=True)
     try:
         time.sleep(3)
@@ -69,10 +77,10 @@ def crosses(sender, receiver, key):
     return got == [key]
 
 
-def test_border_router(tmp_path):
+def test_border_router(tmp_path, image):
     certificates(tmp_path, {"router": ("own-ca", "border1"), "own": ("own-ca", "own-router1"), "partner": ("partner-ca", "partner-router1"),
                             "stranger": ("partner-ca", "someone-else")})
-    with router(tmp_path, "border-router.json5", 10000):
+    with router(tmp_path, "border-router.json5", 10000, image):
         own, partner, stranger = client(tmp_path, "own", "own-ca", 17448), client(tmp_path, "partner", "own-ca", 17447), client(tmp_path, "stranger", "own-ca", 17447)
         try:
             table = [   # who sends, who listens, key, crosses
@@ -87,14 +95,21 @@ def test_border_router(tmp_path):
                 (own, stranger, "from/aa/org-a/air/t1/tracks/v1", False),
             ]
             assert [crosses(a, b, key) for a, b, key, _ in table] == [expected for *_, expected in table]
+            wide = []
+            listener = own.declare_subscriber("from/bb/org-b/**", lambda sample: wide.append(str(sample.key_expr)))
+            time.sleep(0.5)
+            partner.put("from/bb/org-b/**", b"x")                               # touches the denied key without lying inside it
+            time.sleep(0.5)
+            listener.undeclare()
+            assert wide == ([] if image == OURS else ["from/bb/org-b/**"])
         finally:
             for session in (own, partner, stranger):
                 session.close()
 
 
-def test_send_only_sensors(tmp_path):
+def test_send_only_sensors(tmp_path, image):
     certificates(tmp_path, {"router": ("own-ca", "central1"), "one": ("own-ca", "sensor1-edge"), "two": ("own-ca", "sensor2-edge"), "user": ("own-ca", "c2-host1")})
-    with router(tmp_path, "send-only-sensors.json5", 10100):
+    with router(tmp_path, "send-only-sensors.json5", 10100, image):
         one, two, user = (client(tmp_path, name, "own-ca", 17547) for name in ("one", "two", "user"))
         try:
             table = [

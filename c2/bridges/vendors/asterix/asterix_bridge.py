@@ -24,13 +24,13 @@ from protocols.vendors.random.gateway import open_session, subscribe
 UPSTREAM_ENDPOINT = os.environ.get(
     "ASTERIX_ZENOH_UPSTREAM_ENDPOINT", ""
 ).strip()
-# One or more upstream topic roots, comma-separated: every router or pod that sends ASTERIX can be listed.
+# Every edge router on the Config page's list is read (edge_roots.py); this names more topic roots, comma-separated.
 UPSTREAM_ROOTS = [
     root.strip().strip("/")
     for root in os.environ.get("ASTERIX_ZENOH_UPSTREAM_ROOT", topic_root()).split(",")
     if root.strip().strip("/")
 ]
-# Edges that translate themselves (EDGE_TRANSLATES_ROOTS, the same list as the translated-ingest bridge's TRANSLATED_ROOTS) are not decoded here again:
+# Edges that translate ASTERIX themselves (EDGE_TRANSLATE=1 there) are not decoded here again:
 # their raw frames stay on the router for archive and replay, their finished tracks are adopted by translated_ingest_bridge.py.
 TRANSLATED_ROOTS = {r.strip().strip("/") for r in os.environ.get("EDGE_TRANSLATES_ROOTS", "").split(",") if r.strip().strip("/")}
 UPSTREAM_ROOTS = [root for root in UPSTREAM_ROOTS if root not in TRANSLATED_ROOTS]
@@ -138,12 +138,8 @@ def run() -> None:
             "ASTERIX_ZENOH_UPSTREAM_ENDPOINT is not set "
             "(for the current plaintext test, use tcp/<router-host>:7448)"
         )
-    if not UPSTREAM_ROOTS and TRANSLATED_ROOTS:
-        print("ASTERIX upstream relay idle: every listed root translates itself ({})".format(", ".join(sorted(TRANSLATED_ROOTS))), flush=True)
-        while True:
-            time.sleep(3600)
-    if not UPSTREAM_ROOTS or not LOCAL_ROOT:
-        raise SystemExit("ASTERIX upstream and local topic roots must not be empty")
+    if not LOCAL_ROOT:
+        raise SystemExit("the gateway's own topic root must not be empty")
 
     while True:
         try:
@@ -201,27 +197,25 @@ def run() -> None:
                 flush=True,
             )
 
-    subscribers = [
-        subscribe(upstream_session, root + "/raw/asterix/*", lambda sample, root=root: on_sample(sample, root))
-        for root in UPSTREAM_ROOTS
-    ]
+    from protocols.vendors.random import edge_roots
+    edges = edge_roots.Follower(lambda root: subscribe(upstream_session, root + "/raw/asterix/*", lambda sample: on_sample(sample, root)),
+                                always=UPSTREAM_ROOTS,
+                                never=TRANSLATED_ROOTS | ({LOCAL_ROOT} if UPSTREAM_ENDPOINT == LOCAL_ENDPOINT else set()))    # on our own router: not our own frames
     print(
         "ASTERIX Zenoh ingress {} {} -> {} {}/raw/asterix/catN".format(
             UPSTREAM_ENDPOINT,
-            ", ".join(root + "/raw/asterix/*" for root in UPSTREAM_ROOTS),
+            ", ".join(root + "/raw/asterix/*" for root in edges.roots),
             LOCAL_ENDPOINT,
             LOCAL_ROOT,
         ),
         flush=True,
     )
     try:
-        while True:
-            time.sleep(1)
+        edges.run()
     except KeyboardInterrupt:
         pass
     finally:
-        for subscriber in subscribers:
-            subscriber.undeclare()
+        edges.undeclare()
         upstream_session.close()
         local_session.close()
         print(

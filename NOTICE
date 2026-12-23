@@ -4,3 +4,9 @@ Copyright 2026 lk-risb
 Licensed under the EUPL, version 1.2. See LICENSE.
 
 The submodule transformer/ has its own NOTICE: third-party material (SAPIENT schema, APP-6(D) names, ASTERIX specifications) lies there.
+
+Third-party material in this repository, under its own license (Apache License 2.0: LICENSES/Apache-2.0.txt):
+
+  * Patches to Eclipse Zenoh
+    zenoh-router/patches/
+    Changes to files of https://github.com/eclipse-zenoh/zenoh, Eclipse Public License 2.0 or Apache License 2.0

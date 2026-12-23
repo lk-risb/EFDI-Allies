@@ -18,6 +18,6 @@ Two router configurations to copy and change. Both deny everything that is not l
 - A track needs four rules to cross: write in, read out, and the same pair on the other side. If one is missing, nothing arrives and nothing is logged.
 - `**` does not match keys with an `@` part. Zenoh keeps recovery data there (`<key>/@adv/...`). To let a receiver catch up after a cut, list `<root>/**/@adv/**` too.
 - An unchanged Zenoh router stops a denied key only when the whole key lies inside the rule. A sender can put on `from/bb/org-b/**`, which also touches `from/bb/org-b/ctl/cmd`. Let your
-  programs ignore samples whose key holds a wildcard, or build the router with the patch in [EFDI-Gateway](https://github.com/lk-risb/EFDI-Gateway) (`compose/zenoh-router/patches/`).
+  programs ignore samples whose key holds a wildcard, or run the router from [`zenoh-router/`](../../zenoh-router/README.md), which refuses such a key.
 
 `c2/tests/test_acl_templates.py` runs both files on a real router with real certificates (Docker and openssl needed). It runs on one machine, so it does not show the split by interface.

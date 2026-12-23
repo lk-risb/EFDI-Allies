@@ -9,7 +9,7 @@
     dest: "{{ allies_repo_dir }}"
     version: "{{ allies_repo_version }}"
     update: true
-    recursive: false          # setup.sh fetches transformer/
+    recursive: false          # install.py fetches transformer/
   register: allies_checkout
 
 - name: Look for the protobuf bindings
@@ -19,7 +19,7 @@
 
 - name: The program, the virtualenv and the protobuf bindings (after every change of version; safe to run again)
   ansible.builtin.command:
-    argv: ["{{ allies_repo_dir }}/scripts/setup.sh"]
+    argv: [python3, scripts/install.py]
     chdir: "{{ allies_repo_dir }}"
   when: allies_checkout is changed or not allies_bindings.stat.exists
   changed_when: true

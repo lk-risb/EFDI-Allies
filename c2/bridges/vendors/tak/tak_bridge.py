@@ -27,6 +27,7 @@ import re
 import os
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -279,7 +280,7 @@ _DEFAULT_STALE_S = 300.0
 # TAK Server never sends a stored drawing again, so the drawings this input heard are kept in a file and read back at start: a restart
 # (an update) otherwise forgot every TAK drawing until its author sent it again. Positions are not kept: TAK repeats them.
 _DRAWING_STATE = os.environ.get("TAK_DRAWING_STATE") or os.path.join(
-    os.environ.get("POD_STATE_DIR") or "/tmp",
+    os.environ.get("POD_STATE_DIR") or tempfile.gettempdir(),
     "tak-ingest-drawings{}.json".format("-" + os.environ["TAK_ROW"] if os.environ.get("TAK_ROW") else ""))
 
 
@@ -513,7 +514,7 @@ _marker_seen: dict[str, float] = {}      # uid -> when a marker (not a trail) wa
 _trail_sent: dict[str, float] = {}       # trail uid -> when it was last sent
 # The trail table survives a restart: a layer that forgot its trails could never retract the lines it had
 # already drawn, and they stayed on the clients for good.
-_TRAIL_STATE = os.environ.get("TAK_TRAIL_STATE") or os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "tak-layer-trails.json")
+_TRAIL_STATE = os.environ.get("TAK_TRAIL_STATE") or os.path.join(os.environ.get("POD_STATE_DIR") or tempfile.gettempdir(), "tak-layer-trails.json")
 _TRAIL_STATE_EVERY_S = 30.0
 _trail_saved_at = 0.0
 
@@ -884,11 +885,11 @@ def run_out(args):
         print("shutting down on {}".format(signal.Signals(signum).name), flush=True)
         stop.set()
 
-    for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for _name in ("SIGTERM", "SIGINT", "SIGHUP"):
         try:
-            signal.signal(_sig, _on_signal)
-        except (OSError, ValueError):
-            pass  # not the main thread, or the platform lacks this signal
+            signal.signal(getattr(signal, _name), _on_signal)
+        except (AttributeError, OSError, ValueError):
+            pass  # not the main thread, or the platform lacks this signal (Windows has no SIGHUP)
 
     print("Bridge running — Ctrl-C to stop", flush=True)
     try:

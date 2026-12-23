@@ -40,7 +40,7 @@ def repo_files():
 
 @cache
 def repo_dirs():
-    return frozenset(str(d) for f in repo_files() for d in Path(f).parents)
+    return frozenset(d.as_posix() for f in repo_files() for d in Path(f).parents)
 
 
 def secret_file(name):

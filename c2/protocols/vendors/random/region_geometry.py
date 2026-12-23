@@ -14,6 +14,7 @@ an alert source names ("Kaliningrad Oblast", "Mordovia") by region_index() / mat
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -26,7 +27,7 @@ _HEADERS = {"User-Agent": "EFDI-region-geometry (+open data, credit geoBoundarie
 
 
 def _cache_dir() -> str:
-    return os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "region-geometry")
+    return os.path.join(os.environ.get("POD_STATE_DIR") or tempfile.gettempdir(), "region-geometry")
 
 
 def _read_url(url: str, timeout: int = 60) -> bytes:

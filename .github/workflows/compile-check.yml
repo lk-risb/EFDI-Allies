@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   compile-check:
-    name: Compile check and tests of c2/
-    runs-on: ubuntu-latest
+    name: Compile check and tests of c2/ (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -22,8 +26,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile the C2 modules
-        run: python3 -m compileall -q c2
+        run: python -m compileall -q c2
       - name: Tests (the transformer is tested in its own repository)
         run: |
           pip install -q -r requirements-test.txt
-          python3 -m pytest c2/tests -q
+          python transformer/tools/generate_protobuf.py
+          python -m pytest c2/tests -q

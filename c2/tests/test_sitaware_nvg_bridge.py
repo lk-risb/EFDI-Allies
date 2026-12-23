@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 import urllib.error
 from pathlib import Path
@@ -129,11 +130,11 @@ def test_status_file_is_private(tmp_path):
     path = tmp_path / "s.json"
     bridge.write_status({"1": {"ok": True}}, path)
     assert json.loads(path.read_text()) == {"1": {"ok": True}}
-    assert path.stat().st_mode & 0o007 == 0
+    assert path.stat().st_mode & 0o007 == 0 or os.name == "nt"      # Windows has no owner mode
 
 
 def test_the_nvg_feed_really_refuses_the_ingress_tag():
-    layer = (COMPOSE / "bridges" / "vendors" / "sitaware" / "sitaware_bridge.py").read_text()
+    layer = (COMPOSE / "bridges" / "vendors" / "sitaware" / "sitaware_bridge.py").read_text(encoding="utf-8")
     assert 'track.get("_ingress") == "%s"' % bridge.INGRESS_TAG in layer
 
 

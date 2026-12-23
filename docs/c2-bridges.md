@@ -13,13 +13,13 @@ Settings: `c2/c2.env`, or the file in `EFDI_C2_ENV`.
 ## TAK Server
 
 1. Get both `.p12` files from TAK Server.
-2. Run `c2/tak-credentials.sh --client client.p12 --trust truststore-root.p12 --out c2/tak-certs`. It asks for the passwords.
+2. Run `c2/tak-credentials.sh --client client.p12 --trust truststore-root.p12 --out c2/tak-certs`. It asks for the passwords. It needs `bash` and `openssl`: on Windows run it in Git Bash.
 3. Set `TAK_HOST`, `TAK_PORT`, `TAK_TLS=1`, `TAK_CERT`, `TAK_KEY`, `TAK_CA`. Relative paths start in `c2/`.
-4. Run `c2/run-c2.sh tak-out` (to TAK) and `c2/run-c2.sh tak-in` (from TAK).
+4. Run `python c2/run_c2.py tak-out` (to TAK) and `python c2/run_c2.py tak-in` (from TAK).
 
 ## SitaWare
 
-`c2/run-c2.sh sitaware-out` serves the NVG feed. Open its port to SitaWare only.
+`python c2/run_c2.py sitaware-out` serves the NVG feed. Open its port to SitaWare only.
 
 | Setting | Meaning |
 |---|---|
@@ -76,5 +76,5 @@ Set a `C2_FEED_PRIORITY` on each. The lowest alive feeds. Cut off from each othe
 | `Set TAK_HOST ...` or `TAK_CA is required` | complete the TAK settings |
 | TLS name error from TAK | set `TAK_TLS_SERVER_NAME`; `TAK_HOST_FALLBACK` gives a second address |
 | NVG feed refuses to start | set the login and TLS, or the two `ALLOW` settings |
-| radar tracks missing | start `c2/run-c2.sh fusion`; CAT-48 also needs the radar position |
+| radar tracks missing | start `python c2/run_c2.py fusion`; CAT-48 also needs the radar position |
 | a source missing on one C2 | check `rules.json` and your hook |

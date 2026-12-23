@@ -6,8 +6,7 @@ Wants=network-online.target
 [Service]
 User={{ ansible_user }}
 WorkingDirectory={{ allies_repo_dir }}
-Environment=PATH={{ allies_repo_dir }}/.venv/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart={{ allies_repo_dir }}/c2/run-c2.sh %i
+ExecStart={{ allies_repo_dir }}/.venv/bin/python c2/run_c2.py %i
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

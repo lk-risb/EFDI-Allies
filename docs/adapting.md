@@ -3,7 +3,7 @@
 ## Add a protocol
 
 The protocols are in the [transformer](https://github.com/lk-risb/transformer) repository. Its [README](../transformer/README.md) says how to add one.
-To try it here first, write it in `transformer/protocols/vendors/<vendor>/` and run `c2/run-c2.sh translator <name>`.
+To try it here first, write it in `transformer/protocols/vendors/<vendor>/` and run `python c2/run_c2.py translator <name>`.
 
 ## Change the look or the data
 

@@ -4,7 +4,7 @@ C2 connections and track fusion. Marker appearance is in `../transformer/layers/
 
 | File | Function |
 |---|---|
-| `run-c2.sh`, `c2.env.example`, `_env.sh` | launcher and settings |
+| `run_c2.py`, `c2.env.example` | launcher and settings |
 | `tak-credentials.sh` | `.p12` files to `cert.pem`, `key.pem`, `ca.pem` |
 | `bridges/vendors/tak/tak_bridge.py` | tracks to TAK and from TAK |
 | `bridges/vendors/sitaware/sitaware_bridge.py` | NVG feed that SitaWare pulls |
@@ -18,31 +18,23 @@ C2 connections and track fusion. Marker appearance is in `../transformer/layers/
 
 | Command | Does |
 |---|---|
-| `c2/run-c2.sh translator [route@source]` | protocol routes |
-| `c2/run-c2.sh tak-out`, `tak-in` | TAK |
-| `c2/run-c2.sh sitaware-out`, `sitaware-in` | NVG feed; SitaWare NVG exports |
-| `c2/run-c2.sh fusion` | track fusion. TAK and SitaWare show a raw CAT-48 or CAT-20 track only through it |
-| `c2/run-c2.sh nffi-layer`, `ffi-layer` | set `NFFI_LAYER_CONNECT` / `FFI_LAYER_CONNECT` = `host:port` |
-| `c2/run-c2.sh nffi-bridge`, `ffi-bridge` | set `NFFI_HOST`, `NFFI_PORT` / `FFI_HOST`, `FFI_PORT` |
+| `python c2/run_c2.py translator [route@source]` | protocol routes |
+| `python c2/run_c2.py tak-out`, `tak-in` | TAK |
+| `python c2/run_c2.py sitaware-out`, `sitaware-in` | NVG feed; SitaWare NVG exports |
+| `python c2/run_c2.py fusion` | track fusion. TAK and SitaWare show a raw CAT-48 or CAT-20 track only through it |
+| `python c2/run_c2.py nffi-layer`, `ffi-layer` | set `NFFI_LAYER_CONNECT` / `FFI_LAYER_CONNECT` = `host:port` |
+| `python c2/run_c2.py nffi-bridge`, `ffi-bridge` | set `NFFI_HOST`, `NFFI_PORT` / `FFI_HOST`, `FFI_PORT` |
 
 A route can listen for UDP or TCP. It drops senders that are not in its `ALLOW` list:
 
 ```
-CAT48_PORT=50048 CAT48_ALLOW=192.0.2.10 c2/run-c2.sh translator cat48@udp_listen
-```
-
-The other programs have no `run-c2.sh` command. Load the settings first, then run them from `c2/`:
-
-```
-. c2/_env.sh; efdi_load_env c2/c2.env
-export PYTHONPATH="$PWD/transformer:$PWD/transformer/control:$PWD/transformer/generated:$PWD/c2"
-cd c2
+python c2/run_c2.py translator cat48@udp_listen      # c2.env: CAT48_PORT=50048, CAT48_ALLOW=192.0.2.10
 ```
 
 ## Fusion
 
 ```
-c2/run-c2.sh fusion --verbose
+python c2/run_c2.py fusion --verbose
 ```
 
 - A radar track gets an aircraft's name only by identity: the same ICAO address, or the same discrete squawk and altitude.
@@ -53,15 +45,15 @@ A wrong merge hides a real target. Read the `--verbose` log on your own data fir
 
 ## SitaWare NVG export
 
-`c2/run-c2.sh sitaware-in` (`--once`, `--dry-run`). Targets are in
+`python c2/run_c2.py sitaware-in` (`--once`, `--dry-run`). Targets are in
 `${POD_STATE_DIR}/zenoh/sitaware-nvg-import.json`; the file format is in the module docstring. Use mode 600: the export URL is a password.
 
 ## Relays
 
-| Program | Settings |
+| Command | Settings |
 |---|---|
-| `bridges/vendors/aaronia/aartos_bridge.py` | `AARTOS_ZENOH_UPSTREAM_ENDPOINT`, `AARTOS_ZENOH_UPSTREAM_ROOT` (default: your root) |
-| `bridges/vendors/asterix/asterix_bridge.py` | `ASTERIX_ZENOH_UPSTREAM_ENDPOINT`, `ASTERIX_ZENOH_UPSTREAM_ROOT` (comma-separated) |
+| `aartos-raw` | `AARTOS_ZENOH_UPSTREAM_ENDPOINT`, `AARTOS_ZENOH_UPSTREAM_ROOT` (default: your root) |
+| `asterix-raw` | `ASTERIX_ZENOH_UPSTREAM_ENDPOINT`, `ASTERIX_ZENOH_UPSTREAM_ROOT` (comma-separated) |
 
 Start the relay, then the matching `translator` route (`aartos`, `cat48`).
 

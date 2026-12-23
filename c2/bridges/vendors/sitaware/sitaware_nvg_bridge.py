@@ -154,8 +154,7 @@ def _load_published(path: Path = PUBLISHED_PATH) -> dict:
 def _save_published(sent: dict, path: Path = PUBLISHED_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".nvg-import-published.", dir=str(path.parent), text=True)
-    try:
-        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+    try:      # mkstemp made it readable for its owner only
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump([{"target": target, "uid": uid, "topic": topic}
                        for (target, uid), (_, _, topic) in sent.items()], handle, separators=(",", ":"))
@@ -171,7 +170,7 @@ def write_status(status: dict, path: Path = STATUS_PATH) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".nvg-import-status.", dir=str(path.parent), text=True)
     try:
-        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)
+        os.chmod(temporary, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(status, handle, sort_keys=True, separators=(",", ":"))
         os.replace(temporary, path)

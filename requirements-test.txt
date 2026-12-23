@@ -1,3 +1,2 @@
 -r requirements.txt
 pytest
-grpcio-tools==1.82.1

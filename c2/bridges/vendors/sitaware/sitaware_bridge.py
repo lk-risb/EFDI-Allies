@@ -33,6 +33,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 from namespace_prefix import topic_root
 from layers.vendors.tak import radar_marker  # noqa: F401
@@ -77,6 +78,10 @@ def basic_authorized(header: str | None, username: str, password: str) -> bool:
 class NVGFeedServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)                      # HTTPServer's own asks DNS for this machine's name: half a minute on a Mac
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(
         self,

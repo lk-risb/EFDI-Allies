@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 
@@ -30,7 +31,7 @@ _cache: tuple[float, float, list] = (0.0, 0.0, [])      # read at, mtime, rules 
 
 
 def release_dir() -> str:
-    return os.path.join(os.environ.get("POD_STATE_DIR") or "/tmp", "integrations", "release")
+    return os.path.join(os.environ.get("POD_STATE_DIR") or tempfile.gettempdir(), "integrations", "release")
 
 
 def _rules() -> list:

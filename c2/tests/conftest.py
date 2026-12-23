@@ -1,5 +1,5 @@
 """The C2 part runs on top of the transformer (../transformer, the program shared with EFDI-Gateway and partners): put both on the path the
-way run-c2.sh does, and build the transformer's protobuf bindings on the first run (they are not committed)."""
+way run_c2.py does, and build the transformer's protobuf bindings on the first run (they are not committed)."""
 import importlib
 import importlib.util
 import os

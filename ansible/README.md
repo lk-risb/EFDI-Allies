@@ -1,6 +1,6 @@
 # Ansible
 
-An example to adapt. It installs this repository on your own Debian machines (the inventory group `c2_hosts`) and runs the services you choose (`c2/run-c2.sh` commands) as `efdi-allies@<name>`.
+An example to adapt. It installs this repository on your own Debian machines (the inventory group `c2_hosts`) and runs the services you choose (`run_c2.py` commands) as `efdi-allies@<name>`.
 
 1. `cd ansible`
 2. `cp inventory/hosts.example.yml inventory/hosts.yml`, then set the hosts and `allies_services`.
