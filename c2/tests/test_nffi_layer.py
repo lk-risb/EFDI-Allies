@@ -9,6 +9,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 for sub in (".", "control", "generated", "generated/protocols"):
     sys.path.insert(0, str(ROOT / sub))
@@ -154,3 +156,116 @@ def test_the_framing_can_be_changed_by_the_environment_variable(monkeypatch):
     monkeypatch.setattr(nffi, "FRAMING", "xml")
     assert nffi.track_message(CLIENT).startswith(b"<?xml") and nffi.track_message(CLIENT).endswith(b"\n")
 
+
+
+def test_a_dead_receiver_is_noticed_on_the_connection_dialled_out_even_when_nothing_is_sent():
+    """No TAK user online: nothing is sent, so only TCP keepalive can tell that the receiver is gone."""
+    feed, clients, connected = nffi.NffiFeed(), [], threading.Event()
+    feed.add_client = lambda client: (clients.append(client), connected.set())
+    peer = socket.socket()
+    peer.bind(("127.0.0.1", 0))
+    peer.listen(1)
+    stop = threading.Event()
+    feed.connect_out("127.0.0.1", peer.getsockname()[1], stop, retry_s=0.2)
+    try:
+        assert connected.wait(5)
+        option = clients[0].getsockopt
+        assert option(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        assert option(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 10 and option(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 20000
+    finally:
+        stop.set()
+        peer.close()
+
+
+# ---- what stands still is sent on change and otherwise as a keep-alive (NFFI_LAYER_KEEPALIVE_S), for NFFI and FFI alike ------------------
+
+STANDING = dict(CLIENT, speed_ms=0.0)
+
+
+def _wired(monkeypatch, builder=None, keepalive_s=300.0):
+    """A feed whose clock is ours, with one receiver that records what it is sent."""
+    clock, sent = [1_800_000_000.0], []
+    monkeypatch.setattr("time.time", lambda: clock[0])
+    feed = nffi.NffiFeed(builder, **({} if keepalive_s is None else {"keepalive_s": keepalive_s}))
+    feed.add_client(type("Receiver", (), {"sendall": lambda self, data: sent.append(data), "close": lambda self: None})())
+
+    def report(track, seconds=15):
+        clock[0] += seconds
+        feed.update(dict(track, cot_time_epoch_s=clock[0]), key="x/friendly/x")
+
+    def idle(seconds):                                   # the layer's own loop: refresh() every 30 s
+        for _ in range(int(seconds / 30)):
+            clock[0] += 30
+            feed.refresh()
+    return feed, sent, report, idle, clock
+
+
+@pytest.mark.parametrize("builder", [None, "ffi"])
+def test_a_standing_user_is_sent_once_and_then_only_as_a_keepalive(monkeypatch, builder):
+    if builder:
+        from layers.vendors.sitaware import ffi_layer
+        builder = ffi_layer.track_message
+    feed, sent, report, idle, _ = _wired(monkeypatch, builder)
+    for _ in range(19):                                  # 285 s of reports that differ only in their time
+        report(STANDING)
+        feed.refresh()
+    assert len(sent) == 1
+    report(STANDING)                                     # 300 s: the keep-alive, with a fresh time
+    report(STANDING)
+    assert len(sent) == 2 and sent[0] != sent[1]
+
+
+def test_what_changes_goes_at_once_and_what_moves_as_before(monkeypatch):
+    feed, sent, report, _, _ = _wired(monkeypatch)
+    report(STANDING)
+    for change in ({"lat_deg": 54.8}, {"callsign": "Bravo"}, {"tak_role": "Team Lead"}, {"emergency_str": "911"}):
+        report(dict(STANDING, **change))
+    assert len(sent) == 5
+    for _ in range(4):
+        report(CLIENT)                                   # 2 m/s
+    feed.refresh()
+    assert len(sent) == 10
+
+
+def test_a_silent_standing_user_is_refreshed_by_the_keepalive_only(monkeypatch):
+    feed, sent, report, idle, _ = _wired(monkeypatch)
+    report(STANDING)
+    idle(270)
+    assert len(sent) == 1
+    idle(60)
+    assert len(sent) == 2
+
+
+def test_a_receiver_that_connects_later_gets_every_standing_user_at_once(monkeypatch):
+    feed, _, report, _, _ = _wired(monkeypatch)
+    report(STANDING)
+    late = []
+    feed.add_client(type("Receiver", (), {"sendall": lambda self, data: late.append(data), "close": lambda self: None})())
+    assert len(late) == 1
+
+
+def test_what_was_held_back_by_the_feeder_gate_is_sent_when_this_gateway_takes_over(monkeypatch):
+    feed, sent, report, idle, _ = _wired(monkeypatch)
+    report(STANDING)
+    feed.gate = lambda: False
+    idle(30)
+    report(dict(STANDING, uid="ANDROID-other"))
+    feed.gate = lambda: True
+    idle(30)
+    assert len(sent) == 3                                # both again: the receiver was fed by the other gateway meanwhile
+
+
+def test_the_keepalive_is_60_s_unless_set(monkeypatch):
+    feed, sent, report, _, _ = _wired(monkeypatch, keepalive_s=None)
+    for _ in range(4):
+        report(STANDING)                                 # 0 to 45 s after the first
+    assert len(sent) == 1
+    report(STANDING)
+    assert len(sent) == 2 and nffi.KEEPALIVE_S == 60
+
+
+def test_keepalive_zero_sends_every_report(monkeypatch):
+    feed, sent, report, _, _ = _wired(monkeypatch, keepalive_s=0)
+    report(STANDING)
+    report(STANDING)
+    assert len(sent) == 2

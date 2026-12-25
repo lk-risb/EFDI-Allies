@@ -68,5 +68,7 @@ TAK users reach SitaWare only as NFFI or FFI, not in the NVG feed. Run one of th
 | `NFFI_COUNTRY` | `XXX` |
 | `FFI_LAYER_SYMBOL_STANDARD` | `APP-6(B)` |
 | `TAK_INGEST_REPUBLISH_S` | `30`, repeat of a user's last position |
+| `NFFI_LAYER_KEEPALIVE_S`, `FFI_LAYER_KEEPALIVE_S` | `60`: a user that stands still is sent on change and otherwise this often (`0` = every report). Keep it below the time SitaWare drops a silent track |
+| `TAK_KEEPALIVE_S` | `60`: the same for what does not move towards TAK Server |
 
 Server setup and wire format: [NFFI](../transformer/docs/references/nffi/NFFI.md).

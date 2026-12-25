@@ -4,7 +4,9 @@
 The feed is written for whatever receives it: this layer connects out to a client that waits on a port (NFFI_LAYER_CONNECT=host:port, and
 keeps reconnecting) or serves a listening port a receiver dials in to (NFFI_LAYER_PORT). Whoever is connected gets the current tracks at
 once and then every update, as NFFI XML documents (NFFI_LAYER_VERSION: 1.3 by default; namespace urn:nato:fft:protocols:nffi13 or
-nffi14, one NFFIMessage with one track each, each behind a 16-byte IP1 header); the whole table is re-sent every NFFI_LAYER_REFRESH_S.
+nffi14, one NFFIMessage with one track each, each behind a 16-byte IP1 header); the table is re-sent every NFFI_LAYER_REFRESH_S.
+A user that stands still (no speed) is sent when something in its message other than the time changes, and otherwise every
+NFFI_LAYER_KEEPALIVE_S; a receiver that connects gets the whole table at once.
 What a particular C2 system needs (SitaWare's IP1 Client form, the tested version) is in that system's bridge
 (bridges/vendors/sitaware/sitaware_bridge.py), not here.
 
@@ -35,7 +37,9 @@ Env (at least one of NFFI_LAYER_CONNECT and NFFI_LAYER_PORT is required; the lay
                          (a 0 byte after)
   NFFI_LAYER_C2          name of the C2 system that receives this feed, for the console's push counters (default sitaware)
   NFFI_LAYER_STALE_S     drop a track this long after its last report (default 600)
-  NFFI_LAYER_REFRESH_S   re-send every track this often (default 30)
+  NFFI_LAYER_REFRESH_S   re-send the moving tracks this often (default 30)
+  NFFI_LAYER_KEEPALIVE_S re-send a standing track that did not change this often (default 60; 0 = like a moving one). FFI_LAYER_KEEPALIVE_S
+                         for ffi_layer
 """
 
 import argparse
@@ -53,6 +57,7 @@ from namespace_prefix import topic_root
 from protocols.vendors.random import finite, fusion, ground_unit
 from protocols.vendors.random.output_gate import SHOW, OutputGate
 from protocols.vendors.random.data_stats import record_out
+from protocols.vendors.random.tak_transport import _enable_keepalive
 from protocols.vendors.random.gateway import open_session, subscribe
 
 TOPIC_ROOT = topic_root()
@@ -77,6 +82,7 @@ HEADER_SUBSYSTEM = _header_number("NFFI_LAYER_HEADER_SUBSYSTEM", 256)  # header 
 HEADER_COUNTRY = _header_number("NFFI_LAYER_HEADER_COUNTRY", 1024)     # header bytes 10-11, ISO 3166 numeric
 STALE_S = float(os.environ.get("NFFI_LAYER_STALE_S", "600"))
 REFRESH_S = float(os.environ.get("NFFI_LAYER_REFRESH_S", "30"))
+KEEPALIVE_S = 60.0                        # what stands still and does not change is sent again this often (NFFI_LAYER_KEEPALIVE_S)
 SYSTEM = fusion.own_force_track_system()       # "EFDI-" and this pod's namespace: fusion drops our own tracks that come back by it
 SUBSYSTEM = "TAK"
 TOPICS = tuple("{}/{}/tak/**".format(TOPIC_ROOT, domain) for domain in ("land", "air", "sea"))      # a pilot or a boat crew is a TAK user too
@@ -196,10 +202,11 @@ def frame(document: bytes, now: float | None = None) -> bytes:
 class NffiFeed:
     """The table of tracks and the clients connected to the listening socket."""
 
-    def __init__(self, builder=None, stale_s: float | None = None):
+    def __init__(self, builder=None, stale_s: float | None = None, keepalive_s: float = KEEPALIVE_S):
         self._build = builder or track_message          # ffi_layer.py passes its own message builder
         self._stale_s = STALE_S if stale_s is None else stale_s
-        self._tracks: dict = {}                 # uid -> (time last reported, message, track)
+        self._keepalive_s = keepalive_s                 # 0: what stands still is sent like everything else
+        self._tracks: dict = {}                 # uid -> (time last reported, message, track, what stands still or None, time sent or None)
         self._clients: list = []
         self._lock = threading.Lock()
         self.policy = OutputGate("sitaware", "SITAWARE", duplicates=False)      # what may go to SitaWare, and as what
@@ -216,19 +223,31 @@ class NffiFeed:
                 return
             if message is None:
                 return
-            self._tracks[uid] = (now, message, track)
-        self._send(message)
+            still = None
+            if self._keepalive_s and not finite.number(shown.get("speed_ms")):       # no speed, or a speed of 0
+                still = self._build(dict(shown, cot_time_epoch_s=1.0, _ts=1.0), 1.0)    # the message without its times
+            old = self._tracks.get(uid)
+            sent = old[4] if old and still and old[3] == still else None
+            due = sent is None or now - sent >= self._keepalive_s
+            self._tracks[uid] = (now, message, track, still, now if due else sent)
+        if due and not self._send(message):
+            self._unsent(uid)
+
+    def _unsent(self, uid: str) -> None:
+        with self._lock:
+            if uid in self._tracks:
+                self._tracks[uid] = (*self._tracks[uid][:4], None)
 
     def messages(self, now: float | None = None) -> list:
         now = time.time() if now is None else now
         with self._lock:
-            for uid in [u for u, (seen, _, track) in self._tracks.items() if now - seen > self._stale_s or not self.policy.allowed(track)]:
+            for uid in [u for u, row in self._tracks.items() if now - row[0] > self._stale_s or not self.policy.allowed(row[2])]:
                 self._tracks.pop(uid)
-            return [message for _, message, _ in self._tracks.values()]
+            return [row[1] for row in self._tracks.values()]
 
-    def _send(self, data: bytes) -> None:
+    def _send(self, data: bytes) -> bool:
         if self.gate is not None and not self.gate():
-            return                              # the table is kept; refresh() sends it all once this gateway becomes the feeder
+            return False                        # the table is kept; refresh() sends it all once this gateway becomes the feeder
         with self._lock:
             clients = list(self._clients)
         for client in clients:
@@ -237,6 +256,7 @@ class NffiFeed:
                 record_out("egress-c2-{}-push-{}".format(C2_NAME, os.path.basename(sys.argv[0]).removesuffix(".py")), len(data))
             except OSError:
                 self._drop(client)
+        return True
 
     def _drop(self, client) -> None:
         with self._lock:
@@ -260,8 +280,24 @@ class NffiFeed:
                 return
 
     def refresh(self) -> None:
-        for message in self.messages():
-            self._send(message)
+        """Send the table again, but what stands still only when its keep-alive is due."""
+        now = time.time()
+        self.messages(now)                      # drops the silent and what may no longer go
+        if self.gate is not None and not self.gate():       # another gateway feeds the receiver now: all of it again when this one takes over
+            for uid in list(self._tracks):
+                self._unsent(uid)
+            return
+        with self._lock:
+            table = list(self._tracks.items())
+        for uid, (_, message, _, still, sent) in table:
+            if still and sent is not None and now - sent < self._keepalive_s:
+                continue
+            if not self._send(message):
+                self._unsent(uid)
+                continue
+            with self._lock:
+                if uid in self._tracks:
+                    self._tracks[uid] = (*self._tracks[uid][:4], now)
 
     def connect_out(self, host: str, port: int, stop: threading.Event, retry_s: float = 10.0):
         """Keep a connection to host:port (an NFFI client): send the table when it is made and then every update."""
@@ -270,6 +306,7 @@ class NffiFeed:
                 try:
                     client = socket.create_connection((host, port), timeout=10)
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)       # no 40 ms wait for more data
+                    _enable_keepalive(client)             # with no TAK user online nothing is sent: only this finds a dead receiver
                 except OSError as exc:
                     print("NFFI connect to {}:{} failed: {} - retry in {:.0f}s".format(host, port, exc, retry_s), flush=True)
                     stop.wait(retry_s)
@@ -340,7 +377,7 @@ def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", descripti
     if not args.port and not args.connect:
         raise SystemExit("{0}_CONNECT (host:port) or {0}_PORT is required".format(prefix))
     allow = {a.strip() for a in env("ALLOW").split(",") if a.strip()}
-    feed, stop = NffiFeed(builder, float(env("STALE_S", "600"))), threading.Event()
+    feed, stop = NffiFeed(builder, float(env("STALE_S", "600")), float(env("KEEPALIVE_S") or KEEPALIVE_S)), threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     while True:
         try:

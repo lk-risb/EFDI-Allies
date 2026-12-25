@@ -482,6 +482,7 @@ try:
     from layers.vendors.tak import radar_marker
 except ImportError:
     import radar_marker
+from layers.vendors.tak import on_change
 from layers.vendors.tak.tak_layer import (
     COT_STALE_S, LAND_STALE_S, _DR_MIN_MS, _DR_TICK_S, _TOPIC_COT,
     _course, _delete_point_cot, _extrapolate_pos,
@@ -549,6 +550,7 @@ def _retract_orphan_trails(sender, now: float) -> None:
     for trail_uid, sent in list(_trail_sent.items()):
         parent = trail_uid[:-len(_TRAIL_SUFFIX)]
         if now - max(_marker_seen.get(parent, 0.0), sent if parent not in _marker_seen else 0.0) > _TRAIL_ORPHAN_S:
+            _on_change(sender).forget(trail_uid)
             sender.send(_delete_point_cot(trail_uid, now, "u-d-f"))
             _trail_sent.pop(trail_uid, None)
             _drawn_uids.discard(trail_uid)
@@ -577,9 +579,45 @@ def dead_reckon(sender, now: float) -> None:
             print("dead reckoning skipped a track: {}".format(exc), flush=True)
 
 
+def _on_change(sender) -> "on_change.OnChange":
+    """What stands still is not sent again and again; the state belongs to this connection."""
+    state = getattr(sender, "on_change", None)
+    if state is None:
+        state = sender.on_change = on_change.OnChange(sender)
+    return state
+
+
+def remove_track(sender, track, verbose: bool = False) -> None:
+    uid = _uid(track)
+    _on_change(sender).forget(uid)                       # first: nothing held may be sent behind the delete
+    _on_change(sender).forget(uid + _TRAIL_SUFFIX)
+    if track.get("_src") == "dronuradaras.lt" and track.get("_delete"):
+        xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
+        if xml is not None:
+            sender.send(xml)
+    else:
+        sender.send(_delete_point_cot(uid, track.get("_ts"), "u-d-f" if uid in _drawn_uids or uid.endswith(_TRAIL_SUFFIX) else "a-u-G"))
+    _drawn_uids.discard(uid)
+    with _dr_lock:
+        _dr_store.pop(uid, None)            # or dead reckoning would send the deleted marker again
+    _marker_seen.pop(uid, None)
+    if uid + _TRAIL_SUFFIX in _trail_sent:  # the trail goes with its marker
+        sender.send(_delete_point_cot(uid + _TRAIL_SUFFIX, track.get("_ts"), "u-d-f"))
+        _trail_sent.pop(uid + _TRAIL_SUFFIX, None)
+        _drawn_uids.discard(uid + _TRAIL_SUFFIX)
+    if verbose:
+        print("CoT deleted {}".format(uid), flush=True)
+
+
+def sweep_unchanged(sender, now: float) -> None:
+    """Delete what was held for a source that went silent, and send everything held again after a reconnect."""
+    _on_change(sender).sweep(lambda track: remove_track(sender, dict(track, _delete=True, _ts=now)), _gate.allowed)
+
+
 def _start_dr_thread(sender):
     """Background thread: dead-reckon contacts that haven't sent a real update."""
     _load_trail_state()
+    _on_change(sender)                                   # made before the subscribers' threads can race to make it
 
     def _loop():
         while True:
@@ -587,6 +625,7 @@ def _start_dr_thread(sender):
             now = time.time()
             _retract_orphan_trails(sender, now)
             dead_reckon(sender, now)
+            sweep_unchanged(sender, now)
     threading.Thread(target=_loop, daemon=True).start()
 
 
@@ -605,23 +644,7 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         return guard is None or not guard.allow(track)
 
     def remove(track) -> None:
-        uid = _uid(track)
-        if track.get("_src") == "dronuradaras.lt" and track.get("_delete"):
-            xml = track_to_cot(track, "a-n-G-E-S", stale_s=1.0)
-            if xml is not None:
-                sender.send(xml)
-        else:
-            sender.send(_delete_point_cot(uid, track.get("_ts"), "u-d-f" if uid in _drawn_uids or uid.endswith(_TRAIL_SUFFIX) else "a-u-G"))
-        _drawn_uids.discard(uid)
-        with _dr_lock:
-            _dr_store.pop(uid, None)            # or dead reckoning would send the deleted marker again
-        _marker_seen.pop(uid, None)
-        if uid + _TRAIL_SUFFIX in _trail_sent:  # the trail goes with its marker
-            sender.send(_delete_point_cot(uid + _TRAIL_SUFFIX, track.get("_ts"), "u-d-f"))
-            _trail_sent.pop(uid + _TRAIL_SUFFIX, None)
-            _drawn_uids.discard(uid + _TRAIL_SUFFIX)
-        if verbose:
-            print("CoT deleted {}".format(uid), flush=True)
+        remove_track(sender, track, verbose)
 
     def show(track, _key) -> None:
         cot_type, stale_s_used = cot_type_for(track, cot_type_or_fn, stale_s)
@@ -634,9 +657,9 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         events = shape_cots(track, cot_type, stale_s=stale_s_used)
         if not events:
             return
-        for xml in events:
-            sender.send(xml)
         sent_uid = _uid(track)
+        _on_change(sender).report(sent_uid, track, events, stale_s_used, lambda: shape_cots(
+            track, _marker_memory.settle(sent_uid, cot_type_for(track, cot_type_or_fn, stale_s)[0]), stale_s=stale_s_used))
         if 'type="u-d-f"' in events[0][:400]:
             _drawn_uids.add(sent_uid)
         if sent_uid.endswith(_TRAIL_SUFFIX):
@@ -653,7 +676,7 @@ def make_handler(cot_type_or_fn, sender, verbose: bool, stale_s: float = COT_STA
         uid = _uid(track)
         lat = track.get("lat_deg")
         lon = track.get("lon_deg")
-        now = finite.number(track.get("_ts")) or time.time()
+        now = finite.moment(track.get("_ts")) or time.time()
         if lat is not None and lon is not None and not track.get("_extrap") \
                 and track.get("_src") != "AARTOS":
             with _dr_lock:
@@ -696,13 +719,30 @@ def _radar_beam_cot(status: dict, azimuth: float, rotation: float, civil: bool):
     return track_to_cot(beam, _radar_cot_type(status, civil), stale_s=max(rotation * 0.6, 1.0))
 
 
-def radar_events(civil_keys: set) -> list:
+def _radar_site(sender, status: dict, civil: bool) -> None:
+    """The site marker of a radar, at once when it changes and otherwise as a keep-alive (on_change)."""
+    def draw() -> list:
+        xml = track_to_cot(status, _radar_cot_type(status, civil), stale_s=LAND_STALE_S * 2)
+        return [xml] if xml else []
+    events = draw()
+    if events:
+        _on_change(sender).report(_uid(status), status, events, LAND_STALE_S * 2, draw)
+
+
+def radar_events(civil_keys: set, sender=None) -> list:
     """What the layer adds for display between two reports: the rotating beam (from the radar's north marker and rotation period) and the keepalive of a
-    silent radar's site marker. The decoder publishes neither. They are drawn from memory, so the release rule is asked again."""
+    silent radar's site marker. The decoder publishes neither. They are drawn from memory, so the release rule is asked again.
+    With `sender` the site markers go through its on-change state instead of being returned."""
     events = [_radar_beam_cot(status, azimuth, rotation, radar_marker.radar_key(status) in civil_keys)
               for status, azimuth, rotation in _radar_markers.beams() if _gate.allowed(status)]
-    events += [track_to_cot(status, _radar_cot_type(status, radar_marker.radar_key(status) in civil_keys), stale_s=LAND_STALE_S * 2)
-               for status in _radar_markers.due(RADAR_KEEPALIVE_S) if _gate.allowed(status)]
+    for status in _radar_markers.due(RADAR_KEEPALIVE_S):
+        if not _gate.allowed(status):
+            continue
+        civil = radar_marker.radar_key(status) in civil_keys
+        if sender is None:
+            events.append(track_to_cot(status, _radar_cot_type(status, civil), stale_s=LAND_STALE_S * 2))
+        else:
+            _radar_site(sender, status, civil)
     return [xml for xml in events if xml]
 
 
@@ -710,7 +750,7 @@ def _radar_ticker(sender, civil_keys: set) -> None:
     while True:
         time.sleep(1.0 / max(RADAR_BEAM_HZ, 0.1))
         try:
-            for xml in radar_events(civil_keys):
+            for xml in radar_events(civil_keys, sender):
                 sender.send(xml)
         except Exception as exc:  # noqa: BLE001 — a display extra must never stop the layer
             print("radar beam/keepalive error: {}".format(exc), flush=True)
@@ -737,6 +777,7 @@ def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
 
         _radar_markers.forget_where(matches)
         for status in shown or [track]:
+            _on_change(sender).forget(_uid(status))
             sender.send(_delete_point_cot(_uid(status)))
             if status.get("sensor_id"):
                 sender.send(_delete_point_cot(_uid(dict(status, sensor_id="BEAM-" + str(status["sensor_id"])))))
@@ -756,9 +797,7 @@ def make_radar_status_handler(sender, verbose: bool, ticker: bool = True):
         if track.get("msg_type") not in (None, "north_marker"):
             return   # a sector crossing only re-synchronises the beam
         # Full status: site marker with permanent 360° coverage ring
-        xml = track_to_cot(track, _radar_cot_type(track, civil), stale_s=LAND_STALE_S * 2)
-        if xml:
-            sender.send(xml)
+        _radar_site(sender, track, civil)
         if verbose:
             print("CoT {} {}  psr={} ssr={} mds={}".format(
                 _radar_cot_type(track, civil), track.get("sensor_name", "RADAR"),
