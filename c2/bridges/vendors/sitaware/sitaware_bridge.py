@@ -193,6 +193,15 @@ class NVGFeedHandler(BaseHTTPRequestHandler):
     def _route(self, include_body: bool) -> None:
         path = urllib.parse.urlsplit(self.path).path
         edge_prefix = self.server.feed_path.rstrip("/") + "/edge/"
+        standing_by = self.server.gate is not None and not self.server.gate()
+        # For a load balancer in front of several gateways, no login: who feeds. A gateway that stands by serves an empty document, which clears the
+        # map, so a request through the load balancer (it sets the header) gets 503 instead and goes to the next gateway.
+        if path == "/feeding" or (standing_by and self.headers.get("X-Feed-Failover")):
+            body = b"standing by\n" if standing_by else b"feeding\n"
+            self._headers(503 if standing_by else 200, "text/plain; charset=utf-8", len(body))
+            if include_body:
+                self.wfile.write(body)
+            return
         raw_name = path[len(edge_prefix):] if path.startswith(edge_prefix) else None
         if raw_name is None and path not in {self.server.feed_path, "/healthz"}:
             body = b"Not found\n"
@@ -212,7 +221,6 @@ class NVGFeedHandler(BaseHTTPRequestHandler):
             self._reject_unauthorized()
             return
 
-        standing_by = self.server.gate is not None and not self.server.gate()
         if standing_by and path != "/healthz":
             body = NVGFeedCache.empty_document()
             content_type = "application/xml; charset=utf-8"
@@ -417,10 +425,10 @@ def run_out(args) -> None:
     # a brief zenoh-admin container bounce while other bridges' own retry
     # loops rode it out.
     session = poll_runner.connect("sitaware_layer")
-    from protocols.vendors.random.feed_lease import FeedLease, target_id
+    from protocols.vendors.random.feed_lease import WARM_S, FeedLease, target_id
     # The feed is pulled, so there is no address of the SitaWare to go by: the feed's own path and port name it, which are the same on every
     # gateway that serves the same feed (or SITAWARE_FEED_ID).
-    server.gate = FeedLease(session, TOPIC_ROOT, target_id("sitaware", [(args.path, args.port)]), TOPIC_ROOT.rsplit("/", 1)[-1]).start().holding
+    server.gate = FeedLease(session, TOPIC_ROOT, target_id("sitaware", [(args.path, args.port)]), TOPIC_ROOT.rsplit("/", 1)[-1], warm_s=WARM_S).start().holding
     _LATENCY.start(session)
     subscribers = []
     try:

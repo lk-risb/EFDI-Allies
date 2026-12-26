@@ -68,6 +68,8 @@ Deletes skip the hook. A failing hook keeps the track off.
 ## Two instances, one C2
 
 Set a `C2_FEED_PRIORITY` on each. The lowest alive feeds. Cut off from each other, both feed.
+For the feed that SitaWare pulls, a restarted instance waits `C2_FEED_WARM_S` (3900 s) while another one feeds, so that every source has sent again.
+A load balancer finds the instance that feeds with `HEAD /feeding` (200, else 503) and must set the header `X-Feed-Failover: 1`.
 
 ## Fix
 

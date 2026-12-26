@@ -22,17 +22,22 @@ restart does not send before it knows who else is there.
 The same lease decides which gateway translates a source (kind `translate`, `Leases`): two gateways that both receive one edge router or one peer
 would otherwise each re-key it under their own root, and every subscriber of the prefix would see it twice. The gateway that does not hold the
 lease stays subscribed (warm) and only skips the put, so it takes over within the router's lease time plus SETTLE_S.
+
+A feed that the C2 pulls (`warm_s`): the C2 deletes what the document no longer holds, and a gateway that has just started holds only what was sent
+since. Such a gateway keeps its token back while another one feeds, for `warm_s`; when that one is lost, or was never there, it feeds at once.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
 import time
 
 SETTLE_S = float(os.environ.get("C2_FEED_SETTLE_S", "5"))
+WARM_S = float(os.environ.get("C2_FEED_WARM_S", "3900"))    # the slowest source, the weather forecast, sends once an hour
 MEMBERS_EVERY_S = 10.0          # how often the member list is read again (holding() runs for every sample)
 
 
@@ -93,7 +98,7 @@ def safe_target(target: str) -> str:
 
 
 class FeedLease:
-    def __init__(self, session, root: str, target: str, name: str, now=time.monotonic, log=print, kind: str = "c2-feeder") -> None:
+    def __init__(self, session, root: str, target: str, name: str, now=time.monotonic, log=print, kind: str = "c2-feeder", warm_s: float = 0.0) -> None:
         self.me = candidate(name)
         self.root, self.target, self.kind = root.strip("/"), target, kind
         self.key, self.watch = self._keys(target)
@@ -104,6 +109,7 @@ class FeedLease:
         self._enabled = False
         self._was = None
         self._handles = []
+        self._warm_s = warm_s               # 0 as soon as the token is out
         self._members = members
         self._listed: set[str] | None = None
         self._listed_at: float | None = None
@@ -112,7 +118,8 @@ class FeedLease:
         try:
             import zenoh
             live = self._session.liveliness()
-            self._handles.append(live.declare_token(self.key))
+            if not self._warm_s:
+                self._handles.append(live.declare_token(self.key))
             self._handles.append(live.declare_subscriber(self.watch, lambda sample: self.on_token(str(sample.key_expr), sample.kind == zenoh.SampleKind.PUT), history=True))
             self._enabled = True
             self._log("feed lease: {} (watching {})".format(self.key, self.watch), flush=True)
@@ -165,6 +172,17 @@ class FeedLease:
         if alive and name != self.me and name not in self.rivals():
             self._log("{} lease: token {} does not count (not a member gateway)".format(self.kind, name), flush=True)
 
+    def _declare_late(self) -> None:
+        with self._lock:                                   # holding() runs in the thread of each request
+            due, self._warm_s = self._warm_s, 0.0
+        if not due:
+            return
+        try:
+            self._handles.append(self._session.liveliness().declare_token(self.key))
+        except Exception as exc:  # noqa: BLE001 - as in start()
+            self._enabled = False
+            self._log("feed lease not available, feeding regardless: {}: {}".format(type(exc).__name__, exc), flush=True)
+
     def rivals(self) -> set[str]:
         """The other member gateways alive on this lease."""
         now = self._now()
@@ -179,10 +197,13 @@ class FeedLease:
         if not self._enabled:
             return True
         others = self.rivals()
+        age = self._now() - self._started if self._started is not None else math.inf
         mine = holder(others | {self.me}) == self.me
         first = holder(others)
-        if mine and self._started is not None and self._now() - self._started < SETTLE_S:
-            mine = False                                   # still listening for who else is there
+        if age < max(SETTLE_S, self._warm_s if others else 0.0):
+            mine = False                                   # still listening for who else is there, or filling the picture while another one feeds
+        elif self._warm_s:
+            self._declare_late()
         if mine != self._was:
             self._was = mine
             self._log("{} lease {}: {}".format(self.kind, self.key.rsplit("/", 2)[-2], "this gateway holds it" if mine else "standing by, {} holds it".format(first or "nobody yet")), flush=True)
