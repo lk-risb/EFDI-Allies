@@ -171,7 +171,9 @@ def test_a_dead_receiver_is_noticed_on_the_connection_dialled_out_even_when_noth
         assert connected.wait(5)
         option = clients[0].getsockopt
         assert option(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
-        assert option(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 10 and option(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 20000
+        for name, value in (("TCP_KEEPIDLE", 10), ("TCP_USER_TIMEOUT", 20000)):      # macOS has neither, Windows only the first
+            if hasattr(socket, name):
+                assert option(socket.IPPROTO_TCP, getattr(socket, name)) == value, name
     finally:
         stop.set()
         peer.close()
