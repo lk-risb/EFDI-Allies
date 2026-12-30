@@ -75,13 +75,13 @@ class Ip1Reader:
         out = []
         while self._buf:
             if self._buf[:1] == b"<":                           # no header: bare documents, cut by the closing tag of the root
-                text = [self._buf.decode("utf-8", errors="replace")]
+                text = [self._buf.decode("latin-1")]            # one character per byte: a letter can be cut in two at the end of the buffer
                 frames = _extract_frames(text)
                 if not frames:
-                    self._buf = text[0].encode("utf-8", errors="replace")
+                    self._buf = text[0].encode("latin-1")
                     break
-                out.extend((_kind_of(f.encode()), f.encode("utf-8", errors="replace")) for f in frames)
-                self._buf = text[0].encode("utf-8", errors="replace")
+                out.extend((_kind_of(f.encode("latin-1")), f.encode("latin-1")) for f in frames)
+                self._buf = text[0].encode("latin-1")
                 continue
             if len(self._buf) < HEADER_LEN:
                 break
@@ -185,7 +185,7 @@ def run(args, prefix: str = "NFFI") -> None:
             while True:
                 chunk = sock.recv(_READ_CHUNK)
                 if not chunk:
-                    break
+                    raise ConnectionError("the server closed the connection")      # the wait below: else a server that closes at once is dialled without a pause
                 for kind, xml in reader.feed(chunk):
                     publishers[kind].put(xml, encoding=zenoh.Encoding.APPLICATION_XML)
                     if args.verbose:

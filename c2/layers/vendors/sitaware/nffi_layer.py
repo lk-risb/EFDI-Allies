@@ -127,6 +127,7 @@ class NffiFeed:
         self._tracks: dict = {}                 # uid -> (time last reported, message, track, what stands still or None, time sent or None)
         self._clients: list = []
         self._lock = threading.Lock()
+        self._wire = threading.Lock()           # one message at a time on a connection: a new one gets the table while updates go on
         self.policy = OutputGate("sitaware", "SITAWARE", duplicates=False)      # what may go to SitaWare, and as what
         self.gate = None                        # callable -> bool; False = another gateway feeds this SitaWare now (feed_lease.py)
 
@@ -173,7 +174,8 @@ class NffiFeed:
             clients = list(self._clients)
         for client in clients:
             try:
-                client.sendall(data)
+                with self._wire:
+                    client.sendall(data)
                 record_out("egress-c2-{}-push-{}".format(C2_NAME, os.path.basename(sys.argv[0]).removesuffix(".py")), len(data))
             except OSError:
                 self._drop(client)
@@ -195,7 +197,8 @@ class NffiFeed:
             return
         for message in self.messages():
             try:
-                client.sendall(message)
+                with self._wire:
+                    client.sendall(message)
             except OSError:
                 self._drop(client)
                 return
@@ -265,6 +268,7 @@ class NffiFeed:
             while not stop.is_set():
                 try:
                     client, address = server.accept()
+                    client.settimeout(10)                 # for each send: a receiver that does not read must not hold up the others
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except socket.timeout:
                     continue

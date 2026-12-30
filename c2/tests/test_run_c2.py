@@ -123,3 +123,9 @@ def test_the_example_serves_nothing_that_the_feed_refuses():
     text = EXAMPLE.read_text(encoding="utf-8")
     for name in ("SITAWARE_HQ_NVG_USER", "SITAWARE_HQ_NVG_PASS", "SITAWARE_HQ_NVG_TLS_CERT", "SITAWARE_HQ_NVG_TLS_KEY"):
         assert name in text, name
+
+
+def test_no_value_in_the_example_has_a_comment_behind_it():
+    """A value is data up to the end of its line: the comment would become a part of it when somebody removes the # in front."""
+    options = re.findall(r"^(?:# ?)?([A-Z][A-Z0-9_]*=.*)$", EXAMPLE.read_text(encoding="utf-8"), re.M)
+    assert options and [line for line in options if " #" in line] == []

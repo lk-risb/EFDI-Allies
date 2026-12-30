@@ -14,7 +14,6 @@ has entered the local router, same split as the ASTERIX relay
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import threading
 import time
@@ -23,7 +22,7 @@ from collections import OrderedDict
 import zenoh
 
 from namespace_prefix import topic_root
-from zenoh_auth import apply_zenoh_auth
+from protocols.vendors.random.gateway import open_session
 
 
 UPSTREAM_ENDPOINT = os.environ.get(
@@ -87,15 +86,6 @@ class RecentFrames:
         return False
 
 
-def make_config(endpoint: str, *, local: bool) -> "zenoh.Config":
-    config = zenoh.Config()
-    config.insert_json5("mode", '"client"')
-    config.insert_json5("connect/endpoints", json.dumps([endpoint]))
-    if local:
-        apply_zenoh_auth(config)
-    return config
-
-
 def relay_sample(
     local_session,
     sample,
@@ -127,10 +117,8 @@ def run() -> None:
     if not UPSTREAM_ROOT or not LOCAL_ROOT:
         raise SystemExit("AARTOS upstream and local topic roots must not be empty")
 
-    local_session = zenoh.open(make_config(LOCAL_ENDPOINT, local=True))
-    upstream_session = zenoh.open(
-        make_config(UPSTREAM_ENDPOINT, local=False)
-    )
+    local_session = open_session(LOCAL_ENDPOINT)
+    upstream_session = open_session(UPSTREAM_ENDPOINT, local=False)
     recent = RecentFrames()
     selector = UPSTREAM_ROOT + "/raw/aartos/**"
     relayed = 0

@@ -12,16 +12,18 @@
     recursive: false          # install.py fetches transformer/
   register: allies_checkout
 
-- name: Look for the protobuf bindings
-  ansible.builtin.stat:
-    path: "{{ allies_repo_dir }}/transformer/generated/sapient_msg"
-  register: allies_bindings
+- name: What the services run (written at the end of a run that worked)
+  ansible.builtin.command: cat {{ allies_applied }}
+  register: allies_running
+  changed_when: false
+  failed_when: false
+  check_mode: false
 
 - name: The program, the virtualenv and the protobuf bindings (after every change of version; safe to run again)
   ansible.builtin.command:
     argv: [python3, scripts/install.py]
     chdir: "{{ allies_repo_dir }}"
-  when: allies_checkout is changed or not allies_bindings.stat.exists
+  when: allies_checkout.after not in allies_running.stdout
   changed_when: true
 
 - name: Your settings file, copied from your workstation (never in git)
@@ -47,13 +49,28 @@
     src: efdi-allies@.service.j2
     dest: /etc/systemd/system/efdi-allies@.service
     mode: "0644"
+
+- name: Read the settings file
+  ansible.builtin.stat:
+    path: "{{ allies_repo_dir }}/c2/c2.env"
+  register: allies_c2_env
+
+- name: Read the unit
+  ansible.builtin.stat:
+    path: /etc/systemd/system/efdi-allies@.service
   register: allies_unit
 
-- name: Start the services chosen for this host
+- name: Start the services chosen for this host (again after a new version, new settings or a new unit)
   become: true
   ansible.builtin.systemd:
     name: "efdi-allies@{{ item }}.service"
-    state: started
+    state: "{{ 'started' if allies_wanted == allies_running.stdout else 'restarted' }}"
     enabled: true
-    daemon_reload: "{{ allies_unit.changed }}"
+    daemon_reload: true
   loop: "{{ allies_services | default([]) }}"
+
+- name: Remember what the services run
+  ansible.builtin.copy:
+    content: "{{ allies_wanted }}"
+    dest: "{{ allies_applied }}"
+    mode: "0644"

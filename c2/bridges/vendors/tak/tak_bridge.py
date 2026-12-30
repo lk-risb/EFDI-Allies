@@ -250,29 +250,6 @@ def _connect(
     return ctx.wrap_socket(raw, server_hostname=server_name or host)
 
 
-def _raw_topic_message(xml: str) -> bytes:
-    return xml.encode("utf-8", errors="replace")
-
-
-def _extract_events(buffer: list[str]) -> list[str]:
-    """Extract complete CoT <event> frames from a rolling text buffer."""
-
-    text = buffer[0]
-    frames: list[str] = []
-    while True:
-        start = text.find("<event")
-        if start < 0:
-            buffer[0] = text[-64:]
-            return frames
-        end = text.find("</event>", start)
-        if end < 0:
-            buffer[0] = text[start:]
-            return frames
-        frames.append(text[start:end + len("</event>")])
-        text = text[end + len("</event>"):]
-        buffer[0] = text
-
-
 _REPUBLISH_S = float(os.environ.get("TAK_INGEST_REPUBLISH_S", "30"))
 _DEFAULT_STALE_S = 300.0
 
@@ -405,20 +382,20 @@ def run(args) -> None:
             mode = "mTLS" if args.tls else "TCP"
             server_tags = _server_tags(sock.getpeercert(binary_form=True) if args.tls else None, host)
             print("TAK {} connected → {}:{}".format(mode, host, args.port), flush=True)
-            text_buffer = [""]
+            buffer = bytearray()
             while True:
                 chunk = sock.recv(_READ_CHUNK)
                 if not chunk:
-                    break
+                    raise ConnectionError("the server closed the connection")      # the wait below: else a server that closes at once is dialled without a pause
                 record_in("c2-tak-pull-tak_bridge" + _ROW_SUFFIX, len(chunk))
-                text_buffer[0] += chunk.decode("utf-8", errors="replace")
-                for xml in _extract_events(text_buffer):
-                    elem = _parse_event_xml(xml)
+                buffer += chunk
+                for xml in cot.split_frames(buffer):
+                    elem = _parse_event_xml(xml.decode("utf-8", "replace"))      # a wrong byte costs a letter, not the track
                     if elem is None:
                         continue
                     if _local_name(elem.tag) != "event":
                         continue
-                    raw_pub.put(_raw_topic_message(xml), encoding=zenoh.Encoding.APPLICATION_OCTET_STREAM)
+                    raw_pub.put(xml, encoding=zenoh.Encoding.APPLICATION_OCTET_STREAM)
                     alarm = _emergency(elem)
                     if alarm is not None:
                         client, text = alarm
@@ -554,7 +531,7 @@ def _retract_orphan_trails(sender, now: float) -> None:
             sender.send(_delete_point_cot(trail_uid, now, "u-d-f"))
             _trail_sent.pop(trail_uid, None)
             _drawn_uids.discard(trail_uid)
-    for uid in [u for u, seen in _marker_seen.items() if now - seen > 3600]:
+    for uid in [u for u, seen in list(_marker_seen.items()) if now - seen > 3600]:
         _marker_seen.pop(uid, None)
     _save_trail_state(now)
 
@@ -623,9 +600,11 @@ def _start_dr_thread(sender):
         while True:
             time.sleep(_DR_TICK_S)
             now = time.time()
-            _retract_orphan_trails(sender, now)
-            dead_reckon(sender, now)
-            sweep_unchanged(sender, now)
+            for step in (_retract_orphan_trails, dead_reckon, sweep_unchanged):
+                try:
+                    step(sender, now)
+                except Exception as exc:  # noqa: BLE001 - without this thread no marker moves, and none is kept alive
+                    print("TAK output, {} failed: {}: {}".format(step.__name__, type(exc).__name__, exc), flush=True)
     threading.Thread(target=_loop, daemon=True).start()
 
 

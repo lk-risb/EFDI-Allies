@@ -474,7 +474,6 @@ def run_out(args) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        server.shutdown()
         server.server_close()
         for subscriber in subscribers:
             subscriber.undeclare()

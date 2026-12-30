@@ -34,7 +34,7 @@ This applies to CAT-001, 007, 010, 011, 015, 018 and 048. AARTOS sensor sites ar
 
 - Do not add radar site fields to a C2 output.
 - Do not widen `SAPIENT_NODE_ID` / `SAPIENT_TRUSTED_NODES`. Those nodes can set a track's source and affiliation.
-- Do not send a peer's raw CoT or NVG to a C2. Decode it, so that release rules see its source.
+- Do not send a peer's raw CoT or NVG to a C2. Decode it, so that release rules see its source. The one exception is an edge router of your own that you name in `EDGE_RAW_ROOTS`.
 - Keep merging strict. A hidden real target is worse than a duplicate marker.
 - A failed read of a feed is not an empty feed. Do not delete markers.
 - If you rename the `EFDI-` marker ids or `urn:efdi:` uris, change the reader too. They stop your output coming back.

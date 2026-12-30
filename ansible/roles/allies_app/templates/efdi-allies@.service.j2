@@ -6,6 +6,9 @@ Wants=network-online.target
 [Service]
 User={{ ansible_user }}
 WorkingDirectory={{ allies_repo_dir }}
+# State and release rules (integrations/release/rules.json). POD_STATE_DIR in c2.env wins. /tmp would not do: with PrivateTmp nobody else sees it.
+StateDirectory=efdi-allies
+Environment=POD_STATE_DIR=/var/lib/efdi-allies
 ExecStart={{ allies_repo_dir }}/.venv/bin/python c2/run_c2.py %i
 Restart=on-failure
 RestartSec=5

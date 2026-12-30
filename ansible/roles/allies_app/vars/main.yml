@@ -1,0 +1,2 @@
+allies_applied: "{{ allies_repo_dir }}/.venv/efdi-applied"
+allies_wanted: "{{ allies_checkout.after }} {{ allies_c2_env.stat.checksum | default('') }} {{ allies_unit.stat.checksum | default('') }}"

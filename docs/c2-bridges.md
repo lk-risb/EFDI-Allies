@@ -7,7 +7,7 @@ Settings: `c2/c2.env`, or the file in `EFDI_C2_ENV`.
 |---|---|
 | `ZENOH_LOCAL_ENDPOINT` | router, default `tcp/127.0.0.1:7448` |
 | `ZENOH_TLS_CA`, `ZENOH_TLS_CERT`, `ZENOH_TLS_KEY` | for a `tls/` router |
-| `POD_STATE_DIR` | state folder, default `/tmp`. Set it to keep state |
+| `POD_STATE_DIR` | state folder, default `/tmp` (`sitaware-in`: `state` in `c2`). Set it to keep state |
 | `LOCAL_TIME_ZONE` | IANA name, shows local time on TAK stat cards |
 
 ## TAK Server
@@ -67,7 +67,8 @@ Deletes skip the hook. A failing hook keeps the track off.
 
 ## Two instances, one C2
 
-Set a `C2_FEED_PRIORITY` on each. The lowest alive feeds. Cut off from each other, both feed.
+Set on each: its own `C2_FEED_PRIORITY`, and `EFDI_LEASE_MEMBERS` with the `PARTNER_NAMESPACE` of every instance (`my_unit`, or `unit_a,unit_b`).
+The lowest priority alive feeds. Without the list, or cut off from each other, both feed.
 A restarted instance waits `C2_FEED_WARM_S` (3900 s) while another one feeds, so that every source has sent again.
 A load balancer finds the instance that feeds with `HEAD /feeding` (200, else 503) and must set the header `X-Feed-Failover: 1`.
 

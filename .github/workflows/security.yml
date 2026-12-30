@@ -1,7 +1,6 @@
 name: security
 
-# secrets blocks: a credential in the history is never noise, so mark it a required check on main. This
-# repository has no dependency manifests, so there is no dependency audit job.
+# secrets blocks: a credential in the history is never noise, so mark it a required check on main.
 
 on:
   push:                       # every branch: a secret pushed to a feature branch is leaked before any pull request exists
