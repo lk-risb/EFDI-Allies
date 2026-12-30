@@ -39,13 +39,12 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import socket
-import ssl
 import time
 
 import zenoh
 from namespace_prefix import topic_root
 from protocols.vendors.random.gateway import open_session
+from translator.c2.tak import open_tak      # TCP or TLS with keepalive: nothing in it is TAK's own
 
 TOPIC_ROOT = topic_root()
 
@@ -96,35 +95,6 @@ class Ip1Reader:
             out.append((kind, xml))
             self._buf = self._buf[HEADER_LEN + length:]
         return out
-
-
-def _connect(
-    host: str,
-    port: int,
-    tls: bool,
-    certfile: str | None,
-    keyfile: str | None,
-    cafile: str | None,
-    server_name: str | None = None,
-) -> socket.socket:
-    raw = socket.create_connection((host, port), timeout=30)
-    raw.settimeout(60.0)
-    try:
-        raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        for name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
-            if hasattr(socket, name):
-                raw.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
-        if hasattr(socket, "TCP_USER_TIMEOUT"):
-            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
-    except OSError:
-        pass
-    if not tls:
-        return raw
-    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile)
-    ctx.check_hostname = True
-    if certfile and keyfile:
-        ctx.load_cert_chain(certfile, keyfile)
-    return ctx.wrap_socket(raw, server_hostname=server_name or host)
 
 
 def _extract_frames(buffer: list[str]) -> list[str]:
@@ -179,7 +149,8 @@ def run(args, prefix: str = "NFFI") -> None:
     while True:
         sock = None
         try:
-            sock = _connect(host, port, args.tls, args.cert, args.key, args.ca, args.tls_server_name)
+            sock = open_tak(host, port, args.tls, args.cert, args.key, args.ca, args.tls_server_name)
+            sock.settimeout(60)
             print("{} {} connected -> {}:{}".format(prefix, "mTLS" if args.tls else "TCP", host, port), flush=True)
             reader = Ip1Reader()
             while True:

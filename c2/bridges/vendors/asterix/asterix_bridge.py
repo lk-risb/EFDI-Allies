@@ -10,15 +10,12 @@ the decoding after the frame has entered the local router.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import struct
-import threading
 import time
-from collections import OrderedDict
 from namespace_prefix import topic_root
 
-import zenoh
+from bridges.vendors.random.raw_relay import CountedRelay, RecentFrames, put_once
 from protocols.vendors.random.gateway import open_session, subscribe
 
 UPSTREAM_ENDPOINT = os.environ.get(
@@ -39,9 +36,6 @@ LOCAL_ENDPOINT = os.environ.get(
     "ZENOH_LOCAL_ENDPOINT", "tcp/127.0.0.1:7448"
 ).strip()
 LOCAL_ROOT = topic_root().strip("/")
-
-_RECENT_TTL_S = 1.0
-_RECENT_LIMIT = 4096
 
 
 def category_from_key(key: str, root: str) -> int:
@@ -73,42 +67,6 @@ def validate_frame(frame: bytes, expected_category: int) -> None:
         )
 
 
-class RecentFrames:
-    """Bounded short-lived fingerprint cache used to stop router reflections."""
-
-    def __init__(
-        self,
-        ttl_s: float = _RECENT_TTL_S,
-        limit: int = _RECENT_LIMIT,
-    ) -> None:
-        self.ttl_s = ttl_s
-        self.limit = limit
-        self._items: OrderedDict[bytes, float] = OrderedDict()
-        self._lock = threading.Lock()
-
-    def seen(self, key: str, frame: bytes, now: float | None = None) -> bool:
-        timestamp = time.monotonic() if now is None else now
-        fingerprint = hashlib.blake2s(
-            key.encode("utf-8") + b"\0" + frame,
-            digest_size=16,
-        ).digest()
-        with self._lock:
-            cutoff = timestamp - self.ttl_s
-            while self._items:
-                _, oldest = next(iter(self._items.items()))
-                if oldest >= cutoff:
-                    break
-                self._items.popitem(last=False)
-            if fingerprint in self._items:
-                self._items.move_to_end(fingerprint)
-                self._items[fingerprint] = timestamp
-                return True
-            self._items[fingerprint] = timestamp
-            while len(self._items) > self.limit:
-                self._items.popitem(last=False)
-        return False
-
-
 def relay_sample(
     local_session,
     sample,
@@ -122,14 +80,7 @@ def relay_sample(
     frame = bytes(sample.payload)
     validate_frame(frame, category)
     destination = "{}/raw/asterix/cat{}".format(local_root.strip("/"), category)
-    if recent.seen(destination, frame):
-        return None
-    local_session.put(
-        destination,
-        frame,
-        encoding=zenoh.Encoding.APPLICATION_OCTET_STREAM,
-    )
-    return destination
+    return put_once(local_session, destination, frame, recent)
 
 
 def run() -> None:
@@ -156,46 +107,15 @@ def run() -> None:
             print("ASTERIX bridge upstream Zenoh connect failed: {} — retry in 10s".format(exc), flush=True)
             time.sleep(10)
     recent = RecentFrames()
-    relayed = 0
-    rejected = 0
-    counter_lock = threading.Lock()
+    relay = CountedRelay("ASTERIX", lambda sample, root: relay_sample(local_session, sample, upstream_root=root, recent=recent))
 
     from protocols.vendors.random.feed_lease import WARM_S, Leases
     leases = Leases(local_session, LOCAL_ROOT, warm_s=WARM_S)
 
     def on_sample(sample, upstream_root: str) -> None:
-        nonlocal relayed, rejected
         if upstream_root != LOCAL_ROOT and not leases.holding(upstream_root):
             return                      # another gateway of this prefix decodes this edge now (feed_lease.Leases); this one stays subscribed
-        try:
-            destination = relay_sample(
-                local_session,
-                sample,
-                upstream_root=upstream_root,
-                recent=recent,
-            )
-        except (TypeError, ValueError) as exc:
-            with counter_lock:
-                rejected += 1
-            print(
-                "ASTERIX upstream frame rejected on {}: {}".format(
-                    sample.key_expr, exc
-                ),
-                flush=True,
-            )
-            return
-        if destination is None:
-            return
-        with counter_lock:
-            relayed += 1
-            count = relayed
-        if count == 1 or count % 1000 == 0:
-            print(
-                "ASTERIX upstream relay: {} frame(s), latest {}".format(
-                    count, destination
-                ),
-                flush=True,
-            )
+        relay.on_sample(sample, upstream_root)
 
     from protocols.vendors.random import edge_roots
     edges = edge_roots.Follower(lambda root: subscribe(upstream_session, root + "/raw/asterix/*", lambda sample: on_sample(sample, root)),
@@ -218,12 +138,7 @@ def run() -> None:
         edges.undeclare()
         upstream_session.close()
         local_session.close()
-        print(
-            "ASTERIX Zenoh ingress stopped: {} relayed, {} rejected".format(
-                relayed, rejected
-            ),
-            flush=True,
-        )
+        relay.say_stopped()
 
 
 if __name__ == "__main__":

@@ -1,7 +1,10 @@
 """The C2 programs keep going: a server that closes at once, letters cut in two, a receiver that does not read, a clean-up that fails, a start that fails."""
 import argparse
 import pathlib
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -49,7 +52,7 @@ def _run(monkeypatch, module, chunks):
         if len(dials) > 2:
             raise KeyboardInterrupt
         left = list(chunks)
-        return types.SimpleNamespace(recv=lambda _size: left.pop(0) if left else b"", close=lambda: None, getpeercert=lambda **_: None)
+        return types.SimpleNamespace(recv=lambda _size: left.pop(0) if left else b"", settimeout=lambda _seconds: None, close=lambda: None, getpeercert=lambda **_: None)
 
     def sleep(seconds):
         if threading.current_thread() is not threading.main_thread():
@@ -57,7 +60,7 @@ def _run(monkeypatch, module, chunks):
         waits.append(seconds)
 
     monkeypatch.setattr(module, "open_session", lambda *_: session)
-    monkeypatch.setattr(module, "_connect", connect)
+    monkeypatch.setattr(module, "open_tak", connect)
     monkeypatch.setattr(module, "time", types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep, strftime=time.strftime, gmtime=time.gmtime))
     return dials, waits, session.raw
 
@@ -71,6 +74,97 @@ def tak(monkeypatch, tmp_path):
 @pytest.fixture
 def nffi(monkeypatch):
     return lambda chunks: (_run(monkeypatch, nffi_bridge, chunks), nffi_bridge.run(_args()))[0]
+
+
+@pytest.fixture(scope="module")
+def cert(tmp_path_factory):
+    """One certificate for c2.example that is its own CA, for the server and the client."""
+    if not shutil.which("openssl"):
+        pytest.skip("needs openssl")
+    folder = tmp_path_factory.mktemp("cert")
+    files = str(folder / "cert.pem"), str(folder / "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=c2.example", "-addext", "subjectAltName=DNS:c2.example",
+                    "-out", files[0], "-keyout", files[1]], check=True, capture_output=True)
+    return files
+
+
+def _dial(monkeypatch, tmp_path, name, context=None, **more):
+    """One dial of the real input at a real server, then a stop. -> (what the server saw, the client's socket while it reads)"""
+    module = {"tak": tak_bridge, "nffi": nffi_bridge}[name]
+    dialled, server_saw, reading = [], [], {}
+    real_dial, real_wrap = socket.create_connection, ssl.SSLContext.wrap_socket
+
+    def dial(*args, **kwargs):
+        dialled.append(real_dial(*args, **kwargs))
+        return dialled[-1]
+
+    def wrap(self, sock, *args, **kwargs):
+        wrapped = real_wrap(self, sock, *args, **kwargs)
+        if not kwargs.get("server_side"):
+            dialled.append(wrapped)
+        return wrapped
+
+    def serve(server):
+        client, _ = server.accept()
+        try:
+            if context:
+                client = context.wrap_socket(client, server_side=True)
+                server_saw.append(client.getpeercert()["subject"][0][0][1])
+            end = time.time() + 5
+            while not (dialled and isinstance(dialled[-1], ssl.SSLSocket) == bool(context) and dialled[-1].gettimeout() == 60) and time.time() < end:
+                time.sleep(0.01)
+            time.sleep(0.2)                                  # the options that are set after the time limit
+            reading["timeout"] = dialled[-1].gettimeout()
+            reading["keepalive"] = dialled[-1].getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            if hasattr(socket, "TCP_USER_TIMEOUT"):
+                reading["unanswered"] = dialled[-1].getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT)
+        except OSError as exc:
+            server_saw.append(type(exc).__name__)
+        finally:
+            client.close()
+
+    def sleep(_seconds):
+        if threading.current_thread() is not threading.main_thread():
+            threading.Event().wait()
+        raise KeyboardInterrupt
+    monkeypatch.setattr(module, "open_session", lambda *_: _Session())
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep, strftime=time.strftime, gmtime=time.gmtime))
+    monkeypatch.setattr(socket, "create_connection", dial)
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap)
+    monkeypatch.setattr(tak_bridge, "_DRAWING_STATE", str(tmp_path / "drawings.json"))
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        thread = threading.Thread(target=serve, args=(server,), daemon=True)
+        thread.start()
+        with pytest.raises(KeyboardInterrupt):
+            module.run(_args(host={"tak": ["127.0.0.1"], "nffi": "127.0.0.1"}[name], port=server.getsockname()[1], **more))
+        thread.join(10)
+    return server_saw, reading
+
+
+def _is_a_reading_connection(reading):
+    return reading["timeout"] == 60 and reading["keepalive"] and reading.get("unanswered", 20000) == 20000
+
+
+@pytest.mark.parametrize("name", ["tak", "nffi"])
+def test_a_connection_notices_a_dead_peer(name, monkeypatch, tmp_path):
+    assert _is_a_reading_connection(_dial(monkeypatch, tmp_path, name)[1])
+
+
+@pytest.mark.parametrize("name", ["tak", "nffi"])
+def test_tls_shows_the_own_certificate_and_takes_only_the_right_server_name(name, cert, monkeypatch, tmp_path, capsys):
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=cert[0])
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_cert_chain(*cert)
+    more = {"tls": True, "cert": cert[0], "key": cert[1], "ca": cert[0]}
+    with monkeypatch.context() as patch:
+        saw, reading = _dial(patch, tmp_path, name, context, tls_server_name="c2.example", **more)
+    assert saw == ["c2.example"] and _is_a_reading_connection(reading)
+    capsys.readouterr()
+    with monkeypatch.context() as patch:
+        saw, reading = _dial(patch, tmp_path, name, context, **more)               # the name it dials, 127.0.0.1, is not in the certificate
+    assert saw != ["c2.example"] and not reading
+    out = capsys.readouterr().out
+    assert "certificate verify failed" in out and "connected" not in out
 
 
 @pytest.mark.parametrize("name", ["tak", "nffi"])

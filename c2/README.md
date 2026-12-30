@@ -10,7 +10,7 @@ C2 connections and track fusion. Marker appearance is in `../transformer/layers/
 | `bridges/vendors/sitaware/sitaware_bridge.py` | NVG feed that SitaWare pulls |
 | `bridges/vendors/sitaware/sitaware_nvg_bridge.py` | SitaWare NVG exports to Zenoh |
 | `bridges/vendors/nffi/` | NFFI and FFI from a server to Zenoh |
-| `bridges/vendors/asterix/`, `aaronia/` | relays of raw samples from another router |
+| `bridges/vendors/asterix/`, `aaronia/` | relays of raw samples from another router (shared part: `random/raw_relay.py`) |
 | `layers/vendors/sitaware/` | TAK users to SitaWare as NFFI or FFI |
 | `protocols/vendors/random/` | fusion, output gate, release rules, hook, feed lease |
 

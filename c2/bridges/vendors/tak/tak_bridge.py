@@ -25,8 +25,6 @@ import hashlib
 import json
 import re
 import os
-import socket
-import ssl
 import tempfile
 import threading
 import time
@@ -43,6 +41,7 @@ from protocols.vendors.random.track_views import publish_dual
 from protocols.vendors.tak import cot
 from protocols.vendors.tak.cot import (_child, _describe_detail, _is_fabric_reflection, _local_name, _parse_event_xml, _parse_time, _text,  # noqa: F401
                                        _to_float, _affiliation_from_cot, _entity_from_cot)
+from translator.c2.tak import open_tak
 
 ORG = os.environ.get("PARTNER_NAMESPACE", "")
 TOPIC_ROOT = topic_root()
@@ -215,41 +214,6 @@ def _emergency(event: ET.Element) -> tuple[str, str | None] | None:
     return (uid, _text(text, 48) or "ALERT") if (marker is not None or cot_type in _EMERGENCY_TYPES) else None
 
 
-
-
-
-
-def _connect(
-    host: str,
-    port: int,
-    tls: bool,
-    certfile: str | None,
-    keyfile: str | None,
-    cafile: str | None,
-    server_name: str | None = None,
-) -> socket.socket:
-    raw = socket.create_connection((host, port), timeout=30)
-    raw.settimeout(60.0)
-    # Detect a silently-dropped TAK peer (a NetBird tunnel dying mid-stream)
-    # instead of blocking on recv() forever against a half-open socket.
-    try:
-        raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        for name, value in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
-            if hasattr(socket, name):
-                raw.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
-        if hasattr(socket, "TCP_USER_TIMEOUT"):
-            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 20000)
-    except OSError:
-        pass
-    if not tls:
-        return raw
-    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile)
-    ctx.check_hostname = True
-    if certfile and keyfile:
-        ctx.load_cert_chain(certfile, keyfile)
-    return ctx.wrap_socket(raw, server_hostname=server_name or host)
-
-
 _REPUBLISH_S = float(os.environ.get("TAK_INGEST_REPUBLISH_S", "30"))
 _DEFAULT_STALE_S = 300.0
 
@@ -370,15 +334,8 @@ def run(args) -> None:
         idx += 1
         sock = None
         try:
-            sock = _connect(
-                host,
-                args.port,
-                args.tls,
-                args.cert,
-                args.key,
-                args.ca,
-                args.tls_server_name,
-            )
+            sock = open_tak(host, args.port, args.tls, args.cert, args.key, args.ca, args.tls_server_name)
+            sock.settimeout(60)
             mode = "mTLS" if args.tls else "TCP"
             server_tags = _server_tags(sock.getpeercert(binary_form=True) if args.tls else None, host)
             print("TAK {} connected → {}:{}".format(mode, host, args.port), flush=True)
