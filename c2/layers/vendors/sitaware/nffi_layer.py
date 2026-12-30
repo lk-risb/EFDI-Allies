@@ -12,7 +12,9 @@ What a particular C2 system needs (SitaWare's IP1 Client form, the tested versio
 
 What is sent: the friendly unit tracks of TAK clients, which tak_bridge.py publishes under <ORG>/land/tak/**/friendly/<eud|hq|vehicle>/** (only a
 track that reports its TAK device, platform, team or role, so a marker a user placed is not a force track; how the position was
-made, GPS or typed in by hand, does not matter, only a position of exactly 0,0 is dropped). The NFFI fields follow the NC3A schema:
+made, GPS or typed in by hand, does not matter, only a position of exactly 0,0 is dropped). The messages are written by the
+transformer (layers/vendors/sitaware/force_tracks.py, the writer direct mode uses too); this layer keeps the connections, the table,
+the timing, the framing and the release rules. The NFFI fields follow the NC3A schema:
   trackSource   system EFDI-<this pod's namespace>, subsystem TAK, country NFFI_COUNTRY, transponderId the TAK uid
   dateTime      the time of the position report, UTC, 14 digits
   coordinates   latitude, longitude, altitude (m)
@@ -50,18 +52,18 @@ import socket
 import sys
 import threading
 import time
-import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
 
+from layers.vendors.sitaware import force_tracks
+from layers.vendors.sitaware.force_tracks import unit_symbol                # also this layer's name for it (tests)
 from namespace_prefix import topic_root
-from protocols.vendors.random import finite, fusion, ground_unit
+from protocols.vendors.random import finite, fusion
 from protocols.vendors.random.output_gate import SHOW, OutputGate
 from protocols.vendors.random.data_stats import record_out
 from protocols.vendors.random.tak_transport import _enable_keepalive
 from protocols.vendors.random.gateway import open_session, subscribe
 
 TOPIC_ROOT = topic_root()
-NFFI_VERSION = os.environ.get("NFFI_LAYER_VERSION", "1.3").strip() or "1.3"
+NFFI_VERSION = "1.4" if os.environ.get("NFFI_LAYER_VERSION", "").strip() == "1.4" else "1.3"
 C2_NAME = (os.environ.get("NFFI_LAYER_C2", "sitaware").strip().lower() or "sitaware")   # which C2 card counts this feed (api/downstream.py)
 NFFI_NS = "urn:nato:fft:protocols:nffi" + ("14" if NFFI_VERSION == "1.4" else "13")
 COUNTRY = (os.environ.get("NFFI_COUNTRY") or "XXX").strip().upper()[:3]
@@ -84,108 +86,24 @@ STALE_S = float(os.environ.get("NFFI_LAYER_STALE_S", "600"))
 REFRESH_S = float(os.environ.get("NFFI_LAYER_REFRESH_S", "30"))
 KEEPALIVE_S = 60.0                        # what stands still and does not change is sent again this often (NFFI_LAYER_KEEPALIVE_S)
 SYSTEM = fusion.own_force_track_system()       # "EFDI-" and this pod's namespace: fusion drops our own tracks that come back by it
-SUBSYSTEM = "TAK"
 TOPICS = tuple("{}/{}/tak/**".format(TOPIC_ROOT, domain) for domain in ("land", "air", "sea"))      # a pilot or a boat crew is a TAK user too
-_SECURITY = {"secPolicyName": "0", "secClassification": "UNCLASSIFIED", "secCategory": "0"}     # as SitaWare writes them
-
-
-def _clean(text, allowed: str, limit: int) -> str:
-    """Text for an NFFI field: characters outside the schema's pattern become '-', cut to the length limit."""
-    return re.sub("[^{}]".format(allowed), "-", str(text or ""))[:limit]
-
-
-def _sub(parent, name, text=None, **attrs):
-    element = ET.SubElement(parent, "{%s}%s" % (NFFI_NS, name), attrs)
-    if text is not None:
-        element.text = str(text)
-    return element
-
-
-def dimension_of(track: dict) -> str:
-    """G, A or S: where the TAK user is, from its CoT type (a-f-A-C-F is in the air)."""
-    parts = str(track.get("cot_type") or "").upper().split("-")
-    return parts[2] if len(parts) > 2 and parts[2] in ("A", "S") else "G"
-
-
-def unit_symbol(track: dict) -> str:
-    """A 15-character APP-6 SIDC without wildcards (the schema allows [A-Z0-9-]): friendly ground unit, Team/Crew, function of the role.
-    The field cannot hold the numeric APP-6D "dismounted individual" symbol, so a user with no role is infantry, the letter-code
-    counterpart of the APP-6D infantry individual (see transformer/docs/references/symbology/SYMBOLOGY.md). In the air or at sea: the plain friendly track of that
-    dimension, which has no echelon."""
-    dimension = dimension_of(track)
-    if dimension != "G":
-        return "SF{}P-----------".format(dimension)
-    function = ground_unit.tak_function(track.get("cot_type"), track.get("tak_role")) or "UCI---"
-    return "SFGP{}-{}---".format(function, ground_unit.ECHELON_TEAM)
-
-
-def report_time(track: dict, now: float | None = None) -> float:
-    """When the user was there: the CoT's own time, else the track's, else now. A value outside 32-bit seconds is no time (the IP1 header holds no more)."""
-    for value in (finite.number(track.get("cot_time_epoch_s")), finite.number(track.get("_ts"))):
-        if value and 0 < value < 2 ** 32:
-            return value
-    return now or time.time()
 
 
 def track_message(track: dict, now: float | None = None) -> bytes | None:
-    """One NFFIMessage with one track for a TAK client's friendly unit track; None when it has no usable position or is not a TAK client."""
-    try:
-        lat, lon = float(track["lat_deg"]), float(track["lon_deg"])
-    except (KeyError, TypeError, ValueError):
+    """One NFFIMessage with one track for a TAK client's friendly unit track, framed by NFFI_LAYER_FRAMING; None when it has no usable
+    position or is not a TAK client."""
+    sender = force_tracks.Sender(system=SYSTEM, country=COUNTRY if re.fullmatch("[A-Z]{3}", COUNTRY) else None, version=NFFI_VERSION,
+                                 clean_role_first=True)
+    found = force_tracks.nffi_document(track, sender, now)
+    if found is None:
         return None
-    if not (-90 <= lat <= 90 and -180 < lon <= 180) or (lat == 0.0 and lon == 0.0):
-        return None
-    if not ground_unit.is_tak_client(track):
-        return None
-    uid = _clean(track.get("uid"), r"A-Za-z0-9.,:*\-", 60)
-    if not uid:
-        return None
-    when = report_time(track, now)
-    ET.register_namespace("", NFFI_NS)
-    root = ET.Element("{%s}NFFIMessage" % NFFI_NS)
-    node = _sub(root, "track")
-    positional = _sub(node, "positionalData", **_SECURITY)
-    source = _sub(positional, "trackSource")
-    system = _sub(source, "sourceSystem")
-    if re.fullmatch("[A-Z]{3}", COUNTRY):
-        _sub(system, "country", COUNTRY)
-    _sub(system, "system", SYSTEM)
-    _sub(system, "subsystem", SUBSYSTEM)
-    _sub(source, "transponderId", uid)
-    _sub(positional, "dateTime", datetime.fromtimestamp(when, tz=timezone.utc).strftime("%Y%m%d%H%M%S"))
-    coordinates = _sub(positional, "coordinates")
-    _sub(coordinates, "latitude", round(lat, 6))
-    _sub(coordinates, "longitude", round(lon, 6))
-    altitude, heading, speed = (finite.number(track.get(field)) for field in ("alt_m", "heading_deg", "speed_ms"))
-    if altitude is not None:
-        _sub(coordinates, "altitude", round(altitude, 1))
-    if heading is not None:
-        _sub(positional, "bearing", round(heading % 360.0, 1))
-    if speed is not None:
-        _sub(positional, "speed", round(max(0.0, speed) * 3.6, 1))
-    ident = _sub(node, "identificationData", **_SECURITY)
-    _sub(ident, "unitSymbol", unit_symbol(track))
-    name = _clean(track.get("callsign") or track.get("uid"), r"A-Za-z0-9.,:*\- ", 21).strip()
-    if name:
-        _sub(ident, "unitShortName", name)
-    remarks = _clean(" ".join(str(track.get(k) or "") for k in ("tak_team", "tak_role")), r"A-Za-z0-9.,:*\- ", 60).strip()
-    emergency = _clean(track.get("emergency_str"), r"A-Za-z0-9.,:*\- ", 60).strip()
-    if emergency or remarks:
-        status = _sub(node, "operStatusData")
-        if emergency:                                   # alert comes before remarks in the schema; the cause goes in the remark
-            _sub(status, "alert", "true")
-            remarks = ("EMERGENCY " + emergency.upper() + " " + remarks).strip()[:60]
-        if remarks:
-            _sub(status, "remarks", remarks)
-    body = ET.tostring(root, encoding="utf-8")
-    return frame((b"" if FRAMING == "nodecl" else b'<?xml version="1.0" encoding="UTF-8"?>\n') + body + b"\n", now=when)
+    body, when = found
+    return frame((b"" if FRAMING == "nodecl" else force_tracks.XML_DECLARATION) + body + b"\n", now=when)
 
 
 def ip1_header(message_type: int, length: int, now: float | None = None) -> bytes:
     """The 16-byte header SitaWare 6.21 writes in front of each NFFI (type 0x04) or FFI (type 0x14, ffi_layer.py) document."""
-    return (bytes([message_type]) + b"\x00\x00\x00" + int(now or time.time()).to_bytes(4, "big")
-            + bytes([HEADER_SYSTEM, HEADER_SUBSYSTEM]) + HEADER_COUNTRY.to_bytes(2, "big") + b"\x01\x00"
-            + length.to_bytes(2, "big"))
+    return force_tracks.ip1_header(message_type, length, now or time.time(), HEADER_SYSTEM, HEADER_SUBSYSTEM, HEADER_COUNTRY)
 
 
 def frame(document: bytes, now: float | None = None) -> bytes:
@@ -245,8 +163,11 @@ class NffiFeed:
                 self._tracks.pop(uid)
             return [row[1] for row in self._tracks.values()]
 
+    def _feeds(self) -> bool:
+        return self.gate is None or self.gate()
+
     def _send(self, data: bytes) -> bool:
-        if self.gate is not None and not self.gate():
+        if not self._feeds():
             return False                        # the table is kept; refresh() sends it all once this gateway becomes the feeder
         with self._lock:
             clients = list(self._clients)
@@ -270,7 +191,7 @@ class NffiFeed:
     def add_client(self, client) -> None:
         with self._lock:
             self._clients.append(client)
-        if self.gate is not None and not self.gate():
+        if not self._feeds():
             return
         for message in self.messages():
             try:
@@ -283,7 +204,7 @@ class NffiFeed:
         """Send the table again, but what stands still only when its keep-alive is due."""
         now = time.time()
         self.messages(now)                      # drops the silent and what may no longer go
-        if self.gate is not None and not self.gate():       # another gateway feeds the receiver now: all of it again when this one takes over
+        if not self._feeds():                   # another gateway feeds the receiver now: all of it again when this one takes over
             for uid in list(self._tracks):
                 self._unsent(uid)
             return
@@ -300,9 +221,13 @@ class NffiFeed:
                     self._tracks[uid] = (*self._tracks[uid][:4], now)
 
     def connect_out(self, host: str, port: int, stop: threading.Event, retry_s: float = 10.0):
-        """Keep a connection to host:port (an NFFI client): send the table when it is made and then every update."""
+        """Keep a connection to host:port (an NFFI client): send the table when it is made and then every update. Only while this gateway
+        is the feeder: SitaWare takes one connection on this port, a second one closes the first."""
         def loop():
             while not stop.is_set():
+                if not self._feeds():
+                    stop.wait(1.0)
+                    continue
                 try:
                     client = socket.create_connection((host, port), timeout=10)
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)       # no 40 ms wait for more data
@@ -313,7 +238,7 @@ class NffiFeed:
                     continue
                 print("NFFI connected to {}:{}".format(host, port), flush=True)
                 self.add_client(client)
-                while not stop.is_set():                  # until the peer closes: a read that returns nothing
+                while not stop.is_set() and self._feeds():     # until the peer closes: a read that returns nothing
                     try:
                         client.settimeout(1.0)
                         if client.recv(4096) == b"":
@@ -323,7 +248,7 @@ class NffiFeed:
                     except OSError:
                         break
                 self._drop(client)
-                print("NFFI connection to {}:{} lost - reconnecting".format(host, port), flush=True)
+                print("NFFI connection to {}:{} closed{}".format(host, port, " - reconnecting" if self._feeds() else ": another gateway feeds it"), flush=True)
                 stop.wait(retry_s)
         thread = threading.Thread(target=loop, daemon=True)
         thread.start()
@@ -387,9 +312,9 @@ def run(prefix: str = "NFFI_LAYER", builder=None, label: str = "NFFI", descripti
             print("{} layer Zenoh connect failed: {} - retry in 10s".format(label, exc), flush=True)
             time.sleep(10)
 
-    from protocols.vendors.random.feed_lease import FeedLease, target_id
+    from protocols.vendors.random.feed_lease import WARM_S, FeedLease, target_id
     _targets = [(t.rpartition(":")[0], t.rpartition(":")[2]) for t in args.connect] or [("listen", args.port)]
-    feed.gate = FeedLease(session, TOPIC_ROOT, target_id(label.lower(), _targets), TOPIC_ROOT.rsplit("/", 1)[-1]).start().holding
+    feed.gate = FeedLease(session, TOPIC_ROOT, target_id(label.lower(), _targets), TOPIC_ROOT.rsplit("/", 1)[-1], warm_s=WARM_S).start().holding
     for topic in TOPICS:
         subscribe(session, topic, sample_handler(feed))
     retry_s = float(env("RECONNECT_S", "10"))

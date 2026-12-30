@@ -890,8 +890,8 @@ def run_out(args):
         except Exception as exc:
             print("tak_layer Zenoh connect failed: {} — retry in {}s".format(exc, RECONNECT_S), flush=True)
             time.sleep(RECONNECT_S)
-    from protocols.vendors.random.feed_lease import FeedLease, gate_for_sender, target_id
-    sender.gate = gate_for_sender(FeedLease(session, TOPIC_ROOT, target_id("tak", hosts), TOPIC_ROOT.rsplit("/", 1)[-1]).start(), sender, "tak")
+    from protocols.vendors.random.feed_lease import WARM_S, FeedLease, gate_for_sender, target_id
+    sender.gate = gate_for_sender(FeedLease(session, TOPIC_ROOT, target_id("tak", hosts), TOPIC_ROOT.rsplit("/", 1)[-1], warm_s=WARM_S).start(), sender, "tak")
     sender.echo_guard = TakEchoGuard(sender, hosts, tls)
     _start_dr_thread(sender)
     _LATENCY.start(session)

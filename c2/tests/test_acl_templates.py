@@ -16,7 +16,7 @@ zenoh = pytest.importorskip("zenoh")
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TEMPLATES = ROOT / "examples" / "zenoh-acl"
 IMAGE = "eclipse/zenoh:1.10.2@sha256:1885c59e7df9f38f73cc3ec0ba5b8efccb566b059a9ae3dd9c3095dcf760b86f"
-OURS = "efdi-zenoh-router:1.10.2-pq-crl-acl"
+OURS = "efdi-zenoh-router:1.10.2-pq-crl-acl-3"
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not shutil.which("docker") or not shutil.which("openssl"), reason="needs Linux containers and openssl")
 
 

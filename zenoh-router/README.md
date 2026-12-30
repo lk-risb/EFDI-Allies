@@ -15,9 +15,9 @@ Zenoh 1.10.2 with the changes we run ourselves. A standard Zenoh router and its 
 Needs Docker. The first build compiles Zenoh.
 
 ```
-docker build -t efdi-zenoh-router:1.10.2-pq-crl-acl zenoh-router
+docker build -t efdi-zenoh-router:1.10.2-pq-crl-acl-3 zenoh-router
 docker run -d --init --name zenoh-router --restart unless-stopped --network host \
-  -v /etc/zenoh:/etc/zenoh:ro efdi-zenoh-router:1.10.2-pq-crl-acl -c /etc/zenoh/router.json5
+  -v /etc/zenoh:/etc/zenoh:ro efdi-zenoh-router:1.10.2-pq-crl-acl-3 -c /etc/zenoh/router.json5
 ```
 
 Start from a file in [`examples/zenoh-acl/`](../examples/zenoh-acl/README.md). The router runs as user 10001, so that user must be able to read the configuration, the certificates and the key.

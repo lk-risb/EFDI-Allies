@@ -160,8 +160,8 @@ def run() -> None:
     rejected = 0
     counter_lock = threading.Lock()
 
-    from protocols.vendors.random.feed_lease import Leases
-    leases = Leases(local_session, LOCAL_ROOT)
+    from protocols.vendors.random.feed_lease import WARM_S, Leases
+    leases = Leases(local_session, LOCAL_ROOT, warm_s=WARM_S)
 
     def on_sample(sample, upstream_root: str) -> None:
         nonlocal relayed, rejected

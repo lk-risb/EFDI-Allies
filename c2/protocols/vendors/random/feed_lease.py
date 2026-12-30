@@ -23,8 +23,9 @@ The same lease decides which gateway translates a source (kind `translate`, `Lea
 would otherwise each re-key it under their own root, and every subscriber of the prefix would see it twice. The gateway that does not hold the
 lease stays subscribed (warm) and only skips the put, so it takes over within the router's lease time plus SETTLE_S.
 
-A feed that the C2 pulls (`warm_s`): the C2 deletes what the document no longer holds, and a gateway that has just started holds only what was sent
-since. Such a gateway keeps its token back while another one feeds, for `warm_s`; when that one is lost, or was never there, it feeds at once.
+A gateway that has just started holds only what was sent since, and SitaWare deletes what the document it pulls no longer holds. Such a gateway keeps its
+token back while another one feeds, for `warm_s`; when that one is lost, or was never there, it feeds at once. Every lease waits the same time, those of the
+sources too: a feed holds only what its own gateway translates, so a gateway that took a source back first would take it away from the other's feeds.
 """
 from __future__ import annotations
 
@@ -109,7 +110,8 @@ class FeedLease:
         self._enabled = False
         self._was = None
         self._handles = []
-        self._warm_s = warm_s               # 0 as soon as the token is out
+        self._warm = self._warm_s = warm_s  # _warm_s: 0 as soon as the token is out
+        self._quiet_until = -math.inf       # no late token before: a new target may have a feeder that is not seen yet
         self._members = members
         self._listed: set[str] | None = None
         self._listed_at: float | None = None
@@ -141,7 +143,10 @@ class FeedLease:
         A gateway that has finished listening does not listen again: it is already sending, and what it kept back would be lost."""
         if target == self.target:
             return
-        listen = self._started is None or self._now() - self._started < SETTLE_S
+        now = self._now()
+        listen = self._started is None or now - self._started < SETTLE_S
+        if self._started is not None and now - self._started < self._warm:
+            self._warm_s, self._quiet_until = self._warm, now + SETTLE_S
         for handle in self._handles:
             try:
                 handle.undeclare()
@@ -202,7 +207,7 @@ class FeedLease:
         first = holder(others)
         if age < max(SETTLE_S, self._warm_s if others else 0.0):
             mine = False                                   # still listening for who else is there, or filling the picture while another one feeds
-        elif self._warm_s:
+        elif self._warm_s and self._now() >= self._quiet_until:
             self._declare_late()
         if mine != self._was:
             self._was = mine
@@ -214,8 +219,8 @@ class Leases:
     """One lease per source, made on first use (a relay peer or an edge root appears at run time): `holding(target)` says whether this gateway
     re-keys that source now. A new source is held back for SETTLE_S while this gateway listens for the others (fail open after that)."""
 
-    def __init__(self, session, root: str, kind: str = "translate", name: str | None = None, log=print) -> None:
-        self.session, self.root, self.kind, self.log = session, root.strip("/"), kind, log
+    def __init__(self, session, root: str, kind: str = "translate", name: str | None = None, log=print, warm_s: float = 0.0) -> None:
+        self.session, self.root, self.kind, self.log, self.warm_s = session, root.strip("/"), kind, log, warm_s
         self.name = name or self.root.rsplit("/", 1)[-1]
         self._leases: dict[str, FeedLease] = {}
         self._lock = threading.Lock()
@@ -225,7 +230,7 @@ class Leases:
         with self._lock:
             lease = self._leases.get(target)
             if lease is None:
-                lease = self._leases[target] = FeedLease(self.session, self.root, target, self.name, log=self.log, kind=self.kind).start()
+                lease = self._leases[target] = FeedLease(self.session, self.root, target, self.name, log=self.log, kind=self.kind, warm_s=self.warm_s).start()
         return lease.holding()
 
 

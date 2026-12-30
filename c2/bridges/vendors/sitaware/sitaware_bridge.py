@@ -50,6 +50,7 @@ from layers.vendors.sitaware.sitaware_layer import (
     _resolve_sidc,
 )
 from protocols.vendors.random import edge_raw, poll_runner
+from protocols.vendors.random.data_stats import record_out
 from protocols.vendors.random.fusion import MarkerMemory
 from protocols.vendors.random.output_gate import OutputGate
 from protocols.vendors.random.gateway import payload_bytes, subscribe
@@ -266,6 +267,8 @@ class NVGFeedHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if include_body:
             self.wfile.write(body)
+            if not standing_by and path != "/healthz":
+                record_out("egress-c2-sitaware-push-nvg", len(body))      # the SitaWare card of the console's map
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         # How often SitaWare really fetches the feed (its import subscription's own interval): the wait a new track has before SitaWare can see it

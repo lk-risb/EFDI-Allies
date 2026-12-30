@@ -117,6 +117,34 @@ def test_the_layer_connects_out_to_a_listening_client_and_reconnects():
         peer.close()
 
 
+def test_a_gateway_that_stands_by_leaves_the_one_connection_of_the_receiver_free():
+    """SitaWare 6.21 takes one connection on this port: a second one closes the first."""
+    feed, holds, stop = nffi.NffiFeed(), threading.Event(), threading.Event()
+    feed.gate = holds.is_set
+    feed.update(CLIENT)
+    peer = socket.socket()
+    peer.bind(("127.0.0.1", 0))
+    peer.listen(1)
+    feed.connect_out("127.0.0.1", peer.getsockname()[1], stop, retry_s=0.2)
+    try:
+        peer.settimeout(1.5)
+        with pytest.raises(socket.timeout):
+            peer.accept()                                                 # another gateway feeds: no call at all
+        holds.set()
+        peer.settimeout(5)
+        conn, _ = peer.accept()
+        conn.settimeout(5)
+        assert b"ANDROID-7e82" in conn.recv(65536)                        # it takes over with the whole table
+        holds.clear()
+        assert conn.recv(65536) == b""                                    # and hangs up when the other one is back
+        with pytest.raises(socket.timeout):
+            peer.settimeout(1.5)
+            peer.accept()
+    finally:
+        stop.set()
+        peer.close()
+
+
 def test_the_default_is_what_sitaware_621_writes_itself_a_16_byte_header_and_nffi13():
     framed = nffi.track_message(CLIENT)
     assert nffi.NFFI_NS == "urn:nato:fft:protocols:nffi13"
